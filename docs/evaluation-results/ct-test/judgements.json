@@ -1,0 +1,28 @@
+{
+ "docs": {
+  "amazonaws.eu": {
+   "brand": "amazon",
+   "url": "https://docs.aws.eu/ec2/latest/devguide/ec2-endpoints.html",
+   "quote": "ec2.eusc-de-east-1.amazonaws.eu (AWS European Sovereign Cloud EC2 endpoint)"
+  },
+  "mcas-df.ms": {
+   "brand": "microsoft",
+   "url": "https://learn.microsoft.com/en-us/defender-cloud-apps/troubleshooting-proxy-url",
+   "quote": "lists *.mcas-df.ms among domains of Defender for Cloud Apps seen in transparency logs"
+  }
+ },
+ "names": {
+  "www.finance.careers360.com": {
+   "label": "other-legitimate",
+   "basis": "2: Majestic rank 24583 (snapshot 2026-11-30); no brand token in the name, 'finance' is an ordinary word and the engine's match is a near-miss of 'binance', not a lookalike of its domain"
+  },
+  "whm.whm.j0hff0dbmvl.097s3.us-east-1.vpce.amazonaate.34-132-205-68.sslip.io": {
+   "label": "unknown",
+   "basis": "4: sslip.io has Majestic rank 14693 but the brand-like token 'amazonaate' is a free-form label, which no documented naming scheme explains; doubt goes to unknown"
+  },
+  "us-east-1.origin.prodaa.netflix.com.mcas-df.ms": {
+   "label": "other-legitimate",
+   "basis": "2: operator naming scheme: Microsoft documents *.mcas-df.ms as Defender for Cloud Apps proxy suffixes, which Microsoft's page says are formed as '<customer site>.mcas.ms' (https://learn.microsoft.com/en-us/defender-cloud-apps/troubleshooting-proxy-url); here the customer site is a netflix.com host name, not a lookalike"
+  }
+ }
+}

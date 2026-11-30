@@ -1,0 +1,1110 @@
+{
+ "4ledger-live-hellspinvalleywonderxblazeryxzxzy.com.ph": {
+  "brand_links": {},
+  "certs": 2,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795205834531,
+  "names_capped": false
+ },
+ "50310facebooktimelinetechniquesfordigitalmarketing.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795327262017,
+  "names_capped": false
+ },
+ "7cgoogle.xyz": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795551105162,
+  "names_capped": false
+ },
+ "amaron.ke": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 10,
+  "examples": [],
+  "first_ms": 1795308314531,
+  "names_capped": false
+ },
+ "amazon.dev": {
+  "brand_links": {
+   "amazon.ca": 2,
+   "amazon.co.jp": 2,
+   "amazon.co.uk": 2,
+   "amazon.com": 79,
+   "amazon.com.au": 2,
+   "amazon.com.br": 2,
+   "amazon.com.mx": 2,
+   "amazon.de": 2,
+   "amazon.es": 2,
+   "amazon.fr": 2,
+   "amazon.in": 2,
+   "amazon.it": 2,
+   "amazon.nl": 2,
+   "amazon.pl": 2,
+   "amazon.se": 2,
+   "amazonaws.com": 16
+  },
+  "certs": 35286,
+  "distinct_names": 10535,
+  "examples": [
+   {
+    "ms": 1795051967293,
+    "sans": [
+     "dp-sps-na-gamma.amazon.com",
+     "gamma.na.dpsps.ffn.devices.amazon.dev"
+    ]
+   },
+   {
+    "ms": 1795311289119,
+    "sans": [
+     "devo-na.pew.payments.amazon.dev",
+     "pew-na.integ.amazon.com"
+    ]
+   },
+   {
+    "ms": 1795397952520,
+    "sans": [
+     "amer-guest-wifi.network.office.amazon.com",
+     "guest-wifi.network.office.amazon.com",
+     "pdx-usw2-psn-3.network.office.amazon.dev"
+    ]
+   }
+  ],
+  "first_ms": 1795025232531,
+  "names_capped": false
+ },
+ "amazonaws.com.cn": {
+  "brand_links": {
+   "amazon.com": 13,
+   "amazonwebservices.com.cn": 172
+  },
+  "certs": 201644,
+  "distinct_names": 200000,
+  "examples": [
+   {
+    "ms": 1795052309256,
+    "sans": [
+     "dataplane-storagegateway.cn-northwest-1.api.amazonwebservices.com.cn",
+     "dp-1.storagegateway.cn-northwest-1.amazonaws.com.cn",
+     "storagegateway.cn-northwest-1.vpce.amazonaws.com.cn"
+    ]
+   },
+   {
+    "ms": 1795057134015,
+    "sans": [
+     "tadp-az50-cell1.cn-northwest-1.amazonaws.com.cn",
+     "tadp-cell.cn-northwest-1.amazonaws.com.cn",
+     "tadp-cell1.cn-northwest-1.amazonaws.com.cn",
+     "tadp-preprod-cell1.cn-northwest-1.amazonaws.com.cn",
+     "tadp-preprod.cn-northwest-1.amazonaws.com.cn",
+     "tadp-zhy50-cell1.cn-northwest-1.amazonaws.com.cn",
+     "tadp-zhy50-cell1.zhy.amazon.com",
+     "tadp.cn-northwest-1.amazonaws.com.cn"
+    ]
+   },
+   {
+    "ms": 1795139456195,
+    "sans": [
+     "az0.network-firewall.cn-north-1.amazonaws.com.cn",
+     "network-firewall.cn-north-1.amazonaws.com.cn",
+     "network-firewall.cn-north-1.api.amazonwebservices.com.cn",
+     "network-firewall.cn-north-1.vpce.amazonaws.com.cn"
+    ]
+   }
+  ],
+  "first_ms": 1795025124531,
+  "names_capped": true
+ },
+ "amazonaws.eu": {
+  "brand_links": {},
+  "certs": 15072,
+  "distinct_names": 49518,
+  "examples": [],
+  "first_ms": 1795025143532,
+  "names_capped": false
+ },
+ "amazongamelift.com": {
+  "brand_links": {},
+  "certs": 12362,
+  "distinct_names": 5968,
+  "examples": [],
+  "first_ms": 1795025778924,
+  "names_capped": false
+ },
+ "amazoniareset.pl": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795268613015,
+  "names_capped": false
+ },
+ "amazonwebservices.com.cn": {
+  "brand_links": {
+   "amazonaws.com.cn": 172
+  },
+  "certs": 38677,
+  "distinct_names": 27675,
+  "examples": [
+   {
+    "ms": 1795052309256,
+    "sans": [
+     "dataplane-storagegateway.cn-northwest-1.api.amazonwebservices.com.cn",
+     "dp-1.storagegateway.cn-northwest-1.amazonaws.com.cn",
+     "storagegateway.cn-northwest-1.vpce.amazonaws.com.cn"
+    ]
+   },
+   {
+    "ms": 1795139456195,
+    "sans": [
+     "az0.network-firewall.cn-north-1.amazonaws.com.cn",
+     "network-firewall.cn-north-1.amazonaws.com.cn",
+     "network-firewall.cn-north-1.api.amazonwebservices.com.cn",
+     "network-firewall.cn-north-1.vpce.amazonaws.com.cn"
+    ]
+   },
+   {
+    "ms": 1795225515664,
+    "sans": [
+     "wafv2.cn-north-1.amazonaws.com.cn",
+     "wafv2.cn-north-1.api.amazonwebservices.com.cn",
+     "wafv2.cn-north-1.vpce.amazonaws.com.cn"
+    ]
+   }
+  ],
+  "first_ms": 1795025148531,
+  "names_capped": false
+ },
+ "amazonwebservices.eu": {
+  "brand_links": {},
+  "certs": 14459,
+  "distinct_names": 14012,
+  "examples": [],
+  "first_ms": 1795025281924,
+  "names_capped": false
+ },
+ "apple-virginia.herokuapp.com": {
+  "brand_links": {},
+  "certs": 11230,
+  "distinct_names": 3255,
+  "examples": [],
+  "first_ms": 1795025604048,
+  "names_capped": false
+ },
+ "argent-et-finance.com": {
+  "brand_links": {},
+  "certs": 9,
+  "distinct_names": 6,
+  "examples": [],
+  "first_ms": 1795233805531,
+  "names_capped": false
+ },
+ "armazon.help": {
+  "brand_links": {},
+  "certs": 593,
+  "distinct_names": 178,
+  "examples": [],
+  "first_ms": 1795029308925,
+  "names_capped": false
+ },
+ "av-applied.com": {
+  "brand_links": {},
+  "certs": 19,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795436775532,
+  "names_capped": false
+ },
+ "bestsellingproductsonamazon.com": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795377833924,
+  "names_capped": false
+ },
+ "bpi-netflixdualsub.ph": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795583265531,
+  "names_capped": false
+ },
+ "brainlivingsharp.rest": {
+  "brand_links": {},
+  "certs": 423,
+  "distinct_names": 119,
+  "examples": [],
+  "first_ms": 1795143637183,
+  "names_capped": false
+ },
+ "buffalohillranch.com": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 20,
+  "examples": [],
+  "first_ms": 1795493759444,
+  "names_capped": false
+ },
+ "careers360.com": {
+  "brand_links": {},
+  "certs": 12,
+  "distinct_names": 17,
+  "examples": [],
+  "first_ms": 1795478868533,
+  "names_capped": false
+ },
+ "clickzetta.com": {
+  "brand_links": {},
+  "certs": 20,
+  "distinct_names": 6,
+  "examples": [],
+  "first_ms": 1795192232364,
+  "names_capped": false
+ },
+ "comfacebook-customer-care-asia-pw.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795613755513,
+  "names_capped": false
+ },
+ "configuration.azure-api.net": {
+  "brand_links": {},
+  "certs": 350719,
+  "distinct_names": 200000,
+  "examples": [],
+  "first_ms": 1795025124857,
+  "names_capped": true
+ },
+ "dcqkklc6yh2xicloudfront.net.ph": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795325932924,
+  "names_capped": false
+ },
+ "di-exodos.gr": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795534135924,
+  "names_capped": false
+ },
+ "easyjet-netflixdualsub.com.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795261955559,
+  "names_capped": false
+ },
+ "emiratesnbd-service-amazonbookawar.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795211957924,
+  "names_capped": false
+ },
+ "expert-lab-meta.xyz": {
+  "brand_links": {},
+  "certs": 8,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795508130531,
+  "names_capped": false
+ },
+ "ezpoint.online": {
+  "brand_links": {},
+  "certs": 363,
+  "distinct_names": 193,
+  "examples": [],
+  "first_ms": 1795039548542,
+  "names_capped": false
+ },
+ "facabook.com": {
+  "brand_links": {},
+  "certs": 1748,
+  "distinct_names": 356,
+  "examples": [],
+  "first_ms": 1795228545531,
+  "names_capped": false
+ },
+ "facebook-pay-confirm-access-secure-login.ph": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795198489924,
+  "names_capped": false
+ },
+ "facebookloginexplore123abcd19.com.ph": {
+  "brand_links": {},
+  "certs": 7,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795256000924,
+  "names_capped": false
+ },
+ "facebookrecruitingsecrets.com": {
+  "brand_links": {},
+  "certs": 9,
+  "distinct_names": 15,
+  "examples": [],
+  "first_ms": 1795080217531,
+  "names_capped": false
+ },
+ "facebooksupportphonelivechatverifyteamsecureloginsecureaccess.ph": {
+  "brand_links": {},
+  "certs": 7,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795311883107,
+  "names_capped": false
+ },
+ "facebooktimelineexamplesforbenchmarks.ph": {
+  "brand_links": {},
+  "certs": 7,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795311871924,
+  "names_capped": false
+ },
+ "finance-beranda-app.pages.dev": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795412311494,
+  "names_capped": false
+ },
+ "finance-ok.ru": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795521655343,
+  "names_capped": false
+ },
+ "freebets-top-betwinner.ru": {
+  "brand_links": {},
+  "certs": 65,
+  "distinct_names": 24,
+  "examples": [],
+  "first_ms": 1795167501531,
+  "names_capped": false
+ },
+ "funny-horror-on-roblox.pages.dev": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795329785949,
+  "names_capped": false
+ },
+ "gaspledger.xyz": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795258854584,
+  "names_capped": false
+ },
+ "gathe-finance.com": {
+  "brand_links": {},
+  "certs": 10,
+  "distinct_names": 3,
+  "examples": [],
+  "first_ms": 1795532192525,
+  "names_capped": false
+ },
+ "get-tresor-suit.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795261464129,
+  "names_capped": false
+ },
+ "google-haifu.ipv64.net": {
+  "brand_links": {},
+  "certs": 90,
+  "distinct_names": 28,
+  "examples": [],
+  "first_ms": 1795052171924,
+  "names_capped": false
+ },
+ "google-verification-7h8.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795616851621,
+  "names_capped": false
+ },
+ "gooogle.kz": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795543681320,
+  "names_capped": false
+ },
+ "help-center-coinbase-prime-business-pro-diamond-wallet-plus.com.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795316549262,
+  "names_capped": false
+ },
+ "help-center-coinbase-prime-business-pro-emerald-pro-opal-elite.com.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795316647030,
+  "names_capped": false
+ },
+ "iclozd.com": {
+  "brand_links": {},
+  "certs": 26,
+  "distinct_names": 5,
+  "examples": [],
+  "first_ms": 1795165783532,
+  "names_capped": false
+ },
+ "instagram19w13008.ph": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795328500531,
+  "names_capped": false
+ },
+ "instagram68k13008.ph": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795329144531,
+  "names_capped": false
+ },
+ "instagramaccountverified.ph": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795509085531,
+  "names_capped": false
+ },
+ "instagramhelpsolutions.com.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795323887323,
+  "names_capped": false
+ },
+ "instagrammoblieservices.com.ph": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795214018531,
+  "names_capped": false
+ },
+ "intagrams.com": {
+  "brand_links": {},
+  "certs": 80,
+  "distinct_names": 15,
+  "examples": [],
+  "first_ms": 1795216210531,
+  "names_capped": false
+ },
+ "io-en-trezer.pages.dev": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795340374924,
+  "names_capped": false
+ },
+ "james-finance.nl": {
+  "brand_links": {},
+  "certs": 15,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795089927218,
+  "names_capped": false
+ },
+ "jcloud-services.ddns.net": {
+  "brand_links": {},
+  "certs": 141,
+  "distinct_names": 44,
+  "examples": [],
+  "first_ms": 1795442697924,
+  "names_capped": false
+ },
+ "kennelstudio.com": {
+  "brand_links": {},
+  "certs": 171082,
+  "distinct_names": 49177,
+  "examples": [],
+  "first_ms": 1795025124531,
+  "names_capped": false
+ },
+ "kucion-io-loggin.pages.dev": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795261492924,
+  "names_capped": false
+ },
+ "lvma.art": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795197761237,
+  "names_capped": false
+ },
+ "mcas-df.ms": {
+  "brand_links": {},
+  "certs": 177390,
+  "distinct_names": 54173,
+  "examples": [],
+  "first_ms": 1795025131407,
+  "names_capped": false
+ },
+ "medellin.onl": {
+  "brand_links": {},
+  "certs": 90611,
+  "distinct_names": 27095,
+  "examples": [],
+  "first_ms": 1795025137443,
+  "names_capped": false
+ },
+ "meta-vault-flux-scan.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795461233531,
+  "names_capped": false
+ },
+ "metamask-wallet-verify31.ph": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795603349172,
+  "names_capped": false
+ },
+ "microsoft-falcon.net": {
+  "brand_links": {},
+  "certs": 49971,
+  "distinct_names": 2322,
+  "examples": [],
+  "first_ms": 1795049592515,
+  "names_capped": false
+ },
+ "microsoft-int.com": {
+  "brand_links": {
+   "microsoft.com": 147
+  },
+  "certs": 761344,
+  "distinct_names": 200000,
+  "examples": [
+   {
+    "ms": 1795031533244,
+    "sans": [
+     "applications.microsoft-int.com",
+     "applications.microsoft.com",
+     "apps.dev.microsoft-int.com",
+     "apps.dev.microsoft.com",
+     "identity.microsoft-int.com",
+     "identity.microsoft.com"
+    ]
+   },
+   {
+    "ms": 1795037924755,
+    "sans": [
+     "applications.microsoft-int.com",
+     "applications.microsoft.com",
+     "apps.dev.microsoft-int.com",
+     "apps.dev.microsoft.com",
+     "identity.microsoft-int.com",
+     "identity.microsoft.com"
+    ]
+   },
+   {
+    "ms": 1795038447437,
+    "sans": [
+     "applications.microsoft-int.com",
+     "applications.microsoft.com",
+     "apps.dev.microsoft-int.com",
+     "apps.dev.microsoft.com",
+     "identity.microsoft-int.com",
+     "identity.microsoft.com"
+    ]
+   }
+  ],
+  "first_ms": 1795025166531,
+  "names_capped": true
+ },
+ "microsogt.com": {
+  "brand_links": {},
+  "certs": 26,
+  "distinct_names": 6,
+  "examples": [],
+  "first_ms": 1795441619531,
+  "names_capped": false
+ },
+ "mosko.link": {
+  "brand_links": {},
+  "certs": 26,
+  "distinct_names": 7,
+  "examples": [],
+  "first_ms": 1795038804840,
+  "names_capped": false
+ },
+ "musicfornetflix-afip.com.ph": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795420831310,
+  "names_capped": false
+ },
+ "netflixstudios.com": {
+  "brand_links": {
+   "netflix.com": 4,
+   "netflix.net": 4
+  },
+  "certs": 779,
+  "distinct_names": 181,
+  "examples": [
+   {
+    "ms": 1795152165022,
+    "sans": [
+     "idp.prod.netflix.net",
+     "meechum.flxvpn.net",
+     "meechum.netflix.com",
+     "meechum.netflixstudios.com",
+     "meechum.prod.netflix.net"
+    ]
+   },
+   {
+    "ms": 1795152165022,
+    "sans": [
+     "idp.prod.netflix.net",
+     "meechum.flxvpn.net",
+     "meechum.netflix.com",
+     "meechum.netflixstudios.com",
+     "meechum.prod.netflix.net"
+    ]
+   },
+   {
+    "ms": 1795152168924,
+    "sans": [
+     "idp.prod.netflix.net",
+     "meechum.flxvpn.net",
+     "meechum.netflix.com",
+     "meechum.netflixstudios.com",
+     "meechum.prod.netflix.net"
+    ]
+   }
+  ],
+  "first_ms": 1795042312924,
+  "names_capped": false
+ },
+ "ni-ledger-com-start.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795447984924,
+  "names_capped": false
+ },
+ "opensea-update-germany.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795587486120,
+  "names_capped": false
+ },
+ "oullim.net": {
+  "brand_links": {},
+  "certs": 8,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795455874924,
+  "names_capped": false
+ },
+ "page-trezorr-io-starrt.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795555233626,
+  "names_capped": false
+ },
+ "palpal.cn": {
+  "brand_links": {},
+  "certs": 17,
+  "distinct_names": 5,
+  "examples": [],
+  "first_ms": 1795092475710,
+  "names_capped": false
+ },
+ "pedidopago.com.br": {
+  "brand_links": {},
+  "certs": 5001,
+  "distinct_names": 787,
+  "examples": [],
+  "first_ms": 1795026938531,
+  "names_capped": false
+ },
+ "pmicloud.biz": {
+  "brand_links": {},
+  "certs": 1310,
+  "distinct_names": 382,
+  "examples": [],
+  "first_ms": 1795025248924,
+  "names_capped": false
+ },
+ "portal.azure-api.net": {
+  "brand_links": {},
+  "certs": 350719,
+  "distinct_names": 200000,
+  "examples": [],
+  "first_ms": 1795025124857,
+  "names_capped": true
+ },
+ "reynoldsledger.xyz": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795342800164,
+  "names_capped": false
+ },
+ "robllox.com": {
+  "brand_links": {},
+  "certs": 127,
+  "distinct_names": 28,
+  "examples": [],
+  "first_ms": 1795189966532,
+  "names_capped": false
+ },
+ "roblox-bedrock-ui-library.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795449431924,
+  "names_capped": false
+ },
+ "roblox-developer-exchange-minimum-30000-robux-2025.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795382781511,
+  "names_capped": false
+ },
+ "roblox-phantom-forces-esp-script.pages.dev": {
+  "brand_links": {},
+  "certs": 1,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795570997548,
+  "names_capped": false
+ },
+ "ronlox.com": {
+  "brand_links": {},
+  "certs": 253,
+  "distinct_names": 59,
+  "examples": [],
+  "first_ms": 1795041873924,
+  "names_capped": false
+ },
+ "rootscapital.pro": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795441605924,
+  "names_capped": false
+ },
+ "ros999.top": {
+  "brand_links": {},
+  "certs": 42,
+  "distinct_names": 34,
+  "examples": [],
+  "first_ms": 1795324497141,
+  "names_capped": false
+ },
+ "sevenwellness.club": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795469870531,
+  "names_capped": false
+ },
+ "sitesgooglecomviewpasarjawa.homes": {
+  "brand_links": {},
+  "certs": 2,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795433046531,
+  "names_capped": false
+ },
+ "sk-boedeli.ch": {
+  "brand_links": {},
+  "certs": 1183,
+  "distinct_names": 346,
+  "examples": [],
+  "first_ms": 1795028589534,
+  "names_capped": false
+ },
+ "sslip.io": {
+  "brand_links": {
+   "azure.com": 14
+  },
+  "certs": 2094450,
+  "distinct_names": 200000,
+  "examples": [
+   {
+    "ms": 1795072908632,
+    "sans": [
+     "a1.20-244-105-64.sslip.io",
+     "aashirwad.20-244-105-64.sslip.io",
+     "all-in-the-one.20-244-105-64.sslip.io",
+     "amul-ice-cream-pa-2.20-244-105-64.sslip.io",
+     "amul-ice-cream-pa.20-244-105-64.sslip.io",
+     "amul-ice-cream-parlour.20-244-105-64.sslip.io",
+     "amul-ice-creame.20-244-105-64.sslip.io",
+     "amul-parlour.20-244-105-64.sslip.io",
+     "amul-scoop-house-2.20-244-105-64.sslip.io",
+     "amul-scoop-house.20-244-105-64.sslip.io"
+    ]
+   },
+   {
+    "ms": 1795154168042,
+    "sans": [
+     "a1.20-244-105-64.sslip.io",
+     "aashirwad.20-244-105-64.sslip.io",
+     "all-in-the-one.20-244-105-64.sslip.io",
+     "amul-ice-cream-pa-2.20-244-105-64.sslip.io",
+     "amul-ice-cream-pa.20-244-105-64.sslip.io",
+     "amul-ice-cream-parlour.20-244-105-64.sslip.io",
+     "amul-ice-cream-world.20-244-105-64.sslip.io",
+     "amul-ice-creame.20-244-105-64.sslip.io",
+     "amul-parlour.20-244-105-64.sslip.io",
+     "amul-scoop-house-2.20-244-105-64.sslip.io"
+    ]
+   },
+   {
+    "ms": 1795172336256,
+    "sans": [
+     "a1.20-244-105-64.sslip.io",
+     "aashirwad.20-244-105-64.sslip.io",
+     "all-in-the-one.20-244-105-64.sslip.io",
+     "amul-ice-cream-pa-2.20-244-105-64.sslip.io",
+     "amul-ice-cream-pa.20-244-105-64.sslip.io",
+     "amul-ice-cream-parlour.20-244-105-64.sslip.io",
+     "amul-ice-cream-world.20-244-105-64.sslip.io",
+     "amul-ice-creame.20-244-105-64.sslip.io",
+     "amul-parlour.20-244-105-64.sslip.io",
+     "amul-scoop-house-2.20-244-105-64.sslip.io"
+    ]
+   }
+  ],
+  "first_ms": 1795025124531,
+  "names_capped": true
+ },
+ "steempowered.com": {
+  "brand_links": {},
+  "certs": 54,
+  "distinct_names": 14,
+  "examples": [],
+  "first_ms": 1795123097532,
+  "names_capped": false
+ },
+ "stormy-apple-2106.chatgpt.site": {
+  "brand_links": {},
+  "certs": 2,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795377653921,
+  "names_capped": false
+ },
+ "tail787a6.ts.net": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795224959924,
+  "names_capped": false
+ },
+ "tail9ae28a.ts.net": {
+  "brand_links": {},
+  "certs": 4,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795264206531,
+  "names_capped": false
+ },
+ "testpony.net": {
+  "brand_links": {},
+  "certs": 227,
+  "distinct_names": 81,
+  "examples": [],
+  "first_ms": 1795043440475,
+  "names_capped": false
+ },
+ "the-big-apple-women-leaders.com": {
+  "brand_links": {},
+  "certs": 10,
+  "distinct_names": 3,
+  "examples": [],
+  "first_ms": 1795246590924,
+  "names_capped": false
+ },
+ "timebreak-whatsapp-bot.workers.dev": {
+  "brand_links": {},
+  "certs": 6,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795399171729,
+  "names_capped": false
+ },
+ "toogle.shop": {
+  "brand_links": {},
+  "certs": 16,
+  "distinct_names": 4,
+  "examples": [],
+  "first_ms": 1795344363406,
+  "names_capped": false
+ },
+ "town.com": {
+  "brand_links": {},
+  "certs": 6307,
+  "distinct_names": 2567,
+  "examples": [],
+  "first_ms": 1795034234978,
+  "names_capped": false
+ },
+ "trezon-web-io-starts-io.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795442777146,
+  "names_capped": false
+ },
+ "trezr-wallet-web.pages.dev": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795532986924,
+  "names_capped": false
+ },
+ "trustwallet-card.ltd": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795223898706,
+  "names_capped": false
+ },
+ "user4990-94bankofamerica4910491-id.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795325340743,
+  "names_capped": false
+ },
+ "wellsfargosecuritiesaction.com": {
+  "brand_links": {},
+  "certs": 15,
+  "distinct_names": 2,
+  "examples": [],
+  "first_ms": 1795273585531,
+  "names_capped": false
+ },
+ "whatsapp-inbox-zoomqc.com.ph": {
+  "brand_links": {},
+  "certs": 2,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795207081924,
+  "names_capped": false
+ },
+ "whatsapp-income-withdraw.com.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795602170030,
+  "names_capped": false
+ },
+ "whatsapp-web-voice.cyou": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795266503222,
+  "names_capped": false
+ },
+ "xn--0xccooxxoc0049-microsofter0rfound-virusfound-42o.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795302355643,
+  "names_capped": false
+ },
+ "xn--bnkfmeric-q1adf3v.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795300740903,
+  "names_capped": false
+ },
+ "xn--google-vs7iq22avluvecv1jos3f34eqmm.com.ph": {
+  "brand_links": {},
+  "certs": 3,
+  "distinct_names": 1,
+  "examples": [],
+  "first_ms": 1795518132373,
+  "names_capped": false
+ },
+ "xn--tobias-husler-ifb.de": {
+  "brand_links": {},
+  "certs": 38,
+  "distinct_names": 11,
+  "examples": [],
+  "first_ms": 1795367494042,
+  "names_capped": false
+ }
+}
