@@ -515,3 +515,66 @@ async fn classic_logs_are_followed_and_witnessed_as_they_grow() {
     assert_eq!(report.ct_tiles_verified, 4, "{report:?}");
     assert!(dir.path().join("coordinator/ct-witness.json").exists());
 }
+
+fn expect_options(follow_until: u64) -> Options {
+    // A log of 2 full tiles that gains 2 more, 3 s after the coordinator's first checkpoint. The
+    // coordinator follows it up to `follow_until`; an independent verifier witnesses it and expects it
+    // to be followed (for the stopping coordinator, at most 1 tile behind and 1 s of silence).
+    let mut o = options(None);
+    o.independent_verifiers = 1;
+    o.ct_log = Some(Arc::new(
+        MockLog::build("ct.example/test", &demo_entries(2)).unwrap(),
+    ));
+    o.ct_tiles = 2;
+    o.ct_follow = Some((Duration::from_millis(500), follow_until));
+    o.ct_grow = Some((Duration::from_secs(3), 2));
+    o.ct_witness = Some(Duration::from_millis(300));
+    o.verifier_idle_exit = Duration::from_secs(15);
+    o
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verifier_notices_that_the_coordinator_stopped_following_a_growing_log() {
+    // The coordinator stops tasking at tile 2 while the log grows to 4: the verifier's head is 2
+    // tiles past the highest tile it has seen tasked, and nothing has been tasked for the log for
+    // more than a second.
+    let mut o = expect_options(2);
+    o.ct_expect = Some((1, 1));
+    let h = Harness::start(o);
+    let (_net, report, _, verifiers, dir) = h.finish_all(Duration::from_secs(150)).await;
+    assert_eq!(report.ct_next_tile, 2, "the coordinator stopped at tile 2");
+    let status = verifiers[0]
+        .ct_expect
+        .as_ref()
+        .expect("the verifier has [ct_expect]");
+    assert_eq!(status.len(), 1);
+    let s = &status[0];
+    assert_eq!(s.head_tiles, Some(4), "{s:?}");
+    assert_eq!(s.tasked_to_tile, 2, "{s:?}");
+    assert_eq!(s.lag_tiles, Some(2), "{s:?}");
+    assert!(s.alerting && s.warnings >= 1, "{s:?}");
+    let saved = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("verifier-"))
+        .any(|e| e.path().join("ct-expect.json").exists());
+    assert!(saved, "what was seen is saved for a restart");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verifier_stays_silent_while_the_coordinator_keeps_up() {
+    // The control: the coordinator follows the log to tile 4, as it grows. The verifier's lag never
+    // exceeds the two tiles the log gains at once, which is within the limit of 2 tiles here.
+    // The idle limit is generous: a verifier that gossip reaches late would be right to warn, and this
+    // test is about a coordinator that keeps up, not about slow delivery.
+    let mut o = expect_options(4);
+    o.ct_expect = Some((2, 10));
+    let h = Harness::start(o);
+    let (_net, report, _, verifiers, _dir) = h.finish_all(Duration::from_secs(150)).await;
+    assert_eq!(report.ct_next_tile, 4);
+    let s = &verifiers[0].ct_expect.as_ref().expect("[ct_expect]")[0];
+    assert_eq!(s.head_tiles, Some(4), "{s:?}");
+    assert_eq!(s.tasked_to_tile, 4, "{s:?}");
+    assert_eq!(s.lag_tiles, Some(0), "{s:?}");
+    assert!(!s.alerting && s.warnings == 0, "never warned: {s:?}");
+}

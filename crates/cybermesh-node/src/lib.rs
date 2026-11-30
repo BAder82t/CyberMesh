@@ -21,6 +21,7 @@
 
 pub mod config;
 pub mod coordinator;
+pub mod ct_expect;
 pub mod ct_follow;
 pub mod ct_witness;
 pub mod doctor;

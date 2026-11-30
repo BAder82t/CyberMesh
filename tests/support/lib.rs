@@ -147,6 +147,9 @@ pub struct Options {
     /// Witness the CT log (coordinator and independent verifiers), polling and publishing
     /// at this interval.
     pub ct_witness: Option<Duration>,
+    /// Independent verifiers expect the CT log to be followed (`[ct_expect]`, which needs
+    /// `ct_witness`): `(max_lag_tiles, max_idle_secs)`.
+    pub ct_expect: Option<(u64, u64)>,
     /// Independent verifiers are served this log instead (same log id and key, another
     /// tree: a split view).
     pub ct_verifier_view: Option<Arc<MockLog>>,
@@ -182,6 +185,7 @@ impl Default for Options {
             ct_grow: None,
             ct_fork: false,
             ct_witness: None,
+            ct_expect: None,
             ct_verifier_view: None,
             ct_witness_state: None,
             verifier_idle_exit: Duration::from_secs(3),
@@ -383,33 +387,41 @@ impl Harness {
                     .parse()
                     .unwrap(),
             );
-            let vsetup = VerifierSetup {
-                key: cybermesh_crypto::SecretKey::from_seed(&key.seed()),
-                manifest: net.manifest.clone(),
-                engine: Engine::new(evidence_with_ct(verifier_ct_info.as_ref())),
-                listen: vec![format!("/ip4/127.0.0.1/tcp/{vport}").parse().unwrap()],
-                bootstrap: vec![addr.clone()],
-                state_dir: dir.path().join(format!("verifier-{op}")),
-                // Verifiers are not latency-critical: give stragglers longer than the
-                // coordinator does (they settle early once every assignee has answered).
-                result_timeout: o.result_timeout * 2,
-                policy: Policy::default(),
-                ct_policy: o
-                    .verifier_ct_policy
-                    .clone()
-                    .unwrap_or_else(|| o.ct_policy.clone()),
-                // A different secret seed from the coordinator's.
-                ct_seed: [9u8; 32],
-                clock: Arc::new(SystemClock),
-                gossip_heartbeat: Duration::from_millis(100),
-                // Verifiers start before the coordinator listens: redial it quickly, so they
-                // link to it directly (for `records` and `checkpoints`) on slow machines too.
-                redial: Duration::from_millis(500),
-                manifest_source: None,
-                idle_exit: Some(o.verifier_idle_exit),
-                records_wait: Duration::from_secs(20),
-                witness: witness_for(verifier_ct_info.as_ref()),
-            };
+            let vsetup =
+                VerifierSetup {
+                    key: cybermesh_crypto::SecretKey::from_seed(&key.seed()),
+                    manifest: net.manifest.clone(),
+                    engine: Engine::new(evidence_with_ct(verifier_ct_info.as_ref())),
+                    listen: vec![format!("/ip4/127.0.0.1/tcp/{vport}").parse().unwrap()],
+                    bootstrap: vec![addr.clone()],
+                    state_dir: dir.path().join(format!("verifier-{op}")),
+                    // Verifiers are not latency-critical: give stragglers longer than the
+                    // coordinator does (they settle early once every assignee has answered).
+                    result_timeout: o.result_timeout * 2,
+                    policy: Policy::default(),
+                    ct_policy: o
+                        .verifier_ct_policy
+                        .clone()
+                        .unwrap_or_else(|| o.ct_policy.clone()),
+                    // A different secret seed from the coordinator's.
+                    ct_seed: [9u8; 32],
+                    clock: Arc::new(SystemClock),
+                    gossip_heartbeat: Duration::from_millis(100),
+                    // Verifiers start before the coordinator listens: redial it quickly, so they
+                    // link to it directly (for `records` and `checkpoints`) on slow machines too.
+                    redial: Duration::from_millis(500),
+                    manifest_source: None,
+                    idle_exit: Some(o.verifier_idle_exit),
+                    records_wait: Duration::from_secs(20),
+                    witness: witness_for(verifier_ct_info.as_ref()),
+                    expect: o.ct_expect.zip(verifier_ct_info.as_ref()).map(
+                        |((lag, idle), info)| cybermesh_node::ct_expect::ExpectSetup {
+                            logs: vec![info.log_id.clone()],
+                            max_lag_tiles: lag,
+                            max_idle_secs: idle,
+                        },
+                    ),
+                };
             let (vtx, vrx) = watch::channel(false);
             verifiers.push((
                 vtx,

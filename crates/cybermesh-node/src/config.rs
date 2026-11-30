@@ -118,6 +118,10 @@ pub struct VerifierConfig {
     /// verifiers' (`ct_witness`).
     #[serde(default)]
     pub ct_witness: Option<CtWitnessConfig>,
+    /// CT logs this organisation expects its coordinator to keep tasking (`ct_expect`): the
+    /// verifier warns when one falls behind. Every log here must also be in `ct_witness`.
+    #[serde(default)]
+    pub ct_expect: Option<CtExpectConfig>,
 }
 
 impl VerifierConfig {
@@ -176,6 +180,30 @@ pub struct CtScanConfig {
     /// with the other verifiers').
     #[serde(default = "d_true")]
     pub witness: bool,
+}
+
+/// `[ct_expect]`: CT logs this organisation expects to be followed, and how far behind is too far.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CtExpectConfig {
+    /// Log ids from the pinned `ct-logs` evidence; each must also be in `[ct_witness]`.
+    #[serde(default)]
+    pub logs: Vec<String>,
+    /// Warn only when the verified head is more than this many full tiles past the highest tile
+    /// tasked...
+    #[serde(default = "d_expect_lag")]
+    pub max_lag_tiles: u64,
+    /// ...and no task for the log has arrived for more than this many seconds.
+    #[serde(default = "d_expect_idle")]
+    pub max_idle_secs: u64,
+}
+
+fn d_expect_lag() -> u64 {
+    crate::ct_expect::DEFAULT_MAX_LAG_TILES
+}
+
+fn d_expect_idle() -> u64 {
+    crate::ct_expect::DEFAULT_MAX_IDLE_SECS
 }
 
 /// `[ct_witness]`: CT logs whose checkpoints this node witnesses.
@@ -311,6 +339,18 @@ impl CoordinatorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ct_expect_section_has_the_documented_defaults_and_refuses_unknown_keys() {
+        let c: CtExpectConfig = toml::from_str("logs = [\"a\", \"b\"]\n").unwrap();
+        assert_eq!(c.logs, ["a", "b"]);
+        assert_eq!(c.max_lag_tiles, 1024);
+        assert_eq!(c.max_idle_secs, 1800);
+        let c: CtExpectConfig =
+            toml::from_str("logs = [\"a\"]\nmax_lag_tiles = 7\nmax_idle_secs = 9\n").unwrap();
+        assert_eq!((c.max_lag_tiles, c.max_idle_secs), (7, 9));
+        assert!(toml::from_str::<CtExpectConfig>("logs = [\"a\"]\nbogus = 1\n").is_err());
+    }
 
     #[test]
     fn partial_ct_policy_table_uses_defaults() {
