@@ -85,6 +85,8 @@ pub struct VerifierSetup {
     pub records_wait: Duration,
     /// CT logs this verifier witnesses (`[ct_witness]`).
     pub witness: Option<crate::ct_witness::WitnessSetup>,
+    /// CT logs this organisation expects to be followed (`[ct_expect]`); each is also witnessed.
+    pub expect: Option<crate::ct_expect::ExpectSetup>,
 }
 
 /// Counters written to `verifier-report.json` on exit.
@@ -141,6 +143,9 @@ pub struct VerifierReport {
     /// CT log witnessing (`[ct_witness]`), including proven split views.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ct_witness: Option<crate::ct_witness::WitnessStats>,
+    /// Expected CT logs (`[ct_expect]`): how far behind the verified head the tasking is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ct_expect: Option<Vec<crate::ct_expect::LogStatus>>,
     #[serde(skip)]
     pub records: Vec<(Digest, VerificationRecord)>,
     /// The other verifiers' records received (also in `received-records/`).
@@ -164,9 +169,11 @@ pub fn setup_from_config(
     cfg.policy.validate().map_err(NodeError::Config)?;
     let evidence = EvidenceBundle::load(&cfg.evidence_dir)?;
     let witness = crate::ct_witness::setup_from_config(cfg.ct_witness.as_ref(), None, &evidence)?;
+    let expect = expect_setup(cfg.ct_expect.as_ref(), witness.as_ref())?;
     Ok(VerifierSetup {
         key,
         witness,
+        expect,
         engine: Engine::new(evidence),
         manifest,
         listen: parse_addrs(&cfg.listen)?,
@@ -186,6 +193,48 @@ pub fn setup_from_config(
         idle_exit: cfg.idle_exit_secs.map(Duration::from_secs),
         records_wait: Duration::from_secs(cfg.records_wait_secs),
     })
+}
+
+/// Checks `[ct_expect]` against what the verifier witnesses: it compares a log's head with its tasks,
+/// so every expected log needs a head.
+fn expect_setup(
+    cfg: Option<&crate::config::CtExpectConfig>,
+    witness: Option<&crate::ct_witness::WitnessSetup>,
+) -> Result<Option<crate::ct_expect::ExpectSetup>, NodeError> {
+    let Some(c) = cfg else {
+        return Ok(None);
+    };
+    let err = |m: String| NodeError::Config(format!("ct_expect: {m}"));
+    if c.logs.is_empty() {
+        return Err(err("logs must name at least one CT log".into()));
+    }
+    if c.logs.len() > crate::ct_witness::MAX_WITNESSED_LOGS {
+        return Err(err(format!(
+            "at most {} logs",
+            crate::ct_witness::MAX_WITNESSED_LOGS
+        )));
+    }
+    if c.max_lag_tiles == 0 || c.max_idle_secs == 0 {
+        return Err(err(
+            "max_lag_tiles and max_idle_secs must be at least 1".into()
+        ));
+    }
+    let mut logs = c.logs.clone();
+    logs.sort_unstable();
+    logs.dedup();
+    for l in &logs {
+        let witnessed = witness.is_some_and(|w| w.logs.iter().any(|x| &x.log_id == l));
+        if !witnessed {
+            return Err(err(format!(
+                "log {l} is not in [ct_witness]: the head to compare with comes from witnessing it"
+            )));
+        }
+    }
+    Ok(Some(crate::ct_expect::ExpectSetup {
+        logs,
+        max_lag_tiles: c.max_lag_tiles,
+        max_idle_secs: c.max_idle_secs,
+    }))
 }
 
 /// (task id, attempt, task payload digest). The digest stops a different task that reuses
@@ -242,11 +291,28 @@ struct Verifier {
     records_in: crate::records::RecordStore,
     records_out: crate::records::RecordPublisher,
     witness: Option<crate::ct_witness::Witness>,
+    /// Expected CT logs and what has been seen of their tasks (`[ct_expect]`).
+    expect: Option<crate::ct_expect::CtExpectWatch>,
     witness_tx: tokio::sync::mpsc::UnboundedSender<crate::ct_witness::JobOutcome>,
     fault_out: crate::fault_proofs::ProofOutbox,
 }
 
 impl Verifier {
+    /// `[ct_expect]`: compares each expected log's verified head with the tasks seen for it, logs
+    /// what is due, and updates the report. Says nothing about a log whose head is not known yet.
+    fn check_expected_logs(&mut self) {
+        let (Some(expect), witness) = (&mut self.expect, &self.witness) else {
+            return;
+        };
+        let now = self.s.clock.now();
+        let (notices, status) = expect.check(now, |log| witness.as_ref()?.head_size(log));
+        for n in &notices {
+            n.log();
+        }
+        expect.persist(now);
+        self.report.ct_expect = Some(status);
+    }
+
     fn persist_reputation(&self) {
         if let Err(e) =
             files::write_json(&self.s.state_dir.join("reputation.json"), &self.reputation)
@@ -339,6 +405,11 @@ impl Verifier {
         net.report(m, Acceptance::Accept).await;
         self.last_activity = Instant::now();
         self.report.tasks_seen += 1;
+        if let (AnyVerifier::Ct(v), Some(expect)) = (&verifier, &mut self.expect) {
+            let t = v.task();
+            let head = self.witness.as_ref().and_then(|w| w.head_size(&t.log_id));
+            expect.record_task(&t.log_id, t.first_tile, t.tile_count, now, head);
+        }
         let timeout = match verifier {
             AnyVerifier::Ct(_) => self.s.result_timeout * 4,
             AnyVerifier::Domain(_) => self.s.result_timeout,
@@ -801,10 +872,14 @@ pub async fn run_verifier(
     if let Some(w) = &witness {
         crate::ct_witness::log_started(w);
     }
+    let expect = setup.expect.clone().map(|e| {
+        crate::ct_expect::CtExpectWatch::new(e, Some(setup.state_dir.clone()), setup.clock.now())
+    });
     let (witness_tx, mut witness_rx) =
         tokio::sync::mpsc::unbounded_channel::<crate::ct_witness::JobOutcome>();
     let mut v = Verifier {
         witness,
+        expect,
         witness_tx,
         fault_out: crate::fault_proofs::ProofOutbox::default(),
         records_in,
@@ -927,6 +1002,7 @@ pub async fn run_verifier(
                     crate::ct_witness::start_jobs(w, &v.witness_tx, now);
                     crate::ct_witness::publish_due(w, &net, &v.topics.checkpoints, now).await;
                 }
+                v.check_expected_logs();
                 if let Some(idle) = v.s.idle_exit
                     && v.report.tasks_seen > 0
                     && v.pending.is_empty()
@@ -971,6 +1047,7 @@ pub async fn run_verifier(
     v.report.cpu_ms = crate::governor::process_cpu_ms();
     (v.report.ct_http_bytes, v.report.ct_http_requests) = cybermesh_ct::http::transfer_totals();
     v.report.ct_witness = v.witness.as_ref().map(|w| w.stats.clone());
+    v.check_expected_logs();
     v.report.fault_proofs_published = v.fault_out.published;
     v.report.fault_proofs_skipped += v.fault_out.dropped;
     let _ = files::write_json(&v.s.state_dir.join("verifier-report.json"), &v.report);
@@ -1014,6 +1091,7 @@ mod tests {
                 idle_exit: None,
                 records_wait: Duration::from_secs(1),
                 witness: None,
+                expect: None,
             },
             id: VerifierId {
                 key: key.key_id(),
@@ -1047,9 +1125,67 @@ mod tests {
             .unwrap(),
             records_out: crate::records::RecordPublisher::new(256 * 1024),
             witness: None,
+            expect: None,
             witness_tx: tokio::sync::mpsc::unbounded_channel().0,
             fault_out: crate::fault_proofs::ProofOutbox::default(),
         }
+    }
+
+    fn expect_cfg(logs: &[&str], lag: u64, idle: u64) -> crate::config::CtExpectConfig {
+        crate::config::CtExpectConfig {
+            logs: logs.iter().map(|l| (*l).to_owned()).collect(),
+            max_lag_tiles: lag,
+            max_idle_secs: idle,
+        }
+    }
+
+    #[test]
+    fn ct_expect_needs_logs_that_are_witnessed_and_sensible_limits() {
+        let log = cybermesh_ct::mock::MockLog::build(
+            "ct.example/test",
+            &cybermesh_ct::mock::demo_entries(1),
+        )
+        .unwrap();
+        let w = crate::ct_witness::WitnessSetup {
+            logs: vec![log.log_info("mock-log", "http://127.0.0.1:9/")],
+            poll: Duration::from_secs(60),
+            publish: Duration::from_secs(300),
+        };
+        // Not configured: nothing to do.
+        assert!(expect_setup(None, Some(&w)).unwrap().is_none());
+        // Configured and witnessed (a repeated id is folded).
+        let ok = expect_setup(
+            Some(&expect_cfg(&["mock-log", "mock-log"], 5, 60)),
+            Some(&w),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.logs, vec!["mock-log".to_owned()]);
+        assert_eq!((ok.max_lag_tiles, ok.max_idle_secs), (5, 60));
+        // Each way to be wrong is refused, and says why.
+        for (cfg, witness, what) in [
+            (expect_cfg(&[], 5, 60), Some(&w), "at least one"),
+            (expect_cfg(&["mock-log"], 0, 60), Some(&w), "at least 1"),
+            (expect_cfg(&["mock-log"], 5, 0), Some(&w), "at least 1"),
+            (
+                expect_cfg(&["other-log"], 5, 60),
+                Some(&w),
+                "not in [ct_witness]",
+            ),
+            (
+                expect_cfg(&["mock-log"], 5, 60),
+                None,
+                "not in [ct_witness]",
+            ),
+        ] {
+            let e = expect_setup(Some(&cfg), witness).unwrap_err().to_string();
+            assert!(e.contains("ct_expect") && e.contains(what), "{what}: {e}");
+        }
+        let many: Vec<String> = (0..=crate::ct_witness::MAX_WITNESSED_LOGS)
+            .map(|i| format!("log-{i}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(expect_setup(Some(&expect_cfg(&many, 5, 60)), Some(&w)).is_err());
     }
 
     fn key(i: u32) -> TaskKey {
