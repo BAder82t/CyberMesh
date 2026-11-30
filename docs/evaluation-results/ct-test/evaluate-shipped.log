@@ -1,0 +1,53 @@
+window 2026-11-20T18:05:23Z .. 2026-11-25T18:05:22Z: 1241343 tiles, 317783808 entries from 3 log(s) in polls inside the window (1765557 tiles in the whole run); 851045 flagged names; downtime {"google-parcelyard-2027h1": 0, "letsencrypt-sycamore-2027h1": 0, "letsencrypt-willow-2027h1": 0} ms
+unreadable lines: matches 0, polls 0, events 0, runs 0, names 0; truncated name segments 0, feed snapshots 0
+feeds: 240 phishunt and 22 OpenPhish snapshots; 1 listed URLs not on a domain name; 0 phishunt first_seen unparsed
+primary (OpenPhish, Safe Browsing, PhishTank): 3809 confirmed hosts
+  visible in the followed logs before confirmation: 47.1 % (1795/3809; 95 % CI 45.5–48.7 %); under its own name: 38.7 % (1474/3809; 95 % CI 37.2–40.3 %)
+  recall [signal]: 7.5 % (134/1795; 95 % CI 6.3–8.8 %) of visible, 8.5 % (126/1474; 95 % CI 7.2–10.1 %) of visible under its own name, 3.5 % (134/3809; 95 % CI 3.0–4.2 %) end to end; lead median 21.3 h (IQR 10.8–48.0 h, n=134)
+  recall [warn]: 4.5 % (80/1795; 95 % CI 3.6–5.5 %) of visible, 5.0 % (73/1474; 95 % CI 4.0–6.2 %) of visible under its own name, 2.1 % (80/3809; 95 % CI 1.7–2.6 %) end to end; lead median 22.9 h (IQR 13.4–47.9 h, n=80)
+  recall [block]: 0.8 % (14/1795; 95 % CI 0.5–1.3 %) of visible, 0.5 % (8/1474; 95 % CI 0.3–1.1 %) of visible under its own name, 0.4 % (14/3809; 95 % CI 0.2–0.6 %) end to end; lead median 108.5 h (IQR 59.2–147.5 h, n=14)
+broad (any third-party flag): 3726 confirmed hosts
+  visible in the followed logs before confirmation: 47.2 % (1758/3726; 95 % CI 45.6–48.8 %); under its own name: 40.3 % (1501/3726; 95 % CI 38.7–41.9 %)
+  recall [signal]: 8.8 % (154/1758; 95 % CI 7.5–10.2 %) of visible, 9.7 % (146/1501; 95 % CI 8.3–11.3 %) of visible under its own name, 4.1 % (154/3726; 95 % CI 3.5–4.8 %) end to end; lead median 16.2 h (IQR 7.5–40.7 h, n=154)
+  recall [warn]: 4.9 % (86/1758; 95 % CI 4.0–6.0 %) of visible, 5.3 % (79/1501; 95 % CI 4.2–6.5 %) of visible under its own name, 2.3 % (86/3726; 95 % CI 1.9–2.8 %) end to end; lead median 21.3 h (IQR 11.5–42.1 h, n=86)
+  recall [block]: 0.8 % (14/1758; 95 % CI 0.5–1.3 %) of visible, 0.5 % (8/1501; 95 % CI 0.3–1.0 %) of visible under its own name, 0.4 % (14/3726; 95 % CI 0.2–0.6 %) end to end; lead median 108.5 h (IQR 59.2–147.5 h, n=14)
+primary, protected brands only: 293 confirmed hosts
+  visible in the followed logs before confirmation: 55.6 % (163/293; 95 % CI 49.9–61.2 %); under its own name: 28.3 % (83/293; 95 % CI 23.5–33.7 %)
+  recall [signal]: 53.4 % (87/163; 95 % CI 45.7–60.9 %) of visible, 96.4 % (80/83; 95 % CI 89.9–98.8 %) of visible under its own name, 29.7 % (87/293; 95 % CI 24.8–35.2 %) end to end; lead median 20.4 h (IQR 8.5–87.9 h, n=87)
+  recall [warn]: 27.6 % (45/163; 95 % CI 21.3–34.9 %) of visible, 47.0 % (39/83; 95 % CI 36.6–57.6 %) of visible under its own name, 15.4 % (45/293; 95 % CI 11.7–19.9 %) end to end; lead median 23.6 h (IQR 14.6–98.5 h, n=45)
+  recall [block]: 7.4 % (12/163; 95 % CI 4.3–12.4 %) of visible, 7.2 % (6/83; 95 % CI 3.4–14.9 %) of visible under its own name, 4.1 % (12/293; 95 % CI 2.4–7.0 %) end to end; lead median 129.5 h (IQR 93.5–147.5 h, n=12)
+lead time vs gsb_phishtank [warn]: median 23.6 h (IQR 14.6–97.8 h, n=43)
+lead time vs openphish [warn]: median 22.0 h (IQR 13.2–25.2 h, n=40)
+detection latency (scan - log time): median 10 s, p90 16 s
+precision floor [signal]: 851045 flagged; confirmed 0.0 % (173/851045; 95 % CI 0.0–0.0 %) (primary), 0.0 % (207/851045; 95 % CI 0.0–0.0 %) (broad)
+precision floor [warn]: 754509 flagged; confirmed 0.0 % (101/754509; 95 % CI 0.0–0.0 %) (primary), 0.0 % (108/754509; 95 % CI 0.0–0.0 %) (broad)
+precision floor [block]: 5055 flagged; confirmed 0.4 % (21/5055; 95 % CI 0.3–0.6 %) (primary), 0.4 % (21/5055; 95 % CI 0.3–0.6 %) (broad)
+phishunt: 501 listed, 271 visible in our logs first; we flagged 43.9 % (119/271; 95 % CI 38.1–49.9 %) [signal], 21.0 % (57/271; 95 % CI 16.6–26.3 %) [warn]; phishunt listed 0.0 % (67/754509; 95 % CI 0.0–0.0 %) of our warn names
+  CyberMesh earlier (log time) for 98.3 % (118/120; 95 % CI 94.1–99.5 %): median 10.7 h (IQR 2.7–38.3 h, n=120); by scan time 98.3 % (118/120; 95 % CI 94.1–99.5 %): median 10.7 h (IQR 2.7–38.3 h, n=120)
+  confirmed and visible, caught before confirmation [signal]: both 80, CyberMesh only 54, phishunt only 176, neither 1485
+  confirmed and visible, caught before confirmation [warn]: both 41, CyberMesh only 39, phishunt only 215, neither 1500
+false-alarm sample: 200 names in fp-sample.csv
+report: /home/cybermesh/cybermesh/eval-data/ct-run/eval-test-shipped/report.json
+	Command being timed: "/home/cybermesh/cybermesh-analysis/target/release/cybermesh ct evaluate --run /home/cybermesh/cybermesh/eval-data/ct-run --evidence /home/cybermesh/cybermesh/eval-data/ct-evidence --from-ms 1795197923278 --to-ms 1795629922000 --out /home/cybermesh/cybermesh/eval-data/ct-run/eval-test-shipped"
+	User time (seconds): 417.38
+	System time (seconds): 3.25
+	Percent of CPU this job got: 187%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 3:43.92
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 426512
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 6
+	Minor (reclaiming a frame) page faults: 156081
+	Voluntary context switches: 7466
+	Involuntary context switches: 209607
+	Swaps: 0
+	File system inputs: 21614808
+	File system outputs: 128
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

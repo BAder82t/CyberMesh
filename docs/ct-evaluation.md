@@ -217,7 +217,55 @@ The question is what independent verification by several organisations costs in 
 
 ### 8.1 Detection
 
-*The test-window results (days 3–7) are pending: the CT window ends on 2026-11-25 and feed snapshots end on 2026-11-28. `cybermesh ct evaluate` computes every figure in §4 from the run directory.*
+*The test-window results (days 3–7) were produced on 2026-11-29 and are below. The raw reports, both false-alarm samples, the labels and the input digests are in `docs/evaluation-results/ct-test/`. `cybermesh ct evaluate` computes every figure in §4 from the run directory.*
+
+#### Test window (days 3–7): the evaluation result
+
+**What was run.** `cybermesh 0.3.6` (built from `07e6798`, the evaluation code unchanged on `main`), on the VM, over `--from-ms 1795197923278 --to-ms 1795629922000` (2026-11-20 18:05:23 to 2026-11-25 18:05:22 UTC) with the 24-hour burn-in, as in §4.2: once on the shipped evidence and once with `--rescore-evidence ct-evidence-rev1` (`brands.json` SHA-256 `3a43b4f0…`). The window holds 317,783,808 entries (1,241,343 tiles) from the three logs, with **no downtime**, 0 unreadable lines and 0 truncated name segments. Feeds: 240 phishunt and 22 OpenPhish snapshots. 3,809 hosts were confirmed by the primary sources (OpenPhish, Safe Browsing, PhishTank) and 3,726 by any source. The shipped run took 3 min 44 s and the re-scoring run 2 h 43 min.
+
+**Detection (primary sources).** The two runs give the same recall figures: the revision removes false alarms and no catch.
+
+| Measure | Result |
+|---|---|
+| Confirmed hosts visible in the logs before confirmation | 1,795 / 3,809 (47.1 %, 95 % CI 45.5–48.7 %) |
+| …of which under their own name | 1,474 / 3,809 (38.7 %, 37.2–40.3 %) |
+| Recall, signal level | 134 / 1,795 (7.5 %, 6.3–8.8 %) of visible; 3.5 % end to end |
+| Recall, warn level | 80 / 1,795 (4.5 %, 3.6–5.5 %) of visible; **2.1 % end to end** (1.7–2.6 %) |
+| Recall, block level | 14 / 1,795 (0.8 %, 0.5–1.3 %) of visible; 0.4 % end to end |
+| Lead time over confirmation, median (IQR) | signal 21.3 h (10.8–48.0, n = 134); warn 22.9 h (13.4–47.9, n = 80); block 108.5 h (59.2–147.5, n = 14) |
+| Detection latency (scan minus log time), shipped run | median 10 s, p90 16 s |
+| Protected brands only (293 confirmed; 163 visible, 83 under their own name) | signal 87 / 163 (53.4 %) and 80 / 83 (96.4 %) under their own name; warn 45 / 163 (27.6 %) and 39 / 83 (47.0 %); block 12 / 163 (7.4 %) |
+
+**Precision floor (warn level).** Shipped: 101 confirmed of 754,509 flagged names (0.013 %). Revision 1: 101 of 193,047 (0.052 %). Feeds confirm only a small part of real phishing, so this is a floor, not an estimate; the labelled sample below says what the other names are.
+
+**Against phishunt.** 501 hosts were listed by phishunt in the window, 271 visible in our logs first. CyberMesh flagged 119 of them (43.9 %, 38.1–49.9 %) at signal level and 57 (21.0 %) at warn level. Where both flagged a host, CyberMesh's log timestamp was earlier for 118 of 120 (98.3 %), by a median of 10.7 h (IQR 2.7–38.3). **But phishunt caught more of the confirmed, visible hosts before confirmation than CyberMesh did.** At warn level: both 41, CyberMesh only 39, phishunt only 215, neither 1,500. At signal level: both 80, CyberMesh only 54, phishunt only 176, neither 1,485.
+
+**Compared with the dev window.** Warn-level recall among visible hosts was 13 / 144 (9.0 %) in the dev window and is 80 / 1,795 (4.5 %) here, about half. The lead time is similar (24.1 h against 22.9 h). The dev window held only one day of confirmations and tuned the engine, so the lower figure on held-out data is the one to quote.
+
+**What this says.** Most confirmed phishing never appears under a name that carries a brand word, and about half of it has no matching entry in the three logs before it is confirmed, so a name-based monitor over these logs can flag only a small part of it: 2.1 % end to end at warn level. Where a protected brand's own name is in the certificate, signal-level recall is high (96.4 %), as the dev window found. The method is early (a median lead of about 23 hours) and fast (10 s), and it is not a sufficient detector on its own: phishunt, a free CT-based detector, caught more of the same confirmed, visible hosts (256 against 134 at signal level, and 256 against 80 at warn level). No claim is made that CyberMesh finds most phishing. The missed-hosts breakdown that the dev window has was not repeated for the test window.
+
+**What the false alarms are** (§4.1; neither pass is a human domain expert). The shipped sample is dominated by names under two brand-owned domains; revision 1 removes most of them and leaves a residue that these rules cannot classify.
+
+| Label | Shipped, pass 1 / pass 2 | Revision 1, pass 1 / pass 2 |
+|---|---|---|
+| brand-owned infrastructure | 165 / 165 of 200 (82.5 %) | 36 / 36 (18.0 %) |
+| other legitimate | 0 / 2 (0–1 %) | 2 / 20 (1–10 %) |
+| likely phishing (structural) | 4 / 3 (1.5–2.0 %) | 18 / 17 (8.5–9.0 %) |
+| unknown | 31 / 30 (15.0–15.5 %) | 144 / 127 (63.5–72.0 %) |
+
+Intervals are in `label-summary.md`. Scaled to the 192,939 unconfirmed warn-level names of revision 1 (pooled share; stratum sizes are not in the report), about 16,400–17,400 (95 % CI 10,400–26,600) are likely phishing by structure alone and about 122,500–138,900 are unknown. "Likely phishing" is a structural judgement, not a confirmation, and "unknown" is not split between the other categories: **61 of the 144 unknown names in the revision-1 sample sit on four registrable domains** (`kennelstudio.com` 38, `amazonwebservices.eu` 14, `medellin.onl` 9, `amazongamelift.com` 2), which look like machine-generated names but have no documentation, listing or certificate link, so they stay unknown. The passes agree on 337 of 356 distinct names (94.7 %, Cohen's kappa 0.905; shipped 0.949, revision 1 0.811). Of the 19 disagreements, 18 are category-2 calls on operator naming schemes (14 names under `amazonwebservices.eu`, 2 under `amazongamelift.com`, 2 under `azure-api.net`): pass 2 used its general knowledge of them where pass 1 required documentation, and I found none for those domains. The last is `trustwallet-card.ltd`, whose lure word `wallet` pass 2 judged to be part of the brand token. Both labels are reported and not reconciled; every disagreement is in `label-summary.md`.
+
+**Deviations from the pre-registered protocol and what to be careful about.**
+1. **The history export ran from the staged checkout's `scripts/ct-eval.sh`.** The script on the VM is the version from the start of the run: it only clones the feed repositories, and it also cloned `0xDanielLopez/phishunt-feed`, which the analysis does not use. The exporting script is identical to `main`'s.
+2. **One OpenPhish snapshot was set aside.** The commit of 2026-11-29 00:00 UTC is after the end of the feed snapshots (2026-11-28 18:05 UTC); `ct evaluate` ends its confirmation window at the last snapshot it finds, so the file was moved out of `feeds/` (not deleted) and the window ends with the phishunt snapshot of 2026-11-28 17:12 UTC.
+3. **The labelling used the revision-1 list of brand domains for both samples** (the protocol says "the evidence bundle's list" without choosing one). This labels the six added domains as brand-owned in the shipped sample, which is the point of the revision.
+4. **Pass 1 is a rules script with three hand judgements** (`judgements.json`), and **pass 2 is a model run** that saw the protocol and the same facts, not pass 1's labels. Neither is a human. A spot-check of 20 random labels by a human is still invited and has not been made.
+5. **Before labelling I had seen the first rows of the shipped `fp-sample.csv` with its verdict and codes columns.** I used none of them; the labellers' input has the columns the protocol allows.
+6. **Two vendor pages were read after the sample was known** (they could not be read before): AWS's EC2 endpoints page for `amazonaws.eu` and Microsoft's Defender for Cloud Apps page for `mcas-df.ms`. Their digests are in `inputs.sha256`.
+7. **The shared-certificate rule was applied as written,** a certificate naming the domain together with a domain on the row's brand's list. It has a known weak side: a customer's certificate can name a public service and a brand's domain together; in the sample, `sslip.io` shares certificates with Microsoft's `azure.com`, but its row is for another brand (amazon), so the link was not applied and the row was labelled unknown.
+8. **Extrapolation** uses the pooled share of a sample that is allocated proportionally per brand with a minimum of one; it is approximate.
+
+**Limits.** One run of seven days on three logs; the confirmed set is what three feeds list; the false-alarm labels come from names, one Majestic snapshot (2026-11-30) and the run's own certificates; no host was contacted.
 
 #### Dev window (days 1–2), engine 0.4.0 as shipped
 
@@ -297,4 +345,10 @@ scripts/ct-eval.sh start      # status | stop | history (after the run)
 scripts/ct-eval.sh history    # OpenPhish snapshots from its git history
 target/release/cybermesh ct evaluate --run eval-data/ct-run --evidence eval-data/ct-evidence --out eval-data/ct-run/eval
 scripts/ct-cost.sh letsencrypt-willow-2027h1 128   # section 8.2
+
+# False-alarm labelling (section 4.1; inputs and digests in docs/evaluation-results/ct-test/):
+python3 -I scripts/ct-label-features.py --psl psl.dat --majestic majestic_million.csv --brands brands.json --out features.csv fp-sample-*.csv
+# on the run host: zcat names/*/*.tsv.gz | grep -aF -f domains.txt | python3 -I scripts/ct-label-ct-history.py domains.txt brands.json > history.json
+python3 -I scripts/ct-label-pass1.py features.csv history.json brands.json judgements.json pass1.csv
+python3 -I scripts/ct-label-summary.py pass1.csv pass2.csv shipped=fp-sample-shipped.csv:754509:108 rev1=fp-sample-rev1.csv:193047:108
 ```
