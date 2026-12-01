@@ -35,6 +35,11 @@ CONSTANTS
                  \* (assumes an oracle that tells it it was restored; the real code has none)
     GateRecv,    \* TRUE (with Discipline): a quarantined party also refuses to accept a hello or a
                  \* record, as Responder::accept does in cybermesh-transport (the gate of PR #73)
+    Witness,     \* TRUE: each party has a restore witness (docs/trust-fabric/design-restore-witness.md):
+                 \* a per-pool floor kept outside the restored files, raised before a cursor advances,
+                 \* and a restore burns the cursors forward to it. Modelled as an atomic step.
+    Lease,       \* the witness is raised in multiples of Lease slots (1 = exact); a larger lease burns more
+    MaxRestores, \* number of restore actions allowed (1 = one party; 2 = both parties can be restored)
     RestartOnRestore \* TRUE: a restore is a restart of the process, so the party is unsynced again
                  \* and forgets its pending nonce. FALSE: the endpoint stays in memory while its disk is
                  \* rolled back, so it keeps its synced flag and its pending nonce
@@ -42,6 +47,7 @@ CONSTANTS
 Parties == {"A", "B"}
 Peer(p) == IF p = "A" THEN "B" ELSE "A"
 Max(x, y) == IF x >= y THEN x ELSE y
+Min(x, y) == IF x <= y THEN x ELSE y
 
 VARIABLES
     cur,        \* cur[p] = [sa, se, ra, re]: p's send-auth, send-enc, and its copies of the
@@ -56,12 +62,22 @@ VARIABLES
     lost,       \* a message was lost
     synced,     \* a sync message was applied
     forgedOk,   \* the adversary got a forged message accepted
+    wfloor,     \* wfloor[p] = [sa, se, ra, re]: p's witness floor, at least cur[p] in every field
     pending,    \* pending[p]: the nonce p is waiting for a sync to answer (0 = none)
     nonces      \* nonces issued so far (a nonce is never reused, even after a restore)
 
-vars == <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces>>
+vars == <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, pending, nonces>>
 
 Zero == [sa |-> 0, se |-> 0, ra |-> 0, re |-> 0]
+
+\* The witness floor after p's cursors become c: a field that rises past its floor raises the floor to
+\* the next multiple of Lease (capped at the pool size). Unchanged when there is no witness.
+Rise(x, f) == IF x > f THEN Min(MaxC, ((x + Lease - 1) \div Lease) * Lease) ELSE f
+Raise(p, c) ==
+    IF Witness
+    THEN [wfloor EXCEPT ![p] = [sa |-> Rise(c.sa, wfloor[p].sa), se |-> Rise(c.se, wfloor[p].se),
+                                ra |-> Rise(c.ra, wfloor[p].ra), re |-> Rise(c.re, wfloor[p].re)]]
+    ELSE wfloor
 
 Init ==
     /\ cur = [p \in Parties |-> Zero]
@@ -75,6 +91,7 @@ Init ==
     /\ lost = FALSE
     /\ synced = FALSE
     /\ forgedOk = FALSE
+    /\ wfloor = [p \in Parties |-> Zero]
     /\ pending = [p \in Parties |-> 0]
     /\ nonces = 0
 
@@ -88,6 +105,7 @@ SendRecord(p) ==
     /\ LET c == cur[p]
            m == [kind |-> "rec", from |-> p, off |-> c.sa, eoff |-> c.se, id |-> sends + 1]
        IN /\ cur' = [cur EXCEPT ![p].sa = c.sa + 1, ![p].se = c.se + 1]
+          /\ wfloor' = Raise(p, cur'[p])
           /\ net' = net \cup {m}
           /\ uses' = uses \cup {<<p, c.sa, sends + 1>>}
           /\ encUses' = encUses \cup {<<p, c.se, sends + 1>>}
@@ -102,6 +120,7 @@ SendHello(p) ==
     /\ LET c == cur[p]
            m == [kind |-> "hello", from |-> p, off |-> c.sa, eoff |-> c.se, id |-> sends + 1]
        IN /\ cur' = [cur EXCEPT ![p].sa = c.sa + 1]
+          /\ wfloor' = Raise(p, cur'[p])
           /\ net' = net \cup {m}
           /\ uses' = uses \cup {<<p, c.sa, sends + 1>>}
           /\ sends' = sends + 1
@@ -118,6 +137,7 @@ SendSync(p, n) ==
            m == [kind |-> "sync", from |-> p, off |-> c.sa, csa |-> c.sa + 1, cse |-> c.se,
                  cra |-> c.ra, cre |-> c.re, nonce |-> n, id |-> sends + 1]
        IN /\ cur' = [cur EXCEPT ![p].sa = c.sa + 1]
+          /\ wfloor' = Raise(p, cur'[p])
           /\ net' = net \cup {m}
           /\ uses' = uses \cup {<<p, c.sa, sends + 1>>}
           /\ sends' = sends + 1
@@ -133,6 +153,7 @@ RecvData(q, m) ==
     /\ ~(GateRecv /\ Discipline /\ quarantine[q])
     /\ cur' = [cur EXCEPT ![q].ra = cur[q].ra + 1,
                           ![q].re = IF m.kind = "rec" THEN cur[q].re + 1 ELSE cur[q].re]
+    /\ wfloor' = Raise(q, cur'[q])
     /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces>>
 
 \* Burn forward to the larger cursor in all four directions of pool use.
@@ -146,6 +167,7 @@ RecvSync(q, m) ==
     /\ m.off >= cur[q].ra
     /\ (Fresh => (pending[q] # 0 /\ m.nonce = pending[q]))
     /\ cur' = [cur EXCEPT ![q] = Burn(q, m.csa, m.cse, m.cra, m.cre)]
+    /\ wfloor' = Raise(q, cur'[q])
     /\ synced' = TRUE
     /\ quarantine' = [quarantine EXCEPT ![q] = FALSE]
     /\ pending' = [pending EXCEPT ![q] = 0]
@@ -164,6 +186,7 @@ ForgedSync(q) ==
          /\ (~AuthSync \/ Reused(Peer(q), off))
          /\ cur' = [cur EXCEPT ![q] = Burn(q, csa, cse, cra, cre)]
          /\ cur'[q] # cur[q]
+         /\ wfloor' = Raise(q, cur'[q])
     /\ forgedOk' = TRUE
     /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, pending, nonces>>
 
@@ -172,31 +195,36 @@ Request(p) ==
     /\ Fresh /\ nonces < MaxNonce
     /\ nonces' = nonces + 1
     /\ pending' = [pending EXCEPT ![p] = nonces + 1]
-    /\ UNCHANGED <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk>>
+    /\ UNCHANGED <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor>>
 
 Lose(m) ==
     /\ ~NoLoss /\ m \in net
     /\ net' = net \ {m}
     /\ lost' = TRUE
-    /\ UNCHANGED <<cur, backup, uses, encUses, sends, restores, quarantine, synced, forgedOk, pending, nonces>>
+    /\ UNCHANGED <<cur, backup, uses, encUses, sends, restores, quarantine, synced, forgedOk, wfloor, pending, nonces>>
 
 (* --- backup and restore -------------------------------------------------- *)
 
 TakeBackup(p) ==
     /\ Restore /\ backup[p] # cur[p]
     /\ backup' = [backup EXCEPT ![p] = cur[p]]
-    /\ UNCHANGED <<cur, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces>>
+    /\ UNCHANGED <<cur, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, pending, nonces>>
 
 RestoreOne(p) ==
-    /\ Restore /\ restores < 1 /\ backup[p] # cur[p]
+    /\ Restore /\ restores < MaxRestores /\ backup[p] # cur[p]
     /\ (InStepOnly => (cur[p].sa = cur[Peer(p)].ra /\ cur[p].se = cur[Peer(p)].re))
-    /\ cur' = [cur EXCEPT ![p] = backup[p]]
+    \* With a witness, the restored party burns every cursor forward to its floor (nothing it spent
+    \* is offered again); the floor itself is not rolled back. Without one, the cursors go back.
+    /\ cur' = [cur EXCEPT ![p] = IF Witness
+                                 THEN [sa |-> Max(backup[p].sa, wfloor[p].sa), se |-> Max(backup[p].se, wfloor[p].se),
+                                       ra |-> Max(backup[p].ra, wfloor[p].ra), re |-> Max(backup[p].re, wfloor[p].re)]
+                                 ELSE backup[p]]
     /\ quarantine' = IF RestartOnRestore THEN [quarantine EXCEPT ![p] = TRUE] ELSE quarantine
     \* a restart is a new process: a nonce it was waiting for is forgotten (not so if only the disk
     \* was rolled back)
     /\ pending' = IF RestartOnRestore THEN [pending EXCEPT ![p] = 0] ELSE pending
     /\ restores' = restores + 1
-    /\ UNCHANGED <<backup, net, uses, encUses, sends, lost, synced, forgedOk, nonces>>
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, lost, synced, forgedOk, wfloor, nonces>>
 
 Next ==
     \/ \E p \in Parties : SendRecord(p) \/ SendHello(p) \/ (\E n \in 0..MaxNonce : SendSync(p, n)) \/ Request(p)
@@ -219,6 +247,12 @@ NoPadReuse ==
 
 \* A forged message is never accepted.
 NoForgery == ~forgedOk
+
+\* Sanity check for the witness: its floor is never below a cursor (so a burn to the floor never
+\* moves a cursor backwards).
+FloorBound ==
+    Witness => \A p \in Parties :
+        cur[p].sa <= wfloor[p].sa /\ cur[p].se <= wfloor[p].se /\ cur[p].ra <= wfloor[p].ra /\ cur[p].re <= wfloor[p].re
 
 \* A party's copy of its peer's cursor never runs ahead of the peer's own cursor:
 \* nothing has been burned that the peer did not itself spend.

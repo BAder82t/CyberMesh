@@ -125,8 +125,8 @@ unwitnessed.
 ## 7. Plan
 
 1. Settle the open questions above. No code before that.
-2. Model first: add the floor to the TLA+ spec and run the loss configurations; record the result and
-   its limits.
+2. Model first (done, `formal-model.md`): the floor was added to the TLA+ spec and the loss, kept-flag and
+   both-restored configurations hold under it, with the limits stated there.
 3. The trait and the file backend in `cybermesh-entropy`, tests first (crash points, restore with the
    witness intact and missing).
 4. Wire it into the transport and the node, with the unwitnessed mode explicit.
