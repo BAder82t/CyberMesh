@@ -12,7 +12,7 @@ The nonce challenge described below is **implemented** in `cybermesh-transport` 
 `sync_response`, `resync`). The implementation was written from the model's description and checked by
 its own tests; **the model was not re-derived from the code**, so the two can drift.
 
-Files: `formal/tla/TrustFabricResync.tla`, twenty-four `.cfg` files, and `formal/tla/run.sh`, which runs
+Files: `formal/tla/TrustFabricResync.tla`, thirty-two `.cfg` files, and `formal/tla/run.sh`, which runs
 every configuration and checks each gives the **expected** result (needs Java and `tla2tools.jar`;
 run with TLC 2.19 from the tlaplus v1.7.4 release, a file whose checksum I did not compare with an
 upstream value).
@@ -135,6 +135,12 @@ start quarantined) asks how the first response can then be produced.
 | `startup_both_safe`, `startup_responder_safe` | as above, one restore from an in-step state, no loss | no pad reused and no forgery accepted: **holds**, exhaustive (32,539 and 10,969 states) |
 | `startup_both_hygiene`, `startup_responder_hygiene` | the same, but asking that no authentication slot is reused | **violated**: see below |
 | `startup_both_recovers` | a restored party can recover | reachable |
+| `startup_both_gaterecv_safe` | the endpoint also refuses to receive data while unsynced (`GateRecv`); one in-step restore, no loss | no pad reused and no forgery accepted: **holds**, exhaustive (20,539 distinct states) |
+| `startup_both_gaterecv_cold`, `_recovers` | the same rule: the pair still comes out of quarantine, and a restored party still recovers | reachable (`NeverSequenced`, `NotRecovered` violated, as wanted) |
+| `startup_both_keepflag_pad`, `_forgery` | a restore that does **not** clear the flag (`RestartOnRestore = FALSE`): the endpoint kept in memory across a disk rollback | **pad reuse is possible** (`NoPadReuse` violated); no forgery accepted in the bound (exhaustive, 40,525 distinct states) |
+| `startup_both_loss_auth` | a message lost or in flight at the restore, with the start-up rule | **violated** (`NoAuthReuse`): the rule alone does not cover loss |
+| `startup_both_loss_forgery` | the same, asking that no forgery is accepted | **violated** (`NoForgery`): a counterexample exists, so loss still allows a forgery |
+| `startup_both_loss_pad` | the same, asking that no pad is reused | no violation found at `MaxSends = 2` (894,379 distinct states, exhaustive at that bound). At `MaxSends = 3` the search did not finish: I stopped it after about 5 hours at 30 million distinct states with 11 million still queued. **Not shown for larger bounds.** |
 
 **What this says.** A rule that lets nobody answer while quarantined deadlocks two parties that start together, so
 somebody has to answer. Letting a quarantined party answer has a price: a restored party that answers
@@ -147,9 +153,14 @@ while quarantined) is enough to break the symmetry and exposes one party's answe
 
 **What this does not show.**
 * **A message lost or in flight at the restore.** The reused slot may then be unspent at the peer, and a
-  forgery at that slot becomes possible. The start-up configurations require an in-step restore and no loss;
-  the case without them was shown to fail earlier (`fresh_discipline`) and was not repeated with the start-up
-  rule.
+  forgery at that slot becomes possible. The first start-up configurations require an in-step restore and no
+  loss. With loss and the start-up rule (`startup_both_loss_*`), the model still finds an authentication-slot
+  reuse and a forgery, so the rule does not remove the need for durable local state (known issue #1).
+  The pad-reuse check at the smaller bound found nothing, which is not evidence for larger bounds.
+* **An endpoint kept in memory across a disk rollback keeps its flag.** The model with a restore that
+  does not clear the flag (`startup_both_keepflag_pad`) reuses a pad. The code's flag is in memory only, so
+  this is a real case: the rule protects restarts and restores that recreate the endpoint, not a rollback
+  under a live process.
 * **The code enforces the rule at the handshake, not at the model's granularity.** An `Endpoint` is
   unsynced when opened; `Initiator::start` and `Responder::accept` return `NotSynced` until
   `resync` has applied a fresh response to a request of its own (`is_synced`). Answering is allowed

@@ -31,8 +31,13 @@ CONSTANTS
                  \* (no message of the party's is lost or in flight): the quiescent case
     Startup,     \* TRUE: every party starts quarantined (the rule needs no oracle), not only a restored one
     Answerers,   \* parties that may answer a sync request while quarantined
-    Discipline   \* TRUE: a restored party sends nothing until it has applied a peer sync
+    Discipline,  \* TRUE: a restored party sends nothing until it has applied a peer sync
                  \* (assumes an oracle that tells it it was restored; the real code has none)
+    GateRecv,    \* TRUE (with Discipline): a quarantined party also refuses to accept a hello or a
+                 \* record, as Responder::accept does in cybermesh-transport (the gate of PR #73)
+    RestartOnRestore \* TRUE: a restore is a restart of the process, so the party is unsynced again
+                 \* and forgets its pending nonce. FALSE: the endpoint stays in memory while its disk is
+                 \* rolled back, so it keeps its synced flag and its pending nonce
 
 Parties == {"A", "B"}
 Peer(p) == IF p = "A" THEN "B" ELSE "A"
@@ -125,6 +130,7 @@ SendSync(p, n) ==
 RecvData(q, m) ==
     /\ m \in net /\ m.from = Peer(q) /\ m.kind \in {"rec", "hello"}
     /\ m.off = cur[q].ra /\ m.eoff = cur[q].re
+    /\ ~(GateRecv /\ Discipline /\ quarantine[q])
     /\ cur' = [cur EXCEPT ![q].ra = cur[q].ra + 1,
                           ![q].re = IF m.kind = "rec" THEN cur[q].re + 1 ELSE cur[q].re]
     /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces>>
@@ -185,9 +191,10 @@ RestoreOne(p) ==
     /\ Restore /\ restores < 1 /\ backup[p] # cur[p]
     /\ (InStepOnly => (cur[p].sa = cur[Peer(p)].ra /\ cur[p].se = cur[Peer(p)].re))
     /\ cur' = [cur EXCEPT ![p] = backup[p]]
-    /\ quarantine' = [quarantine EXCEPT ![p] = TRUE]
-    \* the restored party starts a new process: a nonce it was waiting for is forgotten
-    /\ pending' = [pending EXCEPT ![p] = 0]
+    /\ quarantine' = IF RestartOnRestore THEN [quarantine EXCEPT ![p] = TRUE] ELSE quarantine
+    \* a restart is a new process: a nonce it was waiting for is forgotten (not so if only the disk
+    \* was rolled back)
+    /\ pending' = IF RestartOnRestore THEN [pending EXCEPT ![p] = 0] ELSE pending
     /\ restores' = restores + 1
     /\ UNCHANGED <<backup, net, uses, encUses, sends, lost, synced, forgedOk, nonces>>
 

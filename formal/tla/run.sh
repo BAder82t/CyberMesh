@@ -15,7 +15,11 @@ for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthRe
             fresh_instep_recovers:NotRecovered \
             startup_none_cold:pass startup_both_cold:NeverSequenced startup_responder_cold:NeverSequenced \
             startup_both_safe:pass startup_responder_safe:pass startup_both_hygiene:NoAuthReuse \
-            startup_responder_hygiene:NoAuthReuse startup_both_recovers:NotRecovered; do
+            startup_responder_hygiene:NoAuthReuse startup_both_recovers:NotRecovered \
+            startup_both_gaterecv_safe:pass startup_both_gaterecv_cold:NeverSequenced \
+            startup_both_gaterecv_recovers:NotRecovered startup_both_keepflag_pad:NoPadReuse \
+            startup_both_keepflag_forgery:pass startup_both_loss_auth:NoAuthReuse \
+            startup_both_loss_pad:pass startup_both_loss_forgery:NoForgery; do
   cfg="${item%%:*}"; want="${item#*:}"
   out="$work/$cfg.txt"
   (cd "$work" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -nowarning -config "$here/$cfg.cfg" \
