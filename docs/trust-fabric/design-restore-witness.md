@@ -2,7 +2,7 @@
 
 Status: **proposal, nothing built.** Experimental, unaudited. This describes what would close the part of
 known issue #1 that the start-up gate (#73) and the model checks (#77) could not, what it would not
-close, and the choices that are the owner's to make. Nothing here has been implemented, tested or
+close, and the design choices still open. Nothing here has been implemented, tested or
 modelled yet, and no claim below is a result.
 
 ## 1. What is still open
@@ -58,7 +58,7 @@ Why this closes the three cases, **if the witness is not rolled back with the po
   defeat), a cost that matters for a hardware witness. (The gate is still needed for the
   peer-synchronisation order; this does not replace it.)
 * The same applies to the **receive** pools. Their cursor records which of the peer's one-time MACs
-  and pads I already accepted; rewinding it re-accepts a replayed message. Covering all four pools
+  and pads were already accepted; rewinding it re-accepts a replayed message. Covering all four pools
   with the same hook closes that too.
 
 Writing the witness first means a crash between the two writes burns material (the floor ahead of the
@@ -72,7 +72,7 @@ same cursor by the existing resync, which a restart already requires.
 ## 3. What a witness is, and how strong each kind is
 
 The design is only as strong as the witness's independence from whatever is rolled back. This is the
-choice that matters, and it is the owner's.
+choice that matters.
 
 | Witness | Survives | Does not survive | Cost and notes |
 |---|---|---|---|
@@ -109,21 +109,22 @@ unwitnessed.
 | Tests | crash injection between the witness write and the cursor write (the pool already has a crash point); a restore from a backup with the witness intact (no reuse); with the witness missing (refused); concurrent reservers; the two-restored case; mutation checks on the ordering. |
 | Docs | `known-issues.md` #1 status and the operational rule, `transport-protocol.md`, `formal-model.md`, and an explicit table of which witness protects against what. |
 
-## 6. Decisions I need from the owner
+## 6. Open design questions
 
-1. **Which witness first.** I recommend the file backend plus the trait, so the pool logic, ordering and
-   tests exist and are reviewable, with the documentation saying plainly that it protects against
-   accidental restores only. A hardware backend would follow, only if you have a platform in mind.
-2. **`LEASE`.** A default of 1 MiB of each pool is my starting guess (about one write per megabyte
-   spent); this should be set from how big the pools are and how often a pair restarts. Not measured.
-3. **Strictness at open when the witness is missing:** refuse (my recommendation), or allow an
-   explicit `--unwitnessed` mode that is reported in the node's status.
-4. **Whether detection of a restore should stop the endpoint** (my recommendation: the endpoint
-   starts unsynced and reports it, and the operator decides) or burn silently.
+1. **Which witness first.** The proposal is the trait plus a file backend, so the pool logic, the
+   ordering and the tests exist and can be reviewed, with the documentation saying plainly that it
+   protects against accidental restores only. A hardware backend would follow once a target platform
+   is chosen.
+2. **`LEASE`.** A starting value of 1 MiB of each pool (about one witness write per megabyte spent).
+   Not measured; it should be set from the pool sizes and how often a pair restarts.
+3. **A missing witness at open.** Refuse to open (proposed), or allow an explicit unwitnessed mode that
+   the node's status reports.
+4. **A detected restore.** The endpoint starts unsynced and reports it, leaving the decision to the
+   operator (proposed), or the pool burns silently.
 
 ## 7. Plan
 
-1. Agree this design (decisions above). No code before that.
+1. Settle the open questions above. No code before that.
 2. Model first: add the floor to the TLA+ spec and run the loss configurations; record the result and
    its limits.
 3. The trait and the file backend in `cybermesh-entropy`, tests first (crash points, restore with the
