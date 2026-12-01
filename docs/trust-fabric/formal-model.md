@@ -12,10 +12,10 @@ The nonce challenge described below is **implemented** in `cybermesh-transport` 
 `sync_response`, `resync`). The implementation was written from the model's description and checked by
 its own tests; **the model was not re-derived from the code**, so the two can drift.
 
-Files: `formal/tla/TrustFabricResync.tla`, thirty-two `.cfg` files, and `formal/tla/run.sh`, which runs
+Files: `formal/tla/TrustFabricResync.tla`, thirty-seven `.cfg` files, and `formal/tla/run.sh`, which runs
 every configuration and checks each gives the **expected** result (needs Java and `tla2tools.jar`;
-run with TLC 2.19 from the tlaplus v1.7.4 release, a file whose checksum I did not compare with an
-upstream value).
+run with TLC 2.19 from the tlaplus v1.7.4 release, a file whose SHA-256 (`936a2620…`) was not compared with
+an upstream value).
 
 ```sh
 TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh
@@ -118,7 +118,7 @@ sequenced is not settled.
   a rate limit or a policy.
 
 Bounds for the restore pair: `MaxSends = 3`, `MaxNonce = 2`, no loss; with four messages the search did
-not finish in the time I gave it (about 2.1 million states and a growing queue), so it is a bound, not a
+not finish in the time given to it (about 2.1 million states and a growing queue), so it is a bound, not a
 proof for larger ones.
 
 ## Start-up sequencing: a rule that needs no oracle (modelled and implemented in the transport)
@@ -140,7 +140,7 @@ start quarantined) asks how the first response can then be produced.
 | `startup_both_keepflag_pad`, `_forgery` | a restore that does **not** clear the flag (`RestartOnRestore = FALSE`): the endpoint kept in memory across a disk rollback | **pad reuse is possible** (`NoPadReuse` violated); no forgery accepted in the bound (exhaustive, 40,525 distinct states) |
 | `startup_both_loss_auth` | a message lost or in flight at the restore, with the start-up rule | **violated** (`NoAuthReuse`): the rule alone does not cover loss |
 | `startup_both_loss_forgery` | the same, asking that no forgery is accepted | **violated** (`NoForgery`): a counterexample exists, so loss still allows a forgery |
-| `startup_both_loss_pad` | the same, asking that no pad is reused | no violation found at `MaxSends = 2` (894,379 distinct states, exhaustive at that bound). At `MaxSends = 3` the search did not finish: I stopped it after about 5 hours at 30 million distinct states with 11 million still queued. **Not shown for larger bounds.** |
+| `startup_both_loss_pad` | the same, asking that no pad is reused | no violation found at `MaxSends = 2` (894,379 distinct states, exhaustive at that bound). At `MaxSends = 3` the search did not finish: it was stopped after about 5 hours at 30 million distinct states with 11 million still queued. **Not shown for larger bounds.** |
 
 **What this says.** A rule that lets nobody answer while quarantined deadlocks two parties that start together, so
 somebody has to answer. Letting a quarantined party answer has a price: a restored party that answers
@@ -173,6 +173,33 @@ while quarantined) is enough to break the symmetry and exposes one party's answe
   disk rollback) keeps its flag. The rule is only as good as "opening an endpoint is every start".
 * Bounds as before: `MaxSends = 3`, `MaxNonce = 2`, one restore. Both parties restored to the same moment
   is not modelled and is still not detected.
+
+## A restore witness (proposal: `design-restore-witness.md`)
+
+The proposal keeps, outside the restored files, a per-pool **floor** that is raised before a cursor advances;
+a restore burns the cursors forward to it. The model (`Witness = TRUE`) represents this as one atomic step:
+every cursor change raises the party's floor (to the next multiple of `Lease`, capped at the pool size) and
+a restore sets each cursor to the larger of the backup and the floor. The floor itself is never rolled back.
+
+| Config | What is checked | Result |
+|---|---|---|
+| `startup_both_witness_loss` | message loss allowed, one restore, no in-step condition (the case that fails without the witness): no auth reuse, no pad reuse, no forgery, floor never below a cursor | **holds**, exhaustive (223,227 distinct states) |
+| `startup_both_witness_lease2_loss` | the same with `Lease = 2` (a restart burns more) | **holds**, exhaustive (279,367 distinct states) |
+| `startup_both_witness_keepflag` | the same, with the endpoint kept in memory across the rollback (the flag is not cleared) | **holds**, exhaustive (149,515 distinct states) |
+| `startup_both_witness_bothrestored` | both parties may each be restored (`MaxRestores = 2`), loss allowed | **holds**, exhaustive (382,531 distinct states) |
+| `startup_both_witness_recovers` | the pair still recovers after a restore (no loss, in-step) | reachable |
+
+A control without the witness and with two restores did not finish: stopped after 20 minutes at 11.5 million
+distinct states with no result, so it is not recorded as a check.
+
+**What this shows, and what it does not.** With the witness the restore never moves a cursor backwards, so
+the loss cases that fail without it do not occur in the model. That is close to true by construction: the
+check confirms the witness composes with the nonce challenge, the start-up gate and resync in the model's
+protocol, and that a larger lease only burns more. It is **not** evidence about a real witness. Not modelled:
+a crash between the witness write and the cursor write (the code's crash-injection tests would cover the
+ordering), a witness that is rolled back with the pool or that lies, the witness being unavailable, and the
+per-reservation floor read that a rollback under a live process requires. The bounds are the same small ones
+(3 slots, 3 messages, two nonces).
 
 ## What this does not show
 
