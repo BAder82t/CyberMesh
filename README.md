@@ -131,7 +131,7 @@ and tested with `cargo test --workspace`; none has been released, tagged or publ
 | Crate | What it is | Main limit |
 |---|---|---|
 | `cybermesh-sharing` | Shamir sharing over GF(2^8), Reed-Solomon robust decoding, proactive refresh | Past its error bound the decoder can return a wrong secret silently; a dishonest dealer is not detected |
-| `cybermesh-entropy` | Pool of pre-shared secret material, spent once and erased | A restored backup resurrects spent material; provenance is the operator's claim |
+| `cybermesh-entropy` | Pool of pre-shared secret material, spent once and erased; optional file-backed restore witness | A restored backup resurrects spent material unless a witness outside the restored files covers the pool; provenance is the operator's claim |
 | `cybermesh-trust` | One-time MACs, authenticated shares, trust policy and approvals | Pairwise symmetric tags: not publicly verifiable |
 | `cybermesh-transport` | Information-theoretic sessions, handshake and resynchronisation | One secret byte per plaintext byte; handshake unproved; **not a TLS replacement** |
 | `cybermesh-routing` | Min-cost routing over domain-disjoint paths, secret-flow limits | Independence is only what the domain labels say |
@@ -139,9 +139,9 @@ and tested with `cargo test --workspace`; none has been released, tagged or publ
 | `cybermesh-sim` | Deterministic simulator of routing and budgets | Simulated results, not measurements of real infrastructure |
 
 **What this is not.** It is not audited, no human domain expert has reviewed it, and it is not ready to
-protect real traffic: the [known-issues register](docs/trust-fabric/known-issues.md) lists two **critical**
-open problems (backup restoration; synchronisation between peers) and a third critical one, an
-unproved handshake. The security statements are made only inside the stated models; a bounded TLA+ model
+protect real traffic: the [known-issues register](docs/trust-fabric/known-issues.md) lists three **critical**
+open problems: backup restoration (only partly mitigated, for pools with a restore witness),
+synchronisation between peers, and an unproved handshake. The security statements are made only inside the stated models; a bounded TLA+ model
 of pool use and resynchronisation found, and then helped close, one real hole, and it is a bounded check,
 not a proof. The [literature review](docs/trust-fabric/literature-review.md) records what the cited sources
 say and what could not be read.
