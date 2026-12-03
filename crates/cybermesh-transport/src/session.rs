@@ -26,7 +26,7 @@
 
 use cybermesh_entropy::{EntropyError, Pool, Purpose};
 use cybermesh_trust::mac::{MacError, MacKey, TAG_LEN, Tag, Verifier};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zeroize::Zeroize;
 
 use crate::SecurityProfile;
@@ -131,6 +131,8 @@ pub struct Endpoint {
     /// True once a fresh sync response has been applied since this endpoint was opened. Opening
     /// an endpoint (a restart, a restore) always starts it false: nothing durable carries it.
     synced: AtomicBool,
+    /// How many restores the pools had counted when the last fresh response was applied.
+    restores_at_sync: AtomicU64,
 }
 
 impl core::fmt::Debug for Endpoint {
@@ -186,6 +188,16 @@ impl Endpoint {
                 ));
             }
         }
+        // A lease would let a restarted party's receive cursor pass the peer's send cursor, and
+        // it would then refuse the peer's sync response as stale.
+        if [&recv_enc, &recv_auth]
+            .iter()
+            .any(|p| p.witness_lease().is_some_and(|l| l != 1))
+        {
+            return Err(TransportError::BadEndpoint(
+                "receive pools must use a witness lease of 1",
+            ));
+        }
         Ok(Self {
             role,
             send_enc,
@@ -193,6 +205,7 @@ impl Endpoint {
             recv_enc,
             recv_auth,
             synced: AtomicBool::new(false),
+            restores_at_sync: AtomicU64::new(0),
         })
     }
 
@@ -204,10 +217,37 @@ impl Endpoint {
     }
 
     pub(crate) fn mark_synced(&self) {
+        self.restores_at_sync
+            .store(self.restores_counted(), Ordering::Release);
         self.synced.store(true, Ordering::Release);
     }
 
+    fn restores_counted(&self) -> u64 {
+        self.pools()
+            .iter()
+            .map(|(_, p)| p.restores_detected())
+            .sum()
+    }
+
+    /// Whether any witnessed pool has shown evidence of having been restored from an older copy,
+    /// at opening or since. Unwitnessed pools cannot tell. The pools have already burned what
+    /// may not be reused; the operator should find out why it happened.
+    ///
+    /// # Errors
+    /// Entropy errors: a pool or its witness that cannot be read.
+    pub fn restore_detected(&self) -> Result<bool, TransportError> {
+        for (_, p) in self.pools() {
+            p.stats()?;
+        }
+        Ok(self.restores_counted() > 0)
+    }
+
     fn require_synced(&self) -> Result<(), TransportError> {
+        // Look at the pools first: a rollback underneath a live endpoint closes the gate again.
+        self.restore_detected()?;
+        if self.restores_counted() != self.restores_at_sync.load(Ordering::Acquire) {
+            self.synced.store(false, Ordering::Release);
+        }
         if self.is_synced() {
             Ok(())
         } else {

@@ -1,14 +1,14 @@
 # Design: a restore witness for the entropy pools (known issue #1)
 
-Status: **proposal, nothing built.** Experimental, unaudited. This describes what would close the part of
-known issue #1 that the start-up gate (#73) and the model checks (#77) could not, what it would not
-close, and the design choices still open. Nothing here has been implemented, tested or
-modelled yet, and no claim below is a result.
+Status: **implemented in `cybermesh-entropy` and `cybermesh-transport` with a file witness; experimental,
+unaudited.** No hardware or remote witness exists. The model results (`formal-model.md`) concern an
+idealised witness and are close to true by construction; the code is checked by its tests, not by the
+model. Known issue #1 is not closed.
 
-## 1. What is still open
+## 1. The gap this addresses
 
 After the start-up gate, a restored party asks before it speaks, and a stale response is refused.
-What remains (`known-issues.md` #1, `formal-model.md` `startup_both_loss_*`):
+What remained (`known-issues.md` #1, `formal-model.md` `startup_both_loss_*`):
 
 1. **Messages lost or in flight at the restore.** The restored party reuses authentication slots and
    pad bytes it spent after its backup. The peer never received those messages, so its copy of the
@@ -24,50 +24,51 @@ rewinds that record together with the material.** Nothing outside the restored f
 Resynchronisation between peers cannot help for (1) and (2), because the peer cannot know what a
 lost message consumed.
 
-## 2. The idea
+## 2. The mechanism
 
-Keep a second, tiny record of the spend **in a different failure domain** than the pool directory:
-a *witness* holding, per pool, a **floor**: a cursor value that no byte at or beyond has been issued
-past. The pool never issues a byte beyond the floor without raising it first, and on open it burns
-forward to the floor.
+Keep a second, tiny record of the spend **in a different failure domain** than the pool directory: a
+*witness* holding, per pool, a `floor` that no issued byte lies beyond, and a `base` that the cursor can
+never legitimately be below.
 
 ```
-Witness (per pool):  floor(pool) -> u64          // durable, never decreases
-                     raise(pool, to) -> ()       // durable before it returns; refuses to lower
-
-Pool::reserve(len):  if floor > cursor:  burn forward to floor (as in open)       // catches a rollback under a live process
+Pool::reserve(len):  if cursor < what this handle last wrote:  burn to floor, count a restore
                      end = cursor + len
-                     if end > floor:  raise(pool, round_up(end, LEASE))   // 1. witness first
-                     write cursor = end, sync                              // 2. then the cursor (as today)
-                     read and erase the bytes                              // 3. then the bytes (as today)
+                     if end passes the floor (or leaves a gap below it under 8 bytes):
+                         witness: base = cursor, floor = next multiple of LEASE   // 1. witness first
+                     write cursor = end, sync                                     // 2. then the cursor
+                     read and erase the bytes                                     // 3. then the bytes
 
-Pool::open:          if floor > cursor:  write cursor = floor, sync, erase [cursor, floor)
-                     if floor - cursor > LEASE: report "restore detected"
+Pool::open:          claim the witness record exclusively
+                     if cursor > floor:  refuse (the witness was rolled back or replaced)
+                     if cursor < base:   count a restore
+                     burn forward to floor, record base = floor
 ```
 
-Why this closes the three cases, **if the witness is not rolled back with the pool**:
+Why this covers the cases in section 1, **if the witness is not rolled back with the pool**:
 
-* The restored cursor is moved to at least the highest cursor ever issued (the floor is a bound
-  above it), so every slot and pad byte that was spent, including those of lost or in-flight
-  messages, is burned. Nothing is reissued.
-* Both parties restored: each has its own witness, so each burns to its own floor. The cursors may
-  now differ, which the existing resync handles (it burns both sides to the larger one).
-* A live endpoint with a stale flag: `reserve` compares the cursor with the floor each time, so the
-  pool underneath moves forward at the next use and spent material is not offered. This needs one
-  witness read per reservation (or a cached floor, which a rollback under a live process would
-  defeat), a cost that matters for a hardware witness. (The gate is still needed for the
-  peer-synchronisation order; this does not replace it.)
-* The same applies to the **receive** pools. Their cursor records which of the peer's one-time MACs
-  and pads were already accepted; rewinding it re-accepts a replayed message. Covering all four pools
-  with the same hook closes that too.
+* The restored cursor is moved to the floor, so every slot and pad byte that was spent, including those
+  of lost or in-flight messages, is burned.
+* Both parties restored: each has its own witness and burns to its own floor; resync then brings the two
+  to the larger cursor.
+* A rollback under a live process: the handle is the only writer (the claim is exclusive) and remembers
+  its cursor, so a lower one on disk is a rollback. No witness read is needed per reservation.
+* The receive pools are covered the same way, which also stops a rollback from re-accepting a replayed
+  message.
+* A copy taken before a replenishment is shorter than the floor; it is burned to its end, and the rest of
+  the way once the material is appended again.
 
-Writing the witness first means a crash between the two writes burns material (the floor ahead of the
-cursor), never reissues it. This is the same write-ahead discipline the pool already uses for the
-cursor and its data.
+Writing the witness first means a crash between the two writes burns material and never reissues it.
 
-`LEASE` trades cost against waste: the witness is written once per lease, but a normal restart burns up
-to the rest of the current lease (the floor is a rounded-up boundary). Both peers are brought to the
-same cursor by the existing resync, which a restart already requires.
+**Lease.** `LEASE` trades witness writes against waste: the witness is written about once per lease, and a
+restart burns up to about one lease (plus at most 7 bytes) of each leased pool. A peer's resync
+`max_burn` must allow that. A pool smaller than the lease is burned whole at the first restart. **Receive
+pools must use a lease of 1** (the endpoint refuses otherwise): a larger one would move a restarted
+party's receive cursor past its peer's send cursor, and it would then refuse the peer's sync response as
+stale.
+
+**Restore detection** is evidence, not a guarantee: a rollback that stays at or above `base` is
+neutralised by the burn without being counted at open. A detected restore leaves the endpoint unsynced
+(`Endpoint::restore_detected`), including when it happens under a live endpoint.
 
 ## 3. What a witness is, and how strong each kind is
 
@@ -98,38 +99,34 @@ unwitnessed.
 * **Issues #2 and #3** (multiplexing, the handshake proof) are untouched.
 * Two peers each restored **and** their witnesses lost: undetected, as today.
 
-## 5. Changes it would need
+## 5. What was built
 
-| Where | Change |
+| Where | What |
 |---|---|
-| `cybermesh-entropy` | a `Witness` trait; `Pool::create`/`open` take a witness (or an explicit `Unwitnessed` marker); the raise-before-advance step in `reserve_locked`, `burn`/resync paths and replenish bookkeeping; burn-to-floor on open; a `RestoreDetected` signal; a file backend. |
-| `cybermesh-transport` | surface the detection (an `Endpoint` that opens on a rolled-back pool reports it and is unsynced); no protocol change, sizes and `VERSION` stay. |
-| `cybermesh-node` / config | where the witness lives; refuse to start without one unless the operator opts out explicitly; report the mode. |
-| Model | extend `TrustFabricResync.tla` with a floor: a restore sets each cursor to the larger of the backup and the floor. Expected to make the loss configurations hold, but **this is close to true by construction**: it checks the interaction with the existing resync and gate, not the witness. State that in the results. |
-| Tests | crash injection between the witness write and the cursor write (the pool already has a crash point); a restore from a backup with the witness intact (no reuse); with the witness missing (refused); concurrent reservers; the two-restored case; mutation checks on the ordering. |
-| Docs | `known-issues.md` #1 status and the operational rule, `transport-protocol.md`, `formal-model.md`, and an explicit table of which witness protects against what. |
+| `cybermesh-entropy` | `Witness` and `WitnessClaim` traits, `FileWitness`; every `Pool::create` and `open` states `Witnessing::Unwitnessed` or `Witnessed { witness, lease }`. A pool created with a witness cannot be opened without it, and one created without cannot gain one. A missing, corrupt, busy or rolled-back witness stops the pool. A witness inside the pool directory is refused. |
+| `cybermesh-transport` | receive pools need a lease of 1; `Endpoint::restore_detected`; a restore seen under a live endpoint closes the handshake gate until the next resync; resync may follow a peer to the end of a pool across a gap shorter than a reservation. Message formats and `VERSION` are unchanged. |
+| `cybermesh-node` | nothing: the node does not use the pools. |
 
-## 6. Open design questions
+Operational limits of the file witness:
 
-1. **Which witness first.** The proposal is the trait plus a file backend, so the pool logic, the
-   ordering and the tests exist and can be reviewed, with the documentation saying plainly that it
-   protects against accidental restores only. A hardware backend would follow once a target platform
-   is chosen.
-2. **`LEASE`.** A starting value of 1 MiB of each pool (about one witness write per megabyte spent).
-   Not measured; it should be set from the pool sizes and how often a pair restarts.
-3. **A missing witness at open.** Refuse to open (proposed), or allow an explicit unwitnessed mode that
-   the node's status reports.
-4. **A detected restore.** The endpoint starts unsynced and reports it, leaving the decision to the
-   operator (proposed), or the pool burns silently.
+* Use one witness directory per party, outside everything that backs up or restores the pool directory.
+  Only containment in the pool directory is checked; a shared volume or disk image is not detected.
+* A crash during creation of a witnessed pool can leave a pool without a record, or a record without a
+  pool. Nothing has been issued; the leftover files have to be removed by hand.
+* Both record slots sit in one small file, so a torn sector can lose both. The pool then stops.
 
-## 7. Plan
+## 6. Design choices taken
 
-1. Settle the open questions above. No code before that.
-2. Model first (done, `formal-model.md`): the floor was added to the TLA+ spec and the loss, kept-flag and
-   both-restored configurations hold under it, with the limits stated there.
-3. The trait and the file backend in `cybermesh-entropy`, tests first (crash points, restore with the
-   witness intact and missing).
-4. Wire it into the transport and the node, with the unwitnessed mode explicit.
-5. Update `known-issues.md`: #1 moves from "Unresolved" to "Mitigated, given an independent witness"
-   at most; it stays Critical until a witness with a real independence guarantee is in use and the
-   whole protocol has an independent review.
+* The first backend is the file witness. A hardware backend waits for a target platform.
+* The lease is chosen per pool at open. 1 MiB is a starting suggestion for send pools and has not been
+  measured.
+* There is no fallback to unwitnessed operation: it is a property fixed at creation.
+* A detected restore leaves the endpoint unsynced and reports it.
+
+## 7. What remains
+
+* A witness that a disk or machine rollback cannot reach (hardware or remote).
+* Measurement of lease sizes and of the cost of the extra writes (a lease of 1 on the receive pools
+  doubles the synced writes there).
+* An independent review. Known issue #1 stays Critical until a witness with a real independence guarantee
+  is in use and the whole protocol has been reviewed.

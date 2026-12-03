@@ -7,7 +7,7 @@ other columns say what the repository does today and what would close the item.
 
 | # | Issue | Severity | Status | What exists now | What would close it |
 |---|---|---|---|---|---|
-| 1 | Complete entropy-pool backup restoration can resurrect consumed secrets | Critical | Unresolved | See below | An external monotonic counter or witness that survives the pool being restored, or a policy and tooling that make restores impossible |
+| 1 | Complete entropy-pool backup restoration can resurrect consumed secrets | Critical | Partly mitigated for witnessed pools | See below | An external monotonic counter or witness that survives the pool being restored, or a policy and tooling that make restores impossible |
 | 2 | Secret-resource synchronisation between peers | Critical | Unresolved | See below | Authenticated, multiplexed agreement on pool offsets, with a defined recovery when parties disagree |
 | 3 | Information-theoretic authenticated handshake | Critical | Not demonstrated | A MAC-based handshake with transcript binding (`transport-protocol.md`) | A composable security statement and proof for the whole protocol, and a machine-checked model |
 | 4 | Independent verification of entropy provenance | High | Operator-declared | `Provenance` is a label the operator sets; pools refuse pseudorandom and public declarations | Nothing in software can verify it: needs an out-of-band provisioning ceremony and attestation |
@@ -17,6 +17,15 @@ other columns say what the repository does today and what would close the item.
 | 8 | Publicly verifiable unconditional authentication | Research | Not provided | Symmetric MACs only: the receiver could forge | Unconditionally secure signature schemes need per-user signing and verification and explicit dispute-resolution trust assumptions (Swanson and Stinson); not implemented |
 
 ## 1. Backup restoration
+
+**Restore witness.** A pool can be created with a witness kept outside its directory
+(`design-restore-witness.md`). The witness records how far the pool has been spent; the pool burns
+forward to it when opened and when it sees its files rolled back under it. Tested: spent bytes are not
+reissued after a restore of the pool files, including with a record lost in flight and with both
+parties restored (`cybermesh-entropy`, `witness_tests.rs`; `cybermesh-transport`,
+`resync/witness_tests.rs`). It protects **only against what does not roll the witness back too**: the
+only backend is a file, which a whole-disk rollback or a virtual-machine snapshot takes with it. The
+rest of this section describes **unwitnessed** pools.
 
 A complete copy of a pool directory brings back the cursor **and** the unerased material.
 Tested (`cybermesh-transport`, `resync/tests.rs`):
@@ -60,7 +69,8 @@ Tested (`cybermesh-transport`, `resync/tests.rs`):
   original state, which is why this stays Critical.
 
 Operational rule until it is closed: **no backups of pool directories**, and treat any restore
-or disk image rollback as a full compromise of the affected pools.
+or disk image rollback as a full compromise of the affected pools. A file witness does not change the
+second part: a disk image rollback restores it as well.
 
 ## 2. Synchronisation between peers
 

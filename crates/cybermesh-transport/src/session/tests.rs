@@ -31,11 +31,24 @@ fn make(dir: &Path, tag: u8, enc: usize, auth: usize, prov: Provenance) -> Pool 
     } else {
         (Purpose::Authentication, auth)
     };
-    Pool::create(dir, PoolId([tag; 16]), purpose, prov, &fixture(tag, n)).unwrap()
+    Pool::create(
+        dir,
+        PoolId([tag; 16]),
+        purpose,
+        prov,
+        &fixture(tag, n),
+        cybermesh_entropy::Witnessing::Unwitnessed,
+    )
+    .unwrap()
 }
 
 pub(crate) fn open(dir: &Path, tag: u8) -> Pool {
-    Pool::open(dir, PoolId([tag; 16])).unwrap()
+    Pool::open(
+        dir,
+        PoolId([tag; 16]),
+        cybermesh_entropy::Witnessing::Unwitnessed,
+    )
+    .unwrap()
 }
 
 /// Two parties, each with its own directory holding identical copies of the four pools.
