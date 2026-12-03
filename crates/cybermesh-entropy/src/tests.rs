@@ -18,6 +18,7 @@ fn new_pool(dir: &Path, n: usize) -> Pool {
         Purpose::Encryption,
         Provenance::ProvisionedShared,
         &material(n),
+        Witnessing::Unwitnessed,
     )
     .unwrap()
 }
@@ -110,7 +111,15 @@ fn length_bounds() {
 fn unsuitable_randomness_is_refused() {
     let d = tempfile::tempdir().unwrap();
     for p in [Provenance::Pseudorandom, Provenance::Public] {
-        let e = Pool::create(d.path(), ID, Purpose::Encryption, p, &material(32)).unwrap_err();
+        let e = Pool::create(
+            d.path(),
+            ID,
+            Purpose::Encryption,
+            p,
+            &material(32),
+            Witnessing::Unwitnessed,
+        )
+        .unwrap_err();
         assert!(matches!(e, EntropyError::Unsuitable(q) if q == p));
         assert!(!p.is_secret() && !p.is_shared_secret());
     }
@@ -123,7 +132,8 @@ fn unsuitable_randomness_is_refused() {
             ID,
             Purpose::Local,
             Provenance::LocalSecret,
-            &material(8)
+            &material(8),
+            Witnessing::Unwitnessed
         )
         .is_ok()
     );
@@ -139,7 +149,8 @@ fn will_not_overwrite_and_validates_what_it_opens() {
             ID,
             Purpose::Encryption,
             Provenance::QuantumShared,
-            &material(32)
+            &material(32),
+            Witnessing::Unwitnessed
         ),
         Err(EntropyError::Exists)
     ));
@@ -149,7 +160,8 @@ fn will_not_overwrite_and_validates_what_it_opens() {
             PoolId([1; 16]),
             Purpose::Local,
             Provenance::Public,
-            &[1]
+            &[1],
+            Witnessing::Unwitnessed
         ),
         Err(EntropyError::Unsuitable(_))
     ));
@@ -159,7 +171,8 @@ fn will_not_overwrite_and_validates_what_it_opens() {
             PoolId([2; 16]),
             Purpose::Local,
             Provenance::LocalSecret,
-            &[]
+            &[],
+            Witnessing::Unwitnessed
         ),
         Err(EntropyError::InvalidLength)
     ));
@@ -170,11 +183,11 @@ fn will_not_overwrite_and_validates_what_it_opens() {
     std::fs::copy(&pp, &op).unwrap();
     std::fs::copy(&cp, &oc).unwrap();
     assert!(matches!(
-        Pool::open(d.path(), other),
+        Pool::open(d.path(), other, Witnessing::Unwitnessed),
         Err(EntropyError::Corrupt(_))
     ));
     // Reopening the genuine one works and keeps its labels.
-    let p = Pool::open(d.path(), ID).unwrap();
+    let p = Pool::open(d.path(), ID, Witnessing::Unwitnessed).unwrap();
     assert_eq!(
         (p.purpose(), p.provenance()),
         (Purpose::Encryption, Provenance::ProvisionedShared)
@@ -194,7 +207,7 @@ fn files_are_private_and_loose_permissions_are_refused() {
     );
     std::fs::set_permissions(&pp, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
-        Pool::open(d.path(), ID),
+        Pool::open(d.path(), ID, Witnessing::Unwitnessed),
         Err(EntropyError::Permissions)
     ));
 }
@@ -207,7 +220,7 @@ fn a_crash_after_the_cursor_burns_material_and_never_reissues_it() {
     assert!(matches!(pool.reserve(16), Err(EntropyError::Injected)));
     drop(pool);
     // Restart: the 16 bytes are gone for good, and the next reservation starts after them.
-    let pool = Pool::open(d.path(), ID).unwrap();
+    let pool = Pool::open(d.path(), ID, Witnessing::Unwitnessed).unwrap();
     assert_eq!(pool.stats().unwrap().consumed, 16);
     let r = pool.reserve(16).unwrap();
     assert_eq!(r.offset(), 16);
@@ -224,7 +237,7 @@ fn restoring_an_old_cursor_cannot_reissue_spent_bytes() {
     drop(pool);
     // Attacker (or a bad restore) puts the old cursor back.
     std::fs::write(&cp, &old_cursor).unwrap();
-    let pool = Pool::open(d.path(), ID).unwrap();
+    let pool = Pool::open(d.path(), ID, Witnessing::Unwitnessed).unwrap();
     assert_eq!(pool.stats().unwrap().consumed, 0);
     // The region it points at is erased, so it fails closed instead of reusing bytes...
     assert!(matches!(pool.reserve(16), Err(EntropyError::Burned)));
@@ -245,7 +258,7 @@ fn a_torn_cursor_write_falls_back_to_the_other_slot_and_both_bad_fails_closed() 
     // Tear the newest slot (slot 1).
     raw[SLOT_LEN + 3] ^= 0xff;
     std::fs::write(&cp, &raw).unwrap();
-    let pool = Pool::open(d.path(), ID).unwrap();
+    let pool = Pool::open(d.path(), ID, Witnessing::Unwitnessed).unwrap();
     assert_eq!(pool.stats().unwrap().consumed, 0, "older slot");
     // Spent region is erased, so the fallback cannot reissue it.
     assert!(matches!(pool.reserve(16), Err(EntropyError::Burned)));
@@ -256,13 +269,13 @@ fn a_torn_cursor_write_falls_back_to_the_other_slot_and_both_bad_fails_closed() 
     raw[SLOT_LEN] ^= 0xff;
     std::fs::write(&cp, &raw).unwrap();
     assert!(matches!(
-        Pool::open(d.path(), ID),
+        Pool::open(d.path(), ID, Witnessing::Unwitnessed),
         Err(EntropyError::Corrupt(_))
     ));
     // A truncated cursor file too.
     std::fs::write(&cp, &raw[..10]).unwrap();
     assert!(matches!(
-        Pool::open(d.path(), ID),
+        Pool::open(d.path(), ID, Witnessing::Unwitnessed),
         Err(EntropyError::Corrupt(_))
     ));
 }
@@ -276,7 +289,7 @@ fn a_cursor_beyond_the_pool_is_corrupt() {
     raw[..SLOT_LEN].copy_from_slice(&encode_slot(ID, 5, 1_000));
     std::fs::write(&cp, &raw).unwrap();
     assert!(matches!(
-        Pool::open(d.path(), ID),
+        Pool::open(d.path(), ID, Witnessing::Unwitnessed),
         Err(EntropyError::Corrupt(_))
     ));
 }
@@ -292,7 +305,7 @@ fn concurrent_threads_and_separate_handles_never_share_a_byte() {
         .map(|_| {
             let dir = dir.clone();
             std::thread::spawn(move || {
-                let pool = Pool::open(&dir, ID).unwrap();
+                let pool = Pool::open(&dir, ID, Witnessing::Unwitnessed).unwrap();
                 (0..50)
                     .map(|_| {
                         let r = pool.reserve(16).unwrap();
@@ -315,7 +328,7 @@ fn concurrent_threads_and_separate_handles_never_share_a_byte() {
         offsets.iter().copied().collect::<Vec<_>>(),
         (0..400).map(|i| i * 16).collect::<Vec<_>>()
     );
-    let pool = Pool::open(&dir, ID).unwrap();
+    let pool = Pool::open(&dir, ID, Witnessing::Unwitnessed).unwrap();
     assert_eq!(pool.stats().unwrap().remaining, 0);
     assert!(matches!(
         pool.reserve(8),
@@ -413,7 +426,7 @@ fn peeking_refuses_spent_out_of_range_and_erased_regions() {
     pool.reserve(16).unwrap();
     drop(pool);
     std::fs::write(&cp, &old).unwrap();
-    let pool = Pool::open(d.path(), ID).unwrap();
+    let pool = Pool::open(d.path(), ID, Witnessing::Unwitnessed).unwrap();
     assert!(matches!(
         pool.peek_unspent(24, 16),
         Err(EntropyError::Burned)

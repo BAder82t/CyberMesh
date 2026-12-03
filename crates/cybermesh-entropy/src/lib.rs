@@ -34,10 +34,18 @@
 //! If an old cursor is restored, the regions it points to were erased, so the pool fails closed
 //! with [`EntropyError::Burned`] rather than issuing zeros or reused bytes.
 //!
+//! # Restore witnesses
+//!
+//! A pool is opened either [`Witnessing::Unwitnessed`] or with a [`Witness`] kept outside its
+//! directory, which is chosen when it is created and cannot be dropped later. A witnessed pool
+//! raises the witness's floor before it advances its cursor, burns forward to the floor when it
+//! is opened, and holds the witness record exclusively while open.
+//!
 //! # Not covered
 //!
-//! * A restore of the *whole* pool directory from a backup resurrects erased material and cannot
-//!   be detected locally. An external monotonic counter would be needed.
+//! * A restore of the *whole* pool directory from a backup resurrects erased material. An
+//!   unwitnessed pool cannot detect it; a witnessed one is protected only as far as its witness
+//!   is independent of what was restored (see [`witness`]).
 //! * Both parties must consume matching regions in the same order; this crate manages one
 //!   party's copy and does not synchronise peers.
 //! * Erasure is a file overwrite. Journaling file systems, snapshots and flash wear levelling can
@@ -54,7 +62,12 @@ use std::sync::Mutex;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+pub mod witness;
+pub use witness::{FileWitness, Mark, Witness, WitnessClaim, WitnessError};
+
 const MAGIC: &[u8; 8] = b"CMEPOOL1";
+/// Header of a pool that may only be opened with its witness.
+const MAGIC_WITNESSED: &[u8; 8] = b"CMEPOOLW";
 const HEADER_LEN: u64 = 8 + 1 + 1 + 16;
 const SLOT_LEN: usize = 24;
 /// Smallest reservation: erased regions are recognised by being all zero, which is only
@@ -84,6 +97,18 @@ pub enum EntropyError {
     Permissions,
     #[error("pool already exists")]
     Exists,
+    #[error(transparent)]
+    Witness(#[from] WitnessError),
+    #[error("this pool was created with a witness and cannot be used without it")]
+    WitnessRequired,
+    #[error("this pool was created without a witness")]
+    NotWitnessed,
+    #[error("the witness is stored inside the pool directory, so a restore would restore it too")]
+    WitnessInsidePool,
+    #[error("the witness is behind the pool: it was rolled back or replaced")]
+    WitnessBehind,
+    #[error("a witness lease must be at least 1")]
+    InvalidLease,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[cfg(test)]
@@ -224,6 +249,56 @@ impl Reservation {
 struct Files {
     pool: File,
     cursor: File,
+    guard: Option<Guard>,
+}
+
+/// Whether a pool is guarded against restores.
+#[derive(Clone, Copy)]
+pub enum Witnessing<'a> {
+    /// No witness: **a restore of the pool directory brings spent material back, undetected.**
+    Unwitnessed,
+    /// Guarded by `witness`. The floor is raised in multiples of `lease` bytes: a larger lease
+    /// writes the witness less often and burns more (less than about one lease) at each restart.
+    Witnessed {
+        witness: &'a dyn Witness,
+        lease: u64,
+    },
+}
+
+impl core::fmt::Debug for Witnessing<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unwitnessed => f.write_str("Unwitnessed"),
+            Self::Witnessed { lease, .. } => f
+                .debug_struct("Witnessed")
+                .field("lease", lease)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// A witnessed pool's state while open.
+struct Guard {
+    claim: Box<dyn WitnessClaim>,
+    lease: u64,
+    /// The cursor as this handle last left it. Only this handle moves it (the claim is
+    /// exclusive), so a lower value on disk means the files were rolled back underneath it.
+    seen: u64,
+    /// Everything below this must be burned as soon as the pool holds it.
+    must_reach: u64,
+    restores: u64,
+}
+
+/// The floor to record before issuing bytes up to `end`: a multiple of `lease` (capped at the
+/// pool's size) that is either `end` itself or far enough beyond it to be burned as one region.
+fn next_floor(end: u64, lease: u64, cap: u64) -> u64 {
+    let min = MIN_RESERVATION as u64;
+    let mut f = end.div_ceil(lease).saturating_mul(lease);
+    if f != end && f - end < min {
+        f = (end + min).div_ceil(lease).saturating_mul(lease);
+    }
+    let f = f.min(cap);
+    if f - end < min { end } else { f }
 }
 
 /// A pool of one-time secret material on disk.
@@ -234,6 +309,8 @@ pub struct Pool {
     files: Mutex<Files>,
     #[cfg(test)]
     crash_after_cursor: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    crash_after_witness: std::sync::atomic::AtomicBool,
 }
 
 impl core::fmt::Debug for Pool {
@@ -328,6 +405,31 @@ fn write_cursor(f: &mut File, id: PoolId, seq: u64, cursor: u64) -> Result<(), E
     Ok(())
 }
 
+fn check_witnessing(dir: &Path, witnessing: Witnessing<'_>) -> Result<(), EntropyError> {
+    match witnessing {
+        Witnessing::Unwitnessed => Ok(()),
+        Witnessing::Witnessed { lease: 0, .. } => Err(EntropyError::InvalidLease),
+        Witnessing::Witnessed { witness, .. } if witness.lies_within(dir) => {
+            Err(EntropyError::WitnessInsidePool)
+        }
+        Witnessing::Witnessed { .. } => Ok(()),
+    }
+}
+
+/// Overwrite `[from, to)` of the pool's material with zeros (best-effort erasure).
+fn erase(pool: &mut File, from: u64, to: u64) -> Result<(), EntropyError> {
+    let zeros = [0u8; 4096];
+    pool.seek(SeekFrom::Start(HEADER_LEN + from))?;
+    let mut left = to - from;
+    while left > 0 {
+        let n = left.min(zeros.len() as u64);
+        pool.write_all(&zeros[..n as usize])?;
+        left -= n;
+    }
+    pool.sync_data()?;
+    Ok(())
+}
+
 fn capacity(pool: &File) -> Result<u64, EntropyError> {
     pool.metadata()?
         .len()
@@ -348,7 +450,9 @@ impl Pool {
         purpose: Purpose,
         provenance: Provenance,
         material: &[u8],
+        witnessing: Witnessing<'_>,
     ) -> Result<Self, EntropyError> {
+        check_witnessing(dir, witnessing)?;
         if !provenance.is_secret() {
             return Err(EntropyError::Unsuitable(provenance));
         }
@@ -375,7 +479,10 @@ impl Pool {
             }
         };
         let mut head = Vec::with_capacity(HEADER_LEN as usize);
-        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(match witnessing {
+            Witnessing::Unwitnessed => MAGIC,
+            Witnessing::Witnessed { .. } => MAGIC_WITNESSED,
+        });
         head.push(provenance as u8);
         head.push(purpose as u8);
         head.extend_from_slice(&id.0);
@@ -389,7 +496,16 @@ impl Pool {
         if let Ok(d) = File::open(dir) {
             let _ = d.sync_all();
         }
-        Ok(Self::from_parts(id, purpose, provenance, pool, cursor))
+        let created = Self::from_parts(id, purpose, provenance, pool, cursor);
+        if let Witnessing::Witnessed { witness, lease } = witnessing {
+            if let Err(e) = witness.enroll(id) {
+                let _ = std::fs::remove_file(&pp);
+                let _ = std::fs::remove_file(&cp);
+                return Err(e.into());
+            }
+            created.attach(witness, lease)?;
+        }
+        Ok(created)
     }
 
     fn from_parts(
@@ -403,9 +519,15 @@ impl Pool {
             id,
             purpose,
             provenance,
-            files: Mutex::new(Files { pool, cursor }),
+            files: Mutex::new(Files {
+                pool,
+                cursor,
+                guard: None,
+            }),
             #[cfg(test)]
             crash_after_cursor: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            crash_after_witness: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -414,7 +536,8 @@ impl Pool {
     /// # Errors
     /// [`EntropyError::Corrupt`] (fail closed) if the header or cursor state is damaged or
     /// belongs to another pool, [`EntropyError::Permissions`], or an I/O error.
-    pub fn open(dir: &Path, id: PoolId) -> Result<Self, EntropyError> {
+    pub fn open(dir: &Path, id: PoolId, witnessing: Witnessing<'_>) -> Result<Self, EntropyError> {
+        check_witnessing(dir, witnessing)?;
         let (pp, cp) = paths(dir, id);
         let mut pool = open_rw(&pp, false)?;
         let mut cursor = open_rw(&cp, false)?;
@@ -423,8 +546,14 @@ impl Pool {
         let mut head = [0u8; HEADER_LEN as usize];
         pool.read_exact(&mut head)
             .map_err(|_| EntropyError::Corrupt("pool header truncated"))?;
-        if &head[..8] != MAGIC || head[10..26] != id.0 {
+        let witnessed = &head[..8] == MAGIC_WITNESSED;
+        if !(witnessed || &head[..8] == MAGIC) || head[10..26] != id.0 {
             return Err(EntropyError::Corrupt("bad magic or pool id"));
+        }
+        match witnessing {
+            Witnessing::Unwitnessed if witnessed => return Err(EntropyError::WitnessRequired),
+            Witnessing::Witnessed { .. } if !witnessed => return Err(EntropyError::NotWitnessed),
+            _ => {}
         }
         let provenance = Provenance::from_u8(head[8])
             .filter(|p| p.is_secret())
@@ -434,7 +563,133 @@ impl Pool {
         if cur > capacity(&pool)? {
             return Err(EntropyError::Corrupt("cursor beyond pool"));
         }
-        Ok(Self::from_parts(id, purpose, provenance, pool, cursor))
+        let opened = Self::from_parts(id, purpose, provenance, pool, cursor);
+        if let Witnessing::Witnessed { witness, lease } = witnessing {
+            opened.attach(witness, lease)?;
+        }
+        Ok(opened)
+    }
+
+    /// Claim the witness record and burn forward to its floor.
+    fn attach(&self, witness: &dyn Witness, lease: u64) -> Result<(), EntropyError> {
+        let claim = witness.claim(self.id)?;
+        let mark = claim.mark();
+        let mut g = self.lock()?;
+        let r = (|| {
+            let (_, cur) = read_cursor(&mut g.cursor, self.id)?;
+            if cur > mark.floor {
+                return Err(EntropyError::WitnessBehind);
+            }
+            // The floor is capped at the pool's size when it is written and a pool only grows,
+            // so a floor beyond the end also shows an older copy.
+            let rolled_back = cur < mark.base || mark.floor > capacity(&g.pool)?;
+            g.guard = Some(Guard {
+                claim,
+                lease,
+                seen: cur,
+                must_reach: mark.floor,
+                restores: u64::from(rolled_back),
+            });
+            self.settle(&mut g)
+        })();
+        let _ = g.cursor.unlock();
+        r
+    }
+
+    /// Bring a witnessed pool to where its witness and this handle say it must be: detect a
+    /// rollback underneath the handle and burn what may not be offered again.
+    fn settle(&self, g: &mut Files) -> Result<(), EntropyError> {
+        let Files {
+            pool,
+            cursor,
+            guard,
+        } = g;
+        let Some(guard) = guard else {
+            return Ok(());
+        };
+        let (seq, cur) = read_cursor(cursor, self.id)?;
+        if cur > guard.claim.mark().floor {
+            return Err(EntropyError::Corrupt(
+                "cursor passed the witness floor while the claim was held",
+            ));
+        }
+        // Ahead of the handle but within the floor: a cursor write of this handle that reported
+        // an error after it landed. Moving forward only burns, so take it.
+        guard.seen = guard.seen.max(cur);
+        if cur < guard.seen {
+            guard.restores += 1;
+            guard.must_reach = guard.claim.mark().floor;
+        }
+        let target = guard.seen.max(guard.must_reach.min(capacity(pool)?));
+        if cur < target {
+            write_cursor(cursor, self.id, seq + 1, target)?;
+            erase(pool, cur, target)?;
+            // Record the burn, so that a rollback to before it is recognised later.
+            let mark = guard.claim.mark();
+            guard.claim.raise(Mark {
+                base: mark.base.max(target),
+                floor: mark.floor.max(target),
+            })?;
+        }
+        guard.seen = target;
+        Ok(())
+    }
+
+    /// Burn everything that remains, so that the cursor sits at the end of the pool. Used to
+    /// follow a peer to the end when what is left is too short for a reservation.
+    ///
+    /// # Errors
+    /// Corrupt state, a witness failure or an I/O error.
+    pub fn discard_rest(&self) -> Result<(), EntropyError> {
+        let mut g = self.lock()?;
+        let r = (|| {
+            self.settle(&mut g)?;
+            let (seq, cur) = read_cursor(&mut g.cursor, self.id)?;
+            let cap = capacity(&g.pool)?;
+            if cur >= cap {
+                return Ok(());
+            }
+            if let Some(guard) = &mut g.guard {
+                let mark = guard.claim.mark();
+                guard.claim.raise(Mark {
+                    base: mark.base.max(cur),
+                    floor: mark.floor.max(cap),
+                })?;
+            }
+            write_cursor(&mut g.cursor, self.id, seq + 1, cap)?;
+            if let Some(guard) = &mut g.guard {
+                guard.seen = cap;
+            }
+            erase(&mut g.pool, cur, cap)
+        })();
+        let _ = g.cursor.unlock();
+        r
+    }
+
+    /// True if this pool is guarded by a witness; then its lease in bytes.
+    #[must_use]
+    pub fn witness_lease(&self) -> Option<u64> {
+        let g = self.files.lock().ok()?;
+        g.guard.as_ref().map(|w| w.lease)
+    }
+
+    /// The witness floor of a witnessed pool.
+    #[must_use]
+    pub fn witness_floor(&self) -> Option<u64> {
+        let g = self.files.lock().ok()?;
+        g.guard.as_ref().map(|w| w.claim.mark().floor)
+    }
+
+    /// How many times this handle has seen evidence that the pool files were rolled back. A
+    /// rollback that stays within the last lease may be neutralised without being counted at
+    /// open. Always zero for an unwitnessed pool, which cannot tell.
+    #[must_use]
+    pub fn restores_detected(&self) -> u64 {
+        self.files
+            .lock()
+            .ok()
+            .and_then(|g| g.guard.as_ref().map(|w| w.restores))
+            .unwrap_or(0)
     }
 
     /// Pool id.
@@ -470,6 +725,7 @@ impl Pool {
     pub fn stats(&self) -> Result<Stats, EntropyError> {
         let mut g = self.lock()?;
         let r = (|| {
+            self.settle(&mut g)?;
             let (_, consumed) = read_cursor(&mut g.cursor, self.id)?;
             let capacity = capacity(&g.pool)?;
             Ok(Stats {
@@ -510,6 +766,7 @@ impl Pool {
     }
 
     fn reserve_locked(&self, g: &mut Files, len: usize) -> Result<Reservation, EntropyError> {
+        self.settle(g)?;
         let (seq, cur) = read_cursor(&mut g.cursor, self.id)?;
         let cap = capacity(&g.pool)?;
         let end =
@@ -519,8 +776,29 @@ impl Pool {
                     remaining: cap.saturating_sub(cur),
                     requested: len,
                 })?;
+        // 0. The witness first: it must never be behind the cursor.
+        if let Some(guard) = &mut g.guard {
+            let mark = guard.claim.mark();
+            let gap = mark.floor.checked_sub(end);
+            if gap.is_none_or(|g| g != 0 && g < MIN_RESERVATION as u64) {
+                guard.claim.raise(Mark {
+                    base: cur,
+                    floor: next_floor(end, guard.lease, cap).max(mark.floor),
+                })?;
+            }
+            #[cfg(test)]
+            if self
+                .crash_after_witness
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(EntropyError::Injected);
+            }
+        }
         // 1. Write-ahead: the region is spent from here on, whatever happens next.
         write_cursor(&mut g.cursor, self.id, seq + 1, end)?;
+        if let Some(guard) = &mut g.guard {
+            guard.seen = end;
+        }
         #[cfg(test)]
         if self
             .crash_after_cursor
@@ -569,6 +847,7 @@ impl Pool {
         }
         let mut g = self.lock()?;
         let r = (|| {
+            self.settle(&mut g)?;
             let (_, cursor) = read_cursor(&mut g.cursor, self.id)?;
             if offset < cursor {
                 return Err(EntropyError::AlreadySpent { offset, cursor });
@@ -613,3 +892,5 @@ impl Pool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod witness_tests;

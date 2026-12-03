@@ -146,12 +146,19 @@ memory only (a restart or restore clears it), the endpoint a `Session` hands bac
 the code was tested against the rule, not re-modelled. An endpoint kept in memory across a rollback of
 its disk keeps its flag, and nothing stops a caller using the pools without an `Endpoint`.
 
-**What it does not fix.** A message of the restored party's that was lost or in flight at the restore:
+**What it does not fix** (with unwitnessed pools). A message of the restored party's that was lost or in flight at the restore:
 its slot was used and seen on the wire, but the peer never accepted it, so the restored party reuses
 it and no exchange can tell it (needs durable local state, #1). Both parties restored to the same
 moment is not detected. Nonce uniqueness is assumed (a whole-VM restore can also restore the random
 number generator), and so is that a `SyncRequest` does not outlive the restore: a process that keeps a
-request while only its disk is rolled back could still accept a response made for that request. **A forged request costs the responder 32 authentication bytes** and leaves the pair
+request while only its disk is rolled back could still accept a response made for that request. 
+
+**With witnessed pools** (`design-restore-witness.md`) the pool burns forward past everything its witness
+says was spent, which covers lost and in-flight messages and both parties restored, as long as the
+witness was not rolled back too. Receive pools must use a lease of 1. After a restart, a peer's
+`max_burn` has to allow about one lease. No message format changes.
+
+**A forged request costs the responder 32 authentication bytes** and leaves the pair
 out of step until a resync; this is pinned by a test as a known cost and is in line with availability not
 being protected.
 

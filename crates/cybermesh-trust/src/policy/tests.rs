@@ -275,6 +275,7 @@ fn block(pid: u32, slots: usize, purpose: Purpose) -> (Reservation, Reservation)
             purpose,
             Provenance::ProvisionedShared,
             &material,
+            cybermesh_entropy::Witnessing::Unwitnessed,
         )
         .unwrap();
         pool.reserve(16 * (1 + slots)).unwrap()

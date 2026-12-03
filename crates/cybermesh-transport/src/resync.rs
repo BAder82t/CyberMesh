@@ -300,7 +300,9 @@ impl Endpoint {
                     max: max_burn,
                 });
             }
-            if skipped != 0 && skipped < MIN_RESERVATION as u64 {
+            // A gap too small to reserve can only be bridged if it runs to the end of the pool (a
+            // witnessed peer that restarted there): the rest is then discarded.
+            if skipped != 0 && skipped < MIN_RESERVATION as u64 && target != st.capacity {
                 return Err(TransportError::Misaligned {
                     pool: pname,
                     gap: skipped,
@@ -313,6 +315,10 @@ impl Endpoint {
         let mut burned = [0u64; 4];
         for (i, (_, pool)) in self.pools().into_iter().enumerate() {
             let mut left = plan[i];
+            if (1..MIN_RESERVATION as u64).contains(&left) {
+                pool.discard_rest()?;
+                left = 0;
+            }
             while left > 0 {
                 let mut chunk = left.min(MAX_RESERVATION as u64);
                 if (1..MIN_RESERVATION as u64).contains(&(left - chunk)) {
@@ -340,3 +346,5 @@ impl Endpoint {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod witness_tests;

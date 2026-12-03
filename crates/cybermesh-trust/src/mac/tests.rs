@@ -24,6 +24,7 @@ fn pool(dir: &Path, tag: u8, purpose: Purpose, n: usize) -> Pool {
         purpose,
         Provenance::ProvisionedShared,
         &fixture(42, n),
+        cybermesh_entropy::Witnessing::Unwitnessed,
     )
     .unwrap()
 }

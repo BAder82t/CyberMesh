@@ -174,9 +174,9 @@ while quarantined) is enough to break the symmetry and exposes one party's answe
 * Bounds as before: `MaxSends = 3`, `MaxNonce = 2`, one restore. Both parties restored to the same moment
   is not modelled and is still not detected.
 
-## A restore witness (proposal: `design-restore-witness.md`)
+## A restore witness (`design-restore-witness.md`)
 
-The proposal keeps, outside the restored files, a per-pool **floor** that is raised before a cursor advances;
+The design keeps, outside the restored files, a per-pool **floor** that is raised before a cursor advances;
 a restore burns the cursors forward to it. The model (`Witness = TRUE`) represents this as one atomic step:
 every cursor change raises the party's floor (to the next multiple of `Lease`, capped at the pool size) and
 a restore sets each cursor to the larger of the backup and the floor. The floor itself is never rolled back.
@@ -196,10 +196,11 @@ distinct states with no result, so it is not recorded as a check.
 the loss cases that fail without it do not occur in the model. That is close to true by construction: the
 check confirms the witness composes with the nonce challenge, the start-up gate and resync in the model's
 protocol, and that a larger lease only burns more. It is **not** evidence about a real witness. Not modelled:
-a crash between the witness write and the cursor write (the code's crash-injection tests would cover the
-ordering), a witness that is rolled back with the pool or that lies, the witness being unavailable, and the
-per-reservation floor read that a rollback under a live process requires. The bounds are the same small ones
-(3 slots, 3 messages, two nonces).
+a crash between the witness write and the cursor write (covered in the code by a crash-injection test), a
+witness that is rolled back with the pool or that lies, the witness being unavailable, and how the code
+detects a rollback under a live process (by the handle's own memory of its cursor). The model was written
+before the code and was not re-derived from it. The bounds are the same small ones (3 slots, 3 messages,
+two nonces).
 
 ## What this does not show
 

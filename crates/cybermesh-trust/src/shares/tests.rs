@@ -38,6 +38,7 @@ fn pool(dir: &std::path::Path, purpose: Purpose, n: usize) -> Pool {
         purpose,
         Provenance::ProvisionedShared,
         &fixture(n),
+        cybermesh_entropy::Witnessing::Unwitnessed,
     )
     .unwrap()
 }
