@@ -22,7 +22,11 @@ for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthRe
             startup_both_loss_pad:pass startup_both_loss_forgery:NoForgery \
             startup_both_witness_loss:pass startup_both_witness_lease2_loss:pass \
             startup_both_witness_keepflag:pass startup_both_witness_bothrestored:pass \
-            startup_both_witness_recovers:NotRecovered; do
+            startup_both_witness_recovers:NotRecovered \
+            junk_consume_first:NoOverrun junk_verify_first:pass catchup_safe:pass \
+            catchup_heals:NotCaughtUp startup_both_catchup_safe:pass \
+            startup_both_catchup_witness_loss:pass startup_both_catchup_witness_bothrestored:pass \
+            startup_both_catchup_loss_pad:pass startup_both_catchup_loss_forgery:NoForgery; do
   cfg="${item%%:*}"; want="${item#*:}"
   out="$work/$cfg.txt"
   (cd "$work" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -nowarning -config "$here/$cfg.cfg" \

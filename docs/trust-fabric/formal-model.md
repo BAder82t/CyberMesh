@@ -202,13 +202,40 @@ detects a rollback under a live process (by the handle's own memory of its curso
 before the code and was not re-derived from it. The bounds are the same small ones (3 slots, 3 messages,
 two nonces).
 
+## Verify before consuming, and catching up from a hello (`design-peer-sync.md`)
+
+These configurations concern a **proposed** change that the code does not implement. Three switches were
+added: `VerifyFirst` (a receiver spends nothing on a message that does not verify), `Junk` (the adversary
+delivers messages with the right offsets and a bad tag) and `CatchUp` (a receiver that is not quarantined
+accepts an authentic hello that is ahead of it and moves its copies up to it).
+
+| Config | What is checked | Result |
+|---|---|---|
+| `junk_consume_first` | today's order (spend, then verify) with bad-tag messages, no restore: is a receiver ever ahead of its sender? | **violated**: one bad message does it |
+| `junk_verify_first` | the same with verify-first: no auth reuse, no pad reuse, no forgery, receiver never ahead | **holds**, exhaustive (1,060,427 distinct states, 4 messages) |
+| `catchup_safe` | verify-first and catch-up, message loss, no restore: the same four properties | **holds**, exhaustive (1,302,943 distinct states, 4 messages) |
+| `catchup_heals` | after a loss, a hello alone brings the pair back in step with no sync | reachable |
+| `startup_both_catchup_safe` | with the start-up rule and an in-step restore: no pad reuse, no forgery | **holds**, exhaustive (20,539 distinct states) |
+| `startup_both_catchup_witness_loss` | witnessed, loss, one restore: the same, plus no auth reuse and the floor bound | **holds**, exhaustive (158,091 distinct states) |
+| `startup_both_catchup_witness_bothrestored` | the same, both parties may be restored | **holds**, exhaustive (276,603 distinct states) |
+| `startup_both_catchup_loss_pad` | **unwitnessed**, loss and a restore: no pad reuse | **holds** at `MaxSends = 2` (892,069 distinct states); larger bounds were not run |
+| `startup_both_catchup_loss_forgery` | the same: no forgery | **violated**, as without catch-up: catch-up does not repair an unwitnessed restore |
+
+**Limits.** "Never ahead" holds trivially for the bad-message step under verify-first, since that step then
+changes nothing; the content of the check is that no other step, catch-up included, breaks it. The model
+does not distinguish a finished message from a hello, so it lets a finished message carry a catch-up that
+the design does not. The MAC is ideal: repeated forgery attempts against one unspent key, which
+verify-first allows, add to the forgery bound and are not modelled. `max_burn`, the burn budget and lanes
+are not modelled. "Reachable" shows that healing can happen, not that it always does.
+
 ## What this does not show
 
 * The model is not the code: the code was checked against the finding by a test, not by the model.
 * Bounded: 3 slots, 4 messages, one restore. Larger bounds were not run.
 * The handshake's transcript binding, the encryption of records, and cryptographic security of the MAC
   are not modelled. The sync check against a **role** (reflection) is not modelled either.
-* Adversary-injected records and hellos are not modelled, only forged sync messages.
+* Adversary-injected records and hellos are modelled only as messages with a bad tag (the `junk_*` and
+  `*catchup*` configurations); forgeries that verify are modelled only for sync messages.
 * Properties checked are safety properties. No liveness property (that resync terminates, or that the
   pair always recovers) was checked.
 * Mutation checking of the model was limited to switching the MAC off and the restore on; removing the
