@@ -3,8 +3,8 @@
 //! `tag = H_r(message) XOR pad`, where
 //!
 //! * `r` is a 128-bit hash key, uniform and secret, **reused** across messages;
-//! * `pad` is 128 fresh uniform secret bits, **used for exactly one tag** (and, by the receiver,
-//!   one verification);
+//! * `pad` is 128 fresh uniform secret bits, **used for exactly one tag** (the receiver may check
+//!   more than one candidate against it before spending it, see [`Verifier::check_unspent`]);
 //! * `H_r` evaluates the message, as blocks of 16 bytes (the last zero-padded) followed by a
 //!   length block, as a polynomial in `r` by Horner's rule.
 //!
@@ -233,6 +233,27 @@ impl Verifier {
     #[must_use]
     pub fn failures(&self) -> u32 {
         self.failures
+    }
+
+    /// Check `tag` on `msg` against pad bytes the caller has read **without spending them**, so
+    /// that nothing is consumed for a message that does not verify. A mismatch is counted like any
+    /// other. This is a check only: the caller must still spend the pad before acting on the
+    /// message, and these bytes must never be used to make a tag.
+    ///
+    /// # Errors
+    /// [`MacError::Invalid`] on mismatch (counted), [`MacError::KeyRetired`],
+    /// [`MacError::BadMaterial`] if `pad` is not 16 bytes, [`MacError::MessageTooLong`].
+    pub fn check_unspent(&mut self, msg: &[u8], tag: &Tag, pad: &[u8]) -> Result<(), MacError> {
+        if self.failures >= self.max_failures {
+            return Err(MacError::KeyRetired);
+        }
+        let pad: &[u8; TAG_LEN] = pad.try_into().map_err(|_| MacError::BadMaterial)?;
+        if Tag(self.key.tag_with_pad(msg, pad)?) == *tag {
+            Ok(())
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            Err(MacError::Invalid)
+        }
     }
 
     /// Check `tag` on `msg`, spending `pad` (consumed even when the tag is wrong: it is spent).

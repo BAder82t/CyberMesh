@@ -59,8 +59,10 @@ The profile, role, session id and cursors are inside authenticated bytes.
 
 Encrypt-then-MAC. The frame (`type`, length, data, zero padding) is XORed with a fresh pad of
 the same length; the tag covers a domain string, the header (version, session id, direction,
-sequence number, length) and the ciphertext. The receiver spends the authentication pad first,
-verifies, and only then spends the encryption pad. Types are data and close. Maximum data per
+sequence number, length) and the ciphertext. The receiver reads the authentication pad **without
+spending it**, verifies, and only then spends the authentication pad and the encryption pad; hellos and
+the finished message are checked the same way. A message that does not verify therefore costs the
+receiver nothing and cannot move it past its peer (`authentication.md` on repeated attempts). Types are data and close. Maximum data per
 record is 65,536 bytes; frames are at least 8 bytes (the pool's minimum reservation), so very
 short messages are padded.
 
@@ -69,7 +71,7 @@ short messages are padded.
 | Property | How |
 |---|---|
 | Confidentiality | ciphertext = frame XOR a fresh uniform pad used once; independent of the plaintext except its length. Length is the permitted leakage |
-| Integrity, authenticity | forgery probability at most `(blocks+1)/2^128` per attempt, against unbounded computation; the first failure ends the session, so one attempt per session |
+| Integrity, authenticity | forgery probability at most `(blocks+1)/2^128` per attempt, against unbounded computation; the first failure ends the session; it spends nothing, so the bound counts all failed attempts (`authentication.md`) |
 | Order, replay | strictly increasing sequence number inside the authenticated bytes; a repeat, gap or reorder ends the session |
 | Reflection, cross-session replay | direction and session id inside the authenticated bytes |
 | Truncation | an authenticated close record per direction; a stream that stops without one is not a clean close |

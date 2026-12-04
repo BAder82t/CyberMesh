@@ -152,6 +152,35 @@ fn a_pad_is_spent_even_when_the_tag_is_wrong() {
 }
 
 #[test]
+fn checking_unspent_pad_bytes_spends_nothing_and_counts_failures() {
+    let (_da, _db, a, b) = pair(16 * 4);
+    let ka = MacKey::from_reservation(a.reserve(16).unwrap()).unwrap();
+    let mut vb = Verifier::new(MacKey::from_reservation(b.reserve(16).unwrap()).unwrap(), 2);
+    let t = ka.tag(b"m", a.reserve(16).unwrap()).unwrap();
+    let before = b.stats().unwrap().consumed;
+    let pad = b.peek_unspent(before, 16).unwrap();
+    assert_eq!(
+        vb.check_unspent(b"m", &t, &pad[..8]),
+        Err(MacError::BadMaterial)
+    );
+    assert_eq!(vb.check_unspent(b"other", &t, &pad), Err(MacError::Invalid));
+    assert_eq!(vb.failures(), 1);
+    assert_eq!(vb.check_unspent(b"m", &t, &pad), Ok(()));
+    assert_eq!(b.stats().unwrap().consumed, before);
+    // The same bytes, now spent, verify the same message.
+    assert_eq!(vb.verify(b"m", &t, b.reserve(16).unwrap()), Ok(()));
+    let junk = Tag::from_bytes([1; 16]);
+    assert_eq!(
+        vb.check_unspent(b"m", &junk, &[2; 16]),
+        Err(MacError::Invalid)
+    );
+    assert_eq!(
+        vb.check_unspent(b"m", &junk, &[2; 16]),
+        Err(MacError::KeyRetired)
+    );
+}
+
+#[test]
 fn different_pads_give_different_tags_for_the_same_message() {
     let (_da, _db, a, _b) = pair(16 * 4);
     let k = MacKey::from_reservation(a.reserve(16).unwrap()).unwrap();

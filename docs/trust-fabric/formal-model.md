@@ -204,7 +204,8 @@ two nonces).
 
 ## Verify before consuming, and catching up from a hello (`design-peer-sync.md`)
 
-These configurations concern a **proposed** change that the code does not implement. Three switches were
+The code implements verify-before-consuming; catching up from a hello is **proposed** and not
+implemented. The code was checked by its tests, not derived from the model. Three switches were
 added: `VerifyFirst` (a receiver spends nothing on a message that does not verify), `Junk` (the adversary
 delivers messages with the right offsets and a bad tag) and `CatchUp` (a receiver that is not quarantined
 accepts an authentic hello that is ahead of it and moves its copies up to it).

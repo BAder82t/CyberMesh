@@ -14,7 +14,8 @@ Wegman-Carter: `tag = H_r(message) XOR pad`.
 * `pad` is 16 fresh secret uniform bytes per tag, taken from a `cybermesh-entropy` pool of
   purpose `Authentication`. A `Reservation` is consumed by use, so a pad cannot be used twice.
 * The receiver recomputes the tag with its own copy of `r` and the matching pad, compares in
-  constant time, and counts a mismatch as a failed attempt.
+  constant time, and counts a mismatch as a failed attempt. The transport checks against the pad
+  **before spending it** (`Verifier::check_unspent`) and spends it only for a message that verifies.
 
 ## Security statement
 
@@ -40,13 +41,34 @@ Carter (1981), **whose text could not be read** for this review; Stinson's Theor
 different, strongly-universal case. The argument above is ours and has had no independent
 review.
 
+**Several attempts against one unspent pad.** Checking before spending lets more than one forgery
+attempt meet the same key and pad. The bound does not change: until some attempt is accepted every
+answer is the same refusal, so the attempts of an adaptive forger could have been listed in advance,
+and the union bound over `q` of them is again `q (n+1) / 2^128`, **where each position is used in one
+role**. `q` counts every failed check over the life of the material. The transport does not cap or
+total it: a failure ends the handshake attempt or the session, but a forged sync response can be
+retried against one request. The claim rests on `q (n+1) / 2^128` staying negligible for any number
+of attempts that can be delivered. This argument has had no independent review.
+
+**A case the bound does not cover.** A receiver that has fallen behind (lost or altered records) can
+be made to read, as a one-time key and pad of a hello or sync response, positions that the sender used
+as **pads of two records** under the session key `r`, with both tags on the wire. The key and pad are
+then `tag XOR H_r(record)` rather than fresh values, and a forgery is no longer a hash difference
+with at most `n + 1` solutions. A review estimate is a composed polynomial in `r` of degree about the
+product of the two block counts, which would still be small (around `2^-113` per attempt for the
+largest records); this has **not been proved**, including that the polynomial can never vanish
+identically. The case predates checking before spending, which makes it reachable with one fewer
+lost record. Closing it needs handshake and sync material that records can never occupy
+(`known-issues.md`, #3).
+
 ## What must hold
 
 * Key and pads come from pools whose provenance is a shared secret (provisioned or QKD), never
   pseudorandom or public (`cybermesh-entropy` refuses those). Both parties need identical
   material and must use the same pad offset for the same message.
-* Failures are bounded: `Verifier` stops verifying once its budget is spent (`KeyRetired`) and
-  the key must be replaced. A pad is spent on a failed check too.
+* Failures are bounded per key: `Verifier` stops verifying once its budget is spent (`KeyRetired`)
+  and the key must be replaced. `Verifier::verify` spends the pad on a failed check too;
+  `Verifier::check_unspent` spends nothing.
 * A failed verification does not tell which of message, tag or pad was wrong.
 
 ## What it is not
