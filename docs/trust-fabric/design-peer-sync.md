@@ -39,8 +39,7 @@ claim rests on the bound staying negligible for any deliverable number of attemp
 
 A receiver that is behind can read positions the sender used as record pads as the key and pad of a
 hello or sync response. `authentication.md` describes this case, which the bound does not cover.
-Catching up (section 3) must not be built before it is resolved, for example by taking handshake and
-sync material from positions records can never occupy.
+Catching up (section 3) must not be built before it is resolved; `design-auth-slots.md` proposes how.
 
 ## 3. Catching up from the hello
 
@@ -109,7 +108,8 @@ The price is that material cannot move between lanes: one can run out while anot
 1. Done: the TLA+ model covers verify-before-consume, catch-up from the hello, a bad-tag adversary
    and message loss, and checks the invariant of section 2 and reuse (`formal-model.md`).
 2. Done: verify before consuming, with the security statement extended.
-3. Resolve the record-pad case of section 2, then catch-up from the hello, with the burn budget.
+3. Resolve the record-pad case of section 2 (`design-auth-slots.md`), then catch-up from the hello,
+   with the burn budget.
 4. Exclusive claims and lanes.
 
 ## 8. Design choices

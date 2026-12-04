@@ -107,9 +107,10 @@ mutation and property tests, and its limits are written down. A bounded TLA+ mod
 cursors and resynchronisation only (`formal-model.md`). It has **no formal model of the handshake
 itself, no composable security proof, no analysis of the whole protocol against an active adversary,
 and no independent review**. Until it does, "information-theoretically secure handshake" is a design
-intention, not a result. One known gap: after lost records, a receiver can read positions used as
-record pads as the key and pad of a hello or sync response, which the stated MAC bound does not cover
-(`authentication.md`).
+intention, not a result. One known gap: a receiver can be made to read bytes the sender used as
+record pads (whole after lost records, or in parts at an offset a forged sync response names) as the
+key and pad of a hello or sync response, which the stated MAC bound does not cover
+(`authentication.md`; a fix is proposed, not implemented, in `design-auth-slots.md`).
 
 ## 4 to 8
 

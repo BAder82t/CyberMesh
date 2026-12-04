@@ -51,15 +51,18 @@ retried against one request. The claim rests on `q (n+1) / 2^128` staying neglig
 of attempts that can be delivered. This argument has had no independent review.
 
 **A case the bound does not cover.** A receiver that has fallen behind (lost or altered records) can
-be made to read, as a one-time key and pad of a hello or sync response, positions that the sender used
-as **pads of two records** under the session key `r`, with both tags on the wire. The key and pad are
-then `tag XOR H_r(record)` rather than fresh values, and a forgery is no longer a hash difference
-with at most `n + 1` solutions. A review estimate is a composed polynomial in `r` of degree about the
-product of the two block counts, which would still be small (around `2^-113` per attempt for the
-largest records); this has **not been proved**, including that the polynomial can never vanish
-identically. The case predates checking before spending, which makes it reachable with one fewer
-lost record. Closing it needs handshake and sync material that records can never occupy
-(`known-issues.md`, #3).
+be made to read, as key and pad, bytes the sender used in another role. A forged hello makes it read
+the **pads of two records** (among other pairs) at its cursor. A forged sync response names its own
+offset, to the byte, so it can make the receiver build key and pad from **parts** of the sender's pads
+and hash keys. The tags of those
+records are on the wire, so the bytes are not fresh values to the forger, and a forgery is no longer a
+hash difference with at most `n + 1` solutions. For whole pads a review estimate is a composed
+polynomial in the session key of degree about the product of the two block counts (around `2^-113` per
+attempt for the largest records); this has **not been proved**, including that the polynomial can
+never vanish identically, and it says nothing about offsets that cut across pads. No attack is known.
+The case predates checking before spending, which makes the hello form reachable with one fewer lost
+record. A fix that gives every position one role is proposed in `design-auth-slots.md` and is not
+implemented (`known-issues.md`, #3).
 
 ## What must hold
 
