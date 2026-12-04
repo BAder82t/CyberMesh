@@ -76,7 +76,10 @@ second part: a disk image rollback restores it as well.
 
 Partially mitigated, not resolved. Built: the handshake compares pool cursors before consuming
 anything (`OutOfStep`); `resync` burns both sides forward to the larger cursor (it cannot move
-backwards), bounded by pool size and a caller policy. Not built or open:
+backwards), bounded by pool size and a caller policy. A hello, finished message or record that does
+not verify spends nothing on the receiver, so a forged message no longer moves it past its peer
+(`cybermesh-transport`, `session/verify_first_tests.rs`). Following a peer that is ahead is still
+manual (`design-peer-sync.md`). Not built or open:
 
 * **The sync response is authenticated and fresh.** It carries a one-time MAC made from 32 fresh
   bytes the responder spends from its send authentication pool, covering the nonce of the request it
@@ -104,7 +107,9 @@ mutation and property tests, and its limits are written down. A bounded TLA+ mod
 cursors and resynchronisation only (`formal-model.md`). It has **no formal model of the handshake
 itself, no composable security proof, no analysis of the whole protocol against an active adversary,
 and no independent review**. Until it does, "information-theoretically secure handshake" is a design
-intention, not a result.
+intention, not a result. One known gap: after lost records, a receiver can read positions used as
+record pads as the key and pad of a hello or sync response, which the stated MAC bound does not cover
+(`authentication.md`).
 
 ## 4 to 8
 

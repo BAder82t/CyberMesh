@@ -1,6 +1,6 @@
 # Design: agreement on pool offsets between peers (known issue #2)
 
-Status: **proposed, not implemented.** Sections 2 and 3 are checked in the bounded TLA+ model
+Status: **section 2 is implemented; the rest is proposed.** Sections 2 and 3 are checked in the bounded TLA+ model
 (`formal-model.md`); the burn budget and lanes are not modelled. Experimental, unaudited. Nothing
 here changes the status of known issue #2.
 
@@ -12,10 +12,11 @@ recovery when parties disagree. Authenticated and fresh resynchronisation exists
 
 1. **Recovery is manual.** Any lost message leaves the pair `OutOfStep` until the application runs a
    request and a response.
-2. **A receiver spends material before it knows a message is genuine.** `Responder::accept`,
-   `Initiator::finish`, `Responder::finish` and `Session::open` reserve the authentication pad (and
-   for a hello, the hash key) and then verify. A forged message therefore moves the receiver's cursor
-   **past the sender's**, and the pair stays out of step until a resync moves the sender forward.
+2. **A receiver spent material before it knew a message was genuine** (closed by section 2).
+   `Responder::accept`, `Initiator::finish`, `Responder::finish` and `Session::open` reserved the
+   authentication pad (and for a hello, the hash key) and then verified. A forged message therefore
+   moved the receiver's cursor **past the sender's**, and the pair stayed out of step until a resync
+   moved the sender forward.
 3. **Nothing stops two users of one pool set.** Each reservation is locked, so no byte is issued
    twice by one directory, but two endpoints over the same pools interleave their reservations and
    desynchronise the pair. Concurrent sessions are not designed.
@@ -24,17 +25,22 @@ recovery when parties disagree. Authenticated and fresh resynchronisation exists
 ## 2. Verify before consuming
 
 Every receive path reads its key material with `Pool::peek_unspent`, verifies, and only then
-reserves it. `resync` already works this way.
+reserves it and verifies again on the bytes it was issued. `resync` already worked this way.
 
-This gives an invariant that does not hold today: **between honest parties, with no restore, a
-receiver's cursor is never ahead of the sender's cursor for the same pool.** A forged message
-changes nothing on the receiver. A session still ends at the first failure.
+The intended invariant: **between honest parties, with no restore, a receiver's cursor is never ahead
+of the sender's cursor for the same pool.** A forged message changes nothing on the receiver. A
+session still ends at the first failure.
 
-Cost to the security statement: the same unspent key and pad can now face more than one forgery
-attempt (a forged hello can be sent repeatedly). Accept or reject is the only answer, so the bound
-becomes the number of attempts times `(blocks + 1) / 2^128`. The statement in `authentication.md`
-has to say so, and the bound has to be checked against the construction before this is built. The
-number of failed attempts at one offset should be counted and capped.
+The same unspent key and pad can now face more than one forgery attempt. The bound is unchanged in
+form, `attempts × (blocks + 1) / 2^128` over all failed checks (`authentication.md`). **No cap or
+counter was added.** Handshake and record failures end the attempt or the session, but a forged sync
+response can be retried against one request, so attempts against a position are not limited; the
+claim rests on the bound staying negligible for any deliverable number of attempts.
+
+A receiver that is behind can read positions the sender used as record pads as the key and pad of a
+hello or sync response. `authentication.md` describes this case, which the bound does not cover.
+Catching up (section 3) must not be built before it is resolved, for example by taking handshake and
+sync material from positions records can never occupy.
 
 ## 3. Catching up from the hello
 
@@ -102,8 +108,8 @@ The price is that material cannot move between lanes: one can run out while anot
 
 1. Done: the TLA+ model covers verify-before-consume, catch-up from the hello, a bad-tag adversary
    and message loss, and checks the invariant of section 2 and reuse (`formal-model.md`).
-2. Verify before consuming, with the corrected security statement.
-3. Catch-up from the hello, with the burn budget.
+2. Done: verify before consuming, with the security statement extended.
+3. Resolve the record-pad case of section 2, then catch-up from the hello, with the burn budget.
 4. Exclusive claims and lanes.
 
 ## 8. Design choices

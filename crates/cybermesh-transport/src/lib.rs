@@ -21,8 +21,8 @@
 //!   is independent of the plaintext except for its length (the permitted leakage).
 //! * **Integrity and authenticity**: forging a record or handshake message succeeds with
 //!   probability at most `(blocks + 1) / 2^128` per attempt (`cybermesh_trust::mac::forgery_bound`),
-//!   against unbounded computation. The first failed check ends the session, so the adversary gets
-//!   one attempt per session.
+//!   against unbounded computation. The first failed check ends the session. It spends nothing, so
+//!   later attempts can meet the same material; the bound grows with the number of attempts.
 //! * **Order, replay, reflection, cross-session replay**: records carry a session id, a direction
 //!   and a strictly increasing sequence number inside the authenticated bytes. Anything out of
 //!   order, repeated, reflected or from another session ends the session.

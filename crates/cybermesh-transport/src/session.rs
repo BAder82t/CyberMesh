@@ -25,9 +25,11 @@
 //! receiver refuses unless its own cursors for the same pools equal them (`OutOfStep`).
 
 use cybermesh_entropy::{EntropyError, Pool, Purpose};
-use cybermesh_trust::mac::{MacError, MacKey, TAG_LEN, Tag, Verifier};
+use cybermesh_trust::mac::{
+    MacError, MacKey, ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, Verifier, verify_one_time,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::SecurityProfile;
 
@@ -360,6 +362,68 @@ fn check_in_step(ep: &Endpoint, h: &Hello) -> Result<(), TransportError> {
     Ok(())
 }
 
+/// Check a hello against the peer's hash key and pad **before** spending them, so a message that
+/// does not verify costs this side nothing and cannot move it past its peer. The caller then spends
+/// the same bytes and verifies again on what it was actually issued.
+fn check_hello_unspent(ep: &Endpoint, msg: &[u8], tag: &Tag) -> Result<(), TransportError> {
+    let bytes = peek_next(&ep.recv_auth, ONE_TIME_MATERIAL_LEN)?;
+    let mut material = Zeroizing::new([0u8; ONE_TIME_MATERIAL_LEN]);
+    material.copy_from_slice(&bytes);
+    verify_one_time(&material, msg, tag).map_err(|_| TransportError::Authentication)?;
+    #[cfg(test)]
+    between_check_and_spend::run();
+    Ok(())
+}
+
+/// As [`check_hello_unspent`], for a message under the session's hash key: only the pad is read.
+fn check_unspent(
+    ep: &Endpoint,
+    recv: &mut Verifier,
+    msg: &[u8],
+    tag: &Tag,
+) -> Result<(), TransportError> {
+    let pad = peek_next(&ep.recv_auth, TAG_LEN)?;
+    recv.check_unspent(msg, tag, &pad)
+        .map_err(|_| TransportError::Authentication)?;
+    #[cfg(test)]
+    between_check_and_spend::run();
+    Ok(())
+}
+
+/// The next `len` bytes of a receive pool, not spent. A pool with too little left reports it as
+/// [`Pool::reserve`] would.
+fn peek_next(pool: &Pool, len: usize) -> Result<Zeroizing<Vec<u8>>, TransportError> {
+    let at = consumed(pool)?;
+    match pool.peek_unspent(at, len) {
+        Err(EntropyError::OutOfRange) => Err(EntropyError::Exhausted {
+            remaining: pool.stats()?.remaining,
+            requested: len,
+        }
+        .into()),
+        other => Ok(other?),
+    }
+}
+
+/// Test hook: lets a test act as a second user of the pool between the check and the spend.
+#[cfg(test)]
+pub(crate) mod between_check_and_spend {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(f: impl FnOnce() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn run() {
+        if let Some(f) = HOOK.with(|h| h.borrow_mut().take()) {
+            f();
+        }
+    }
+}
+
 /// Initiator before the responder's hello.
 pub struct Initiator {
     ep: Endpoint,
@@ -422,8 +486,9 @@ impl Initiator {
             return Err(TransportError::WrongSession);
         }
         check_in_step(&ep, &r)?;
-        let mut recv = Verifier::new(key(&ep.recv_auth)?, 1);
         let msg = tagged(DOM_HELLO, &[&responder_hello[..HELLO_BODY], &hello]);
+        check_hello_unspent(&ep, &msg, &r.tag)?;
+        let mut recv = Verifier::new(key(&ep.recv_auth)?, 1);
         recv.verify(&msg, &r.tag, ep.recv_auth.reserve(TAG_LEN)?)
             .map_err(|_| TransportError::Authentication)?;
         let mut fin = vec![b'F', VERSION];
@@ -467,13 +532,11 @@ impl Responder {
         ep.require_synced()?;
         let i = parse_hello(initiator_hello, Role::Initiator)?;
         check_in_step(&ep, &i)?;
+        let msg = tagged(DOM_HELLO, &[&initiator_hello[..HELLO_BODY]]);
+        check_hello_unspent(&ep, &msg, &i.tag)?;
         let mut recv = Verifier::new(key(&ep.recv_auth)?, 1);
-        recv.verify(
-            &tagged(DOM_HELLO, &[&initiator_hello[..HELLO_BODY]]),
-            &i.tag,
-            ep.recv_auth.reserve(TAG_LEN)?,
-        )
-        .map_err(|_| TransportError::Authentication)?;
+        recv.verify(&msg, &i.tag, ep.recv_auth.reserve(TAG_LEN)?)
+            .map_err(|_| TransportError::Authentication)?;
         let (auth_start, enc_start) = (consumed(&ep.send_auth)?, consumed(&ep.send_enc)?);
         let send_key = key(&ep.send_auth)?;
         let body = hello_body(Role::Responder, &i.sid, auth_start, enc_start);
@@ -517,12 +580,11 @@ impl Responder {
         }
         let mut t = [0u8; TAG_LEN];
         t.copy_from_slice(&finished[FINISHED_BODY..]);
-        recv.verify(
-            &tagged(DOM_FINISHED, &[&hello_i, &hello_r]),
-            &Tag::from_bytes(t),
-            ep.recv_auth.reserve(TAG_LEN)?,
-        )
-        .map_err(|_| TransportError::Authentication)?;
+        let msg = tagged(DOM_FINISHED, &[&hello_i, &hello_r]);
+        let tag = Tag::from_bytes(t);
+        check_unspent(&ep, &mut recv, &msg, &tag)?;
+        recv.verify(&msg, &tag, ep.recv_auth.reserve(TAG_LEN)?)
+            .map_err(|_| TransportError::Authentication)?;
         Ok(Session::new(ep, sid, send_key, recv))
     }
 }
@@ -733,14 +795,13 @@ impl Session {
         let (signed, tag_bytes) = rec.split_at(REC_HEADER + frame_len);
         let mut t = [0u8; TAG_LEN];
         t.copy_from_slice(tag_bytes);
-        // The authentication pad is spent even if the tag is wrong; so is the session.
+        // A record that does not verify ends the session but spends nothing.
+        let msg = tagged(DOM_RECORD, &[signed]);
+        let tag = Tag::from_bytes(t);
+        check_unspent(&self.ep, &mut self.recv, &msg, &tag)?;
         let auth_pad = self.ep.recv_auth.reserve(TAG_LEN)?;
         self.recv
-            .verify(
-                &tagged(DOM_RECORD, &[signed]),
-                &Tag::from_bytes(t),
-                auth_pad,
-            )
+            .verify(&msg, &tag, auth_pad)
             .map_err(|_| TransportError::Authentication)?;
         // Authentic: now (and only now) spend the encryption pad.
         let pad = self.ep.recv_enc.reserve(frame_len)?.into_secret();
@@ -772,3 +833,5 @@ impl Session {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod verify_first_tests;
