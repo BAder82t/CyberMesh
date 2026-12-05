@@ -40,7 +40,7 @@
 
 use core::fmt;
 
-use cybermesh_entropy::{Purpose, Reservation};
+use cybermesh_entropy::{Purpose, Reservation, SlotHalf};
 use zeroize::Zeroize;
 
 /// Largest message accepted, bounding the degree of the hash polynomial.
@@ -137,8 +137,13 @@ impl fmt::Debug for Tag {
     }
 }
 
-fn material(res: &Reservation) -> Result<[u8; TAG_LEN], MacError> {
-    if res.purpose() != Purpose::Authentication || res.len() != TAG_LEN {
+/// The bytes of a 16-byte `Authentication` reservation used in the role `used_as`. Half of an
+/// authentication slot is refused in the other half's role.
+fn material(res: &Reservation, used_as: SlotHalf) -> Result<[u8; TAG_LEN], MacError> {
+    if res.purpose() != Purpose::Authentication
+        || res.len() != TAG_LEN
+        || res.slot_half().is_some_and(|h| h != used_as)
+    {
         return Err(MacError::BadMaterial);
     }
     let mut b = [0u8; TAG_LEN];
@@ -169,14 +174,14 @@ impl MacKey {
     /// # Errors
     /// [`MacError::BadMaterial`] for any other purpose or length.
     pub fn from_reservation(res: Reservation) -> Result<Self, MacError> {
-        let mut b = material(&res)?;
+        let mut b = material(&res, SlotHalf::Key)?;
         let r = u128::from_be_bytes(b);
         b.zeroize();
         Ok(Self { r })
     }
 
     fn raw_tag(&self, msg: &[u8], pad: &Reservation) -> Result<[u8; TAG_LEN], MacError> {
-        let mut p = material(pad)?;
+        let mut p = material(pad, SlotHalf::Pad)?;
         let t = self.tag_with_pad(msg, &p);
         p.zeroize();
         t

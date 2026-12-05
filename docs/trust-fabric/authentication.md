@@ -12,7 +12,8 @@ Wegman-Carter: `tag = H_r(message) XOR pad`.
   compatible with them.
 * `r` is 16 secret uniform bytes, reused across messages.
 * `pad` is 16 fresh secret uniform bytes per tag, taken from a `cybermesh-entropy` pool of
-  purpose `Authentication`. A `Reservation` is consumed by use, so a pad cannot be used twice.
+  purpose `Authentication`, or from the pad half of a slot of a `SlottedAuthentication` pool (the
+  transport). A `Reservation` is consumed by use, so a pad cannot be used twice.
 * The receiver recomputes the tag with its own copy of `r` and the matching pad, compares in
   constant time, and counts a mismatch as a failed attempt. The transport checks against the pad
   **before spending it** (`Verifier::check_unspent`) and spends it only for a message that verifies.
@@ -50,19 +51,13 @@ total it: a failure ends the handshake attempt or the session, but a forged sync
 retried against one request. The claim rests on `q (n+1) / 2^128` staying negligible for any number
 of attempts that can be delivered. This argument has had no independent review.
 
-**A case the bound does not cover.** A receiver that has fallen behind (lost or altered records) can
-be made to read, as key and pad, bytes the sender used in another role. A forged hello makes it read
-the **pads of two records** (among other pairs) at its cursor. A forged sync response names its own
-offset, to the byte, so it can make the receiver build key and pad from **parts** of the sender's pads
-and hash keys. The tags of those
-records are on the wire, so the bytes are not fresh values to the forger, and a forgery is no longer a
-hash difference with at most `n + 1` solutions. For whole pads a review estimate is a composed
-polynomial in the session key of degree about the product of the two block counts (around `2^-113` per
-attempt for the largest records); this has **not been proved**, including that the polynomial can
-never vanish identically, and it says nothing about offsets that cut across pads. No attack is known.
-The case predates checking before spending, which makes the hello form reachable with one fewer lost
-record. A fix that gives every position one role is proposed in `design-auth-slots.md` and is not
-implemented (`known-issues.md`, #3).
+**One role for every position.** A receiver that checks before spending, and one that has fallen
+behind or is told an offset by a message it has not yet verified, reads material it did not choose.
+If the sender had used those bytes in another role (a pad read as a key), the argument above would not
+apply. The transport therefore uses authentication pools only in 32-byte slots, a key half then a pad
+half, and the pool enforces the layout (`design-auth-slots.md`, which gives the argument for a forged
+check against any slot, including a key and pad taken from slots the sender used for different keys).
+That argument has had no independent review.
 
 ## What must hold
 
@@ -83,7 +78,8 @@ implemented (`known-issues.md`, #3).
   Binding session id, direction and sequence number into those bytes is the transport's job
   (not built yet).
 * **Shares are authenticated separately**, see the next section.
-* Key material is consumed: authentication costs 16 bytes of pad per message plus the key.
+* Key material is consumed: authentication costs 16 bytes of pad per message plus the key. The
+  transport spends a 32-byte slot per message (`design-auth-slots.md`).
 * The multiplication has no secret-dependent branches or tables, but there has been no timing
   review, and `unsafe` is forbidden but compiler output has not been inspected.
 

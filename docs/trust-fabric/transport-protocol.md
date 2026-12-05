@@ -18,7 +18,7 @@ public-key primitive.
 ## Model and assumptions
 
 * Each pair of parties holds four pools of shared secret material, identical on both sides:
-  encryption and authentication for each direction (`cybermesh-entropy`; provenance must be
+  encryption and authentication (purpose `SlottedAuthentication`) for each direction (`cybermesh-entropy`; provenance must be
   provisioned or QKD, local randomness is refused; the four pools must be distinct).
 * A sender consumes its direction's pools, the receiver its copy of the same pools, in the same
   order. Sessions run over a reliable, in-order byte transport that delivers every record.
@@ -33,9 +33,11 @@ Record   ver session_id[16] dir seq[8] ctlen[4] ciphertext tag[16]
 Frame    type[1] len[4] data zero-padding        (at least 8 bytes, encrypted whole)
 ```
 
-Each direction's authentication stream is: one 16-byte hash key, a pad for the hello,
-(initiator only) a pad for the finished message, then one pad per record. The encryption stream
-is one pad per record, as long as its frame. Tags are Wegman-Carter (`authentication.md`).
+Each direction's authentication stream is used in **32-byte slots**, a key half then a pad half
+(`design-auth-slots.md`): one slot for the hello (the session hash key and the hello's pad),
+(initiator only) one for the finished message, then one per record, of which only the pad half is
+used. The encryption stream is one pad per record, as long as its frame. Tags are Wegman-Carter
+(`authentication.md`).
 
 ## State machine
 
@@ -103,15 +105,16 @@ a new handshake works. A session, even a terminated one, returns its pools with
 `Session::into_endpoint`.
 
 ```text
-Request   'Q' ver 3 role nonce[16]                                       (19 bytes)
-Response  'S' ver 3 role nonce[16] cursors[4 x 8] tag[16]                (67 bytes)
+Request   'Q' ver 4 role nonce[16]                                       (19 bytes)
+Response  'S' ver 4 role nonce[16] cursors[4 x 8] tag[16]                (67 bytes)
 ```
 
-**The response is authenticated.** Its tag is a **one-time MAC** (`cybermesh_trust::mac::tag_one_time`)
+**The response is authenticated.** One whose authentication cursors are not slot boundaries is refused
+before any material is read. Its tag is a **one-time MAC** (`cybermesh_trust::mac::tag_one_time`)
 over the whole body, nonce included: the responder spends 32 fresh bytes from its send authentication
-pool (a hash key, then a pad) and reports its cursors **after** spending them, so the message names
+pool (one slot: a hash key, then a pad) and reports its cursors **after** spending them, so the message names
 where its material is. The requester reads those 32 bytes at that offset in its own copy of the pool
-**without consuming them** (`Pool::peek_unspent`, for verification only), verifies the tag, and only
+**without consuming them** (`Pool::peek_slot`, for verification only), verifies the tag, and only
 then changes anything. Forged, tampered, reflected (wrong role) and replayed responses are refused
 before any state changes: a forger has none of the material, so succeeds with probability at most
 `(blocks + 1) / 2^128` per message and burns nothing. A response naming material the requester has
@@ -183,8 +186,9 @@ the request-role check, or the marking of a used request each fail a test.
 * **Resynchronisation is manual and burns material** (previous section). It is authenticated
   but not automatic; it needs a quiescent pair, and after a restore the order of the two
   messages matters.
-* **Cost.** One secret byte per plaintext byte (at least 8 per record) plus 16 authentication
-  bytes per record, and 48 / 32 bytes per handshake. Throughput is bounded by provisioning.
+* **Cost.** One secret byte per plaintext byte (at least 8 per record) plus a 32-byte authentication
+  slot per record, and 64 / 32 authentication bytes per handshake. Throughput is bounded by
+  provisioning.
 * The pools are provisioned out of band: this crate does not establish keys. ITSAKE (IACR ePrint
   2026/222, Jacqmin and Lienardy, February 2026) is a two-message protocol from a pre-shared secret
   with entity authentication and forward secrecy, proven without computational assumptions; it is a
@@ -192,4 +196,4 @@ the request-role check, or the marking of a used request each fail a test.
   implemented**. Other information-theoretic key establishment was not evaluated
   (`literature-review.md`).
 * Variable-time record handling on secret data is not claimed constant time; no timing review.
-* Wire formats are versioned (`ver = 1`) but not frozen.
+* Wire formats are versioned (`ver = 2`; sync messages `ver = 4`) but not frozen.

@@ -435,3 +435,36 @@ fn a_one_time_tag_equals_the_reusable_key_construction_with_the_same_bytes() {
         direct
     );
 }
+
+#[test]
+fn half_of_a_slot_is_refused_in_the_other_halfs_role() {
+    use cybermesh_entropy::{PoolId, Provenance, Witnessing};
+    let d = tempfile::tempdir().unwrap();
+    let pool = Pool::create(
+        d.path(),
+        PoolId([3; 16]),
+        Purpose::SlottedAuthentication,
+        Provenance::ProvisionedShared,
+        &[7u8; 128],
+        Witnessing::Unwitnessed,
+    )
+    .unwrap();
+    let halves = || pool.reserve_slot().unwrap().into_halves();
+    assert!(matches!(
+        MacKey::from_reservation(halves().1),
+        Err(MacError::BadMaterial)
+    ));
+    let (key, pad) = halves();
+    let key = MacKey::from_reservation(key).unwrap();
+    let tag = key.tag(b"m", pad).unwrap();
+    assert!(matches!(
+        key.tag(b"m", halves().0),
+        Err(MacError::BadMaterial)
+    ));
+    let mut v = Verifier::new(key, 1);
+    assert!(matches!(
+        v.verify(b"m", &tag, halves().0),
+        Err(MacError::BadMaterial)
+    ));
+    assert_eq!(v.failures(), 0);
+}

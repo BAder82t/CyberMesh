@@ -24,7 +24,7 @@ recovery when parties disagree. Authenticated and fresh resynchronisation exists
 
 ## 2. Verify before consuming
 
-Every receive path reads its key material with `Pool::peek_unspent`, verifies, and only then
+Every receive path reads its key material with a read that spends nothing (`Pool::peek_slot` for authentication), verifies, and only then
 reserves it and verifies again on the bytes it was issued. `resync` already worked this way.
 
 The intended invariant: **between honest parties, with no restore, a receiver's cursor is never ahead
@@ -37,9 +37,9 @@ counter was added.** Handshake and record failures end the attempt or the sessio
 response can be retried against one request, so attempts against a position are not limited; the
 claim rests on the bound staying negligible for any deliverable number of attempts.
 
-A receiver that is behind can read positions the sender used as record pads as the key and pad of a
-hello or sync response. `authentication.md` describes this case, which the bound does not cover.
-Catching up (section 3) must not be built before it is resolved; `design-auth-slots.md` proposes how.
+A receiver that is behind reads positions the sender has already used. Authentication material is
+therefore used in slots with one role per half, so that what such a receiver finds where it expects a
+key was never a pad (`design-auth-slots.md`).
 
 ## 3. Catching up from the hello
 
@@ -108,9 +108,9 @@ The price is that material cannot move between lanes: one can run out while anot
 1. Done: the TLA+ model covers verify-before-consume, catch-up from the hello, a bad-tag adversary
    and message loss, and checks the invariant of section 2 and reuse (`formal-model.md`).
 2. Done: verify before consuming, with the security statement extended.
-3. Resolve the record-pad case of section 2 (`design-auth-slots.md`), then catch-up from the hello,
-   with the burn budget.
-4. Exclusive claims and lanes.
+3. Done: authentication slots (`design-auth-slots.md`).
+4. Catch-up from the hello, with the burn budget.
+5. Exclusive claims and lanes.
 
 ## 8. Design choices
 

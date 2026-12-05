@@ -23,6 +23,13 @@ does not become shared secret randomness between remote parties by being stored 
 Encryption and authentication material live in separate pools (`Purpose`), and a reservation
 says which, so a MAC layer can refuse pad bytes.
 
+## Authentication slots
+
+A pool of purpose `SlottedAuthentication` is used only in 32-byte slots, a key half then a pad half
+(`design-auth-slots.md`). It accepts material only in whole slots, offers `reserve_slot`, `peek_slot`
+and `burn_slots_to` instead of reads at arbitrary offsets and lengths, keeps its cursor on a slot
+boundary (witness floors are rounded up to one) and refuses a slot with either half all zero.
+
 ## Spending a byte
 
 1. Take an exclusive file lock (cross-process) and a mutex (threads).
@@ -36,6 +43,7 @@ says which, so a MAC layer can refuse pad bytes.
 | torn cursor write | the cursor has two alternating checksummed slots; the older one survives |
 | old cursor restored | the regions it names are erased: `Burned`, fail closed (tested) |
 | both cursor slots damaged, cursor beyond the pool, wrong pool id | refuse to open |
+| a replenishment fails with an error | what it wrote is taken back (tested); a crash in the middle of one is not covered (below) |
 | pool exhausted | `Exhausted`, nothing spent; `needs_replenishment(low_water)` says when to top up |
 | two handles or processes | serialised by the file lock; a test shows duplicates appear without it |
 
@@ -57,6 +65,11 @@ shows the same bytes coming back). Nothing in the type system prevents that misu
   be detected locally. With a live, honest peer the transport detects a one-sided restore and
   burns past it, but a restore of both parties goes unnoticed (tested; `known-issues.md` #1).
   Defence: no backups of pool directories, or an external monotonic counter.
+* Replenishment is not atomic. A replenishment that returns an error is taken back, but a crash or
+  power loss in the middle of one leaves part of the new material in the pool; appending the same
+  material again then repeats bytes (**pad reuse**) and shifts them against the peer's copy. A
+  slotted pool drops only a part slot. Compare capacities with what was intended before replenishing
+  again.
 * It manages one party's copy. Peers must consume matching offsets in the same order and append
   the same replenishment; nothing here synchronises them.
 * Erasure is a file overwrite. Journaling file systems, snapshots and flash wear levelling can
