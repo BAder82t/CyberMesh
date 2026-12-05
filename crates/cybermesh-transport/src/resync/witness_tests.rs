@@ -226,8 +226,8 @@ fn a_rollback_under_a_live_endpoint_closes_the_gate_until_it_syncs_again() {
     talk(&mut a, &mut b, b"after the live rollback");
 }
 
-/// A restart near the end of a pool leaves the restarted cursor at the end, a few bytes past the
-/// peer: the peer must be able to follow.
+/// A restart near the end of a pool leaves the restarted cursor at the end, a word past the peer:
+/// the peer must be able to follow.
 #[test]
 fn a_restart_near_the_end_of_a_pool_does_not_leave_the_pair_stuck() {
     let (i, r) = pair();
@@ -237,9 +237,9 @@ fn a_restart_near_the_end_of_a_pool_does_not_leave_the_pair_stuck() {
         for (ep, name) in [(&ei, "send encryption"), (&er, "receive encryption")] {
             let pool = ep.pools().into_iter().find(|(n, _)| *n == name).unwrap().1;
             let left = pool.stats().unwrap().remaining as usize;
-            pool.reserve(left - 300).unwrap();
-            pool.reserve(100).unwrap();
-            pool.reserve(196).unwrap();
+            pool.reserve(left - 304).unwrap();
+            pool.reserve(104).unwrap();
+            pool.reserve(192).unwrap();
         }
     }
     let (ei, er) = (i.endpoint(), r.endpoint());

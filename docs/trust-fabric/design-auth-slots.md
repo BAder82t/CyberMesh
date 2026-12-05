@@ -78,8 +78,9 @@ encryption pad; a stream of very short records goes from 24 to 40 bytes of mater
 record's key half is wasted on purpose: it is what a lagging receiver finds where it expects a key, and
 it was never used for anything.
 
-Message formats keep their shape. The record and handshake version is 2 and the sync version 4,
-because the two sides must agree on the layout. Authentication pools must be provisioned with the new
+Message formats keep their shape. The record and handshake version became 2 and the sync version 4,
+because the two sides must agree on the layout (since raised to 3 and 5 for whole-word encryption
+pools, `design-erased-words.md`). Authentication pools must be provisioned with the new
 purpose; nothing is released, so there is no migration.
 
 ## 4. Security argument

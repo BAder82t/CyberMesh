@@ -249,6 +249,62 @@ fn replay_reorder_reflection_and_cross_session_replay_are_refused() {
 }
 
 #[test]
+fn every_record_spends_whole_words_of_encryption_pad() {
+    let rig = big();
+    let (mut a, mut b) = rig.connect();
+    let start = a.remaining_to_send().unwrap().0;
+    let mut spent = 0u64;
+    for n in 0..=24usize {
+        let rec = a.seal(&vec![7u8; n]).unwrap();
+        let ctlen = u32::from_be_bytes(rec[26..30].try_into().unwrap()) as u64;
+        assert_eq!(ctlen % 8, 0, "{n} bytes: frame {ctlen}");
+        assert!(ctlen >= (5 + n as u64).max(8) && ctlen < (5 + n as u64).max(8) + 8);
+        spent += ctlen;
+        assert_eq!(b.open(&rec).unwrap(), Opened::Data(vec![7u8; n]));
+        assert_eq!(start - a.remaining_to_send().unwrap().0, spent, "{n} bytes");
+    }
+}
+
+#[test]
+fn a_record_whose_frame_is_not_whole_words_is_refused_before_anything_is_spent() {
+    for frame in [9u32, 15, 17] {
+        let rig = big();
+        let (mut a, mut b) = rig.connect();
+        // A record of this session, in order, whose frame length is not a multiple of 8.
+        let rec = a.seal(b"hello").unwrap();
+        let mut bad = rec[..REC_HEADER].to_vec();
+        bad[26..30].copy_from_slice(&frame.to_be_bytes());
+        bad.extend_from_slice(&vec![0u8; frame as usize]);
+        bad.extend_from_slice(&[0u8; TAG_LEN]);
+        let before = rig.ep(Role::Responder).cursors().unwrap();
+        assert!(
+            matches!(b.open(&bad), Err(TransportError::Malformed)),
+            "frame {frame}"
+        );
+        assert_eq!(
+            rig.ep(Role::Responder).cursors().unwrap(),
+            before,
+            "frame {frame}"
+        );
+    }
+}
+
+#[test]
+fn a_frame_never_carries_more_than_the_largest_record() {
+    // The largest frame is padded past 5 + MAX_RECORD_DATA; the padding must stay padding.
+    let mut frame = vec![0u8; MAX_FRAME];
+    frame[1..5].copy_from_slice(&(MAX_RECORD_DATA as u32).to_be_bytes());
+    assert_eq!(frame_contents(&frame).unwrap(), (0, MAX_RECORD_DATA));
+    for len in MAX_RECORD_DATA + 1..=MAX_FRAME - 5 {
+        frame[1..5].copy_from_slice(&(len as u32).to_be_bytes());
+        assert!(
+            matches!(frame_contents(&frame), Err(TransportError::Malformed)),
+            "{len}"
+        );
+    }
+}
+
+#[test]
 fn close_is_authenticated_and_final() {
     let rig = big();
     let (mut a, mut b) = rig.connect();
@@ -270,16 +326,16 @@ fn close_is_authenticated_and_final() {
 fn exhaustion_leaves_everything_untouched_and_replenishing_resumes() {
     let rig = Rig::new(64, 1 << 12);
     let (mut a, mut b) = rig.connect();
-    let m = [7u8; 20]; // frame 25
+    let m = [7u8; 19]; // frame 24
     b.open(&a.seal(&m).unwrap()).unwrap();
-    b.open(&a.seal(&m).unwrap()).unwrap(); // 50 of 64 spent
+    b.open(&a.seal(&m).unwrap()).unwrap(); // 48 of 64 spent
     let before = a.remaining_to_send().unwrap();
     assert!(matches!(a.seal(&m), Err(TransportError::KeyExhausted)));
     assert_eq!(a.remaining_to_send().unwrap(), before, "nothing was spent");
-    b.open(&a.seal(b"tiny").unwrap()).unwrap(); // frame 9, still fits
+    b.open(&a.seal(b"tiny").unwrap()).unwrap(); // frame 9, padded to 16: still fits
     assert!(matches!(a.seal(b"tiny"), Err(TransportError::KeyExhausted)));
     // Both parties provision the same new material; the session continues.
-    let extra: Vec<u8> = fixture(99, 100);
+    let extra: Vec<u8> = fixture(99, 104);
     open(rig.di.path(), IR_ENC).replenish(64, &extra).unwrap();
     open(rig.dr.path(), IR_ENC).replenish(64, &extra).unwrap();
     // The Session owns its own handles on the same files, so it sees the new bytes.

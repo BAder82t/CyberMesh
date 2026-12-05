@@ -26,14 +26,19 @@
 //!
 //! 1. Under an exclusive file lock, the cursor is advanced past the requested region and
 //!    **synced to disk first** (write-ahead).
-//! 2. Only then are the bytes read and the region overwritten with zeros (best-effort erasure).
+//! 2. Only then are the bytes read and the region overwritten with zeros (best-effort erasure),
+//!    and synced.
 //! 3. The caller gets a [`Reservation`] that owns the bytes, zeroizes on drop and is not `Clone`.
 //!
 //! A crash at any point therefore *burns* material instead of re-issuing it. The cursor lives in
 //! two checksummed slots written alternately, so a torn write leaves the previous slot intact.
-//! If an old cursor is restored, the regions it points to were erased, so a reservation that lies
-//! wholly in them fails closed with [`EntropyError::Burned`]. **One that starts in them and runs past
-//! their end is issued with the erased zero bytes in it** (a known gap).
+//!
+//! A pool that is not slotted is used in whole **words** of [`WORD_LEN`] bytes: material,
+//! reservations, reads and the cursor are all multiples of it. A region that holds any word that
+//! is all zero reads as erased and is refused ([`EntropyError::Burned`]). So if an old cursor is
+//! restored, every region it would offer that holds a byte already issued is refused, however
+//! the region is cut: issued bytes are erased before they are returned, in whole words
+//! (`docs/trust-fabric/design-erased-words.md`).
 //!
 //! # Authentication slots
 //!
@@ -70,8 +75,9 @@
 //! * Erasure is a file overwrite. Journaling file systems, snapshots and flash wear levelling can
 //!   keep old copies.
 //! * Reads of the pool are not constant time and the files are not encrypted.
-//! * Durability rests on the platform's sync: storage that loses or reorders synced writes is not
-//!   covered, and nothing has been tested against power loss.
+//! * Durability rests on the platform's sync: storage that loses or reorders synced writes, or tears
+//!   a write inside a 512-byte sector, is not covered, and nothing has been tested against power
+//!   loss.
 
 #![forbid(unsafe_code)]
 
@@ -86,20 +92,28 @@ use zeroize::Zeroizing;
 pub mod witness;
 pub use witness::{FileWitness, Mark, Witness, WitnessClaim, WitnessError};
 
-const MAGIC: &[u8; 8] = b"CMEPOOL2";
+const MAGIC: &[u8; 8] = b"CMEPOOL3";
 /// Header of a pool that may only be opened with its witness.
-const MAGIC_WITNESSED: &[u8; 8] = b"CMEPOLW2";
-/// Headers of the earlier format, whose capacity was the file length, so that an interrupted
-/// replenishment was counted and could be issued: refused.
-const OLD_MAGICS: [&[u8; 8]; 2] = [b"CMEPOOL1", b"CMEPOOLW"];
-const HEADER_LEN: u64 = 8 + 1 + 1 + 16;
+const MAGIC_WITNESSED: &[u8; 8] = b"CMEPOLW3";
+/// Headers of earlier formats, refused. In the first, capacity was the file length, so that an
+/// interrupted replenishment was counted and could be issued; in the second, a pool that is not
+/// slotted could have cursors off a word boundary, behind which erased bytes are not recognised.
+const OLD_MAGICS: [&[u8; 8]; 4] = [b"CMEPOOL1", b"CMEPOOLW", b"CMEPOOL2", b"CMEPOLW2"];
+/// Magic, provenance, purpose, pool id, then zero bytes up to 32. Material starts at a multiple of
+/// 32 in the file, so that sector (512-byte) and page boundaries fall on slot and word boundaries,
+/// and an erasure cut short by storage leaves every word erased or untouched.
+const HEADER_LEN: u64 = 32;
+const HEADER_USED: usize = 8 + 1 + 1 + 16;
 /// One slot of the cursor record: sequence number, cursor, committed length, check.
 const SLOT_LEN: usize = 32;
 /// Pool material read for a comparison is read in pieces of this size.
 const CHUNK: usize = 64 << 10;
-/// Smallest reservation: erased regions are recognised by being all zero, which is only
-/// meaningful (probability 2^-64 by chance) from 8 bytes.
-pub const MIN_RESERVATION: usize = 8;
+/// A pool that is not slotted is used in whole words of this many bytes. A word that is all zero
+/// reads as erased, which uniform material is by chance with probability 2^-64.
+pub const WORD_LEN: usize = 8;
+const WORD: u64 = WORD_LEN as u64;
+/// Smallest reservation: one word.
+pub const MIN_RESERVATION: usize = WORD_LEN;
 /// Largest single reservation (bounds memory use).
 pub const MAX_RESERVATION: usize = 16 << 20;
 /// Length of an authentication slot: a key half, then a pad half.
@@ -144,7 +158,7 @@ pub enum EntropyError {
     SlottedPool,
     #[error("this pool is not used in authentication slots")]
     NotSlotted,
-    #[error("offset {0} is not on an authentication slot boundary")]
+    #[error("offset {0} is not on a slot or word boundary")]
     OffBoundary(u64),
     #[error("the batch starts at {at}, but the pool's committed material ends at {committed}")]
     CapacityMismatch { at: u64, committed: u64 },
@@ -377,6 +391,20 @@ impl AuthSlot {
         };
         (half(0, SlotHalf::Key), half(HALF_SLOT, SlotHalf::Pad))
     }
+}
+
+/// The unit a pool of `purpose` is used in: a slot, or a word.
+fn unit_of(purpose: Purpose) -> u64 {
+    if purpose == Purpose::SlottedAuthentication {
+        SLOT
+    } else {
+        WORD
+    }
+}
+
+/// True if any word of `bytes` (which starts on a word boundary) is all zero: erased.
+fn holds_erased_word(bytes: &[u8]) -> bool {
+    bytes.chunks(WORD_LEN).any(|w| w.iter().all(|&b| b == 0))
 }
 
 /// A slot with a zero half is not secret material: it reads as erased.
@@ -674,10 +702,7 @@ impl Pool {
         if !provenance.is_secret() {
             return Err(EntropyError::Unsuitable(provenance));
         }
-        if material.is_empty()
-            || (purpose == Purpose::SlottedAuthentication
-                && !material.len().is_multiple_of(AUTH_SLOT_LEN))
-        {
+        if material.is_empty() || !(material.len() as u64).is_multiple_of(unit_of(purpose)) {
             return Err(EntropyError::InvalidLength);
         }
         let (pp, cp) = paths(dir, id);
@@ -707,6 +732,7 @@ impl Pool {
         head.push(provenance as u8);
         head.push(purpose as u8);
         head.extend_from_slice(&id.0);
+        head.resize(HEADER_LEN as usize, 0);
         pool.write_all(&head)?;
         pool.write_all(material)?;
         pool.sync_all()?;
@@ -778,7 +804,10 @@ impl Pool {
             return Err(EntropyError::OldFormat);
         }
         let witnessed = &head[..8] == MAGIC_WITNESSED;
-        if !(witnessed || &head[..8] == MAGIC) || head[10..26] != id.0 {
+        if !(witnessed || &head[..8] == MAGIC)
+            || head[10..HEADER_USED] != id.0
+            || head[HEADER_USED..].iter().any(|&b| b != 0)
+        {
             return Err(EntropyError::Corrupt("bad magic or pool id"));
         }
         match witnessing {
@@ -807,6 +836,12 @@ impl Pool {
     fn attach(&self, witness: &dyn Witness, lease: u64) -> Result<(), EntropyError> {
         let claim = witness.claim(self.id)?;
         let mark = claim.mark();
+        // A pool only ever records marks on its boundaries; another one would cut a word or slot.
+        if !mark.base.is_multiple_of(self.unit()) || !mark.floor.is_multiple_of(self.unit()) {
+            return Err(EntropyError::Corrupt(
+                "witness mark off a word or slot boundary",
+            ));
+        }
         let mut g = self.lock()?;
         let r = (|| {
             let rec = self.load(&mut g)?;
@@ -943,29 +978,38 @@ impl Pool {
         erase(&mut g.pool, cur, target)
     }
 
-    /// [`next_floor`], kept on a slot boundary for a slotted pool.
+    /// [`next_floor`], kept on a slot or word boundary.
     fn floor_for(&self, end: u64, lease: u64, cap: u64) -> u64 {
-        let f = next_floor(end, lease, cap);
-        if self.purpose == Purpose::SlottedAuthentication {
-            f.next_multiple_of(SLOT).min(cap)
-        } else {
-            f
-        }
+        next_floor(end, lease, cap)
+            .next_multiple_of(self.unit())
+            .min(cap)
+    }
+
+    /// The unit this pool is used in.
+    fn unit(&self) -> u64 {
+        unit_of(self.purpose)
     }
 
     /// The cursor record, refused if it does not fit the pool: a slotted pool's cursor or
     /// committed length off a boundary, or a pool file shorter than the committed material.
     fn state(&self, pool: &File, cursor: &mut File) -> Result<Record, EntropyError> {
         let r = read_record(cursor, self.id)?;
-        if self.purpose == Purpose::SlottedAuthentication {
-            if !r.cursor.is_multiple_of(SLOT) {
-                return Err(EntropyError::Corrupt("cursor off a slot boundary"));
-            }
-            if !r.committed.is_multiple_of(SLOT) {
-                return Err(EntropyError::Corrupt(
-                    "committed length off a slot boundary",
-                ));
-            }
+        let (on_cursor, on_committed) = if self.purpose == Purpose::SlottedAuthentication {
+            (
+                "cursor off a slot boundary",
+                "committed length off a slot boundary",
+            )
+        } else {
+            (
+                "cursor off a word boundary",
+                "committed length off a word boundary",
+            )
+        };
+        if !r.cursor.is_multiple_of(self.unit()) {
+            return Err(EntropyError::Corrupt(on_cursor));
+        }
+        if !r.committed.is_multiple_of(self.unit()) {
+            return Err(EntropyError::Corrupt(on_committed));
         }
         let end = HEADER_LEN
             .checked_add(r.committed)
@@ -1062,10 +1106,11 @@ impl Pool {
         Ok(self.stats()?.remaining < low_water)
     }
 
-    /// Take `len` unused bytes, exactly once.
+    /// Take `len` unused bytes, exactly once: whole words, so `len` is a multiple of
+    /// [`WORD_LEN`].
     ///
-    /// The cursor is advanced and synced before the bytes are read. If the requested region is
-    /// already erased (an old cursor was restored), fails with [`EntropyError::Burned`]; the
+    /// The cursor is advanced and synced before the bytes are read. If any word of the requested
+    /// region is erased (an old cursor was restored), fails with [`EntropyError::Burned`]; the
     /// cursor stays advanced, so the region is never offered again.
     ///
     /// # Errors
@@ -1075,7 +1120,7 @@ impl Pool {
         if self.purpose == Purpose::SlottedAuthentication {
             return Err(EntropyError::SlottedPool);
         }
-        if !(MIN_RESERVATION..=MAX_RESERVATION).contains(&len) {
+        if !(MIN_RESERVATION..=MAX_RESERVATION).contains(&len) || !len.is_multiple_of(WORD_LEN) {
             return Err(EntropyError::InvalidLength);
         }
         let mut g = self.lock()?;
@@ -1147,7 +1192,7 @@ impl Pool {
         let mut bytes = Zeroizing::new(vec![0u8; len]);
         g.pool.seek(SeekFrom::Start(HEADER_LEN + cur))?;
         g.pool.read_exact(&mut bytes)?;
-        if bytes.iter().all(|&b| b == 0) {
+        if holds_erased_word(&bytes) {
             return Err(EntropyError::Burned);
         }
         g.pool.seek(SeekFrom::Start(HEADER_LEN + cur))?;
@@ -1171,10 +1216,12 @@ impl Pool {
     /// encrypting; that would reuse material the peer has already used. Refused with
     /// [`EntropyError::AlreadySpent`] below the cursor (spent or erased), with
     /// [`EntropyError::OutOfRange`] beyond the provisioned material, and with
-    /// [`EntropyError::Burned`] if the region is erased (all zero).
+    /// [`EntropyError::Burned`] if any word of the region is erased (all zero). `offset` and
+    /// `len` are whole words.
     ///
     /// # Errors
-    /// As above, plus [`EntropyError::InvalidLength`] and I/O errors.
+    /// As above, plus [`EntropyError::InvalidLength`], [`EntropyError::OffBoundary`] and I/O
+    /// errors.
     pub fn peek_unspent(
         &self,
         offset: u64,
@@ -1183,8 +1230,11 @@ impl Pool {
         if self.purpose == Purpose::SlottedAuthentication {
             return Err(EntropyError::SlottedPool);
         }
-        if !(MIN_RESERVATION..=MAX_RESERVATION).contains(&len) {
+        if !(MIN_RESERVATION..=MAX_RESERVATION).contains(&len) || !len.is_multiple_of(WORD_LEN) {
             return Err(EntropyError::InvalidLength);
+        }
+        if !offset.is_multiple_of(WORD) {
+            return Err(EntropyError::OffBoundary(offset));
         }
         self.peek(offset, len)
     }
@@ -1223,7 +1273,7 @@ impl Pool {
             let mut bytes = Zeroizing::new(vec![0u8; len]);
             g.pool.seek(SeekFrom::Start(HEADER_LEN + offset))?;
             g.pool.read_exact(&mut bytes)?;
-            if bytes.iter().all(|&b| b == 0) {
+            if holds_erased_word(&bytes) {
                 return Err(EntropyError::Burned);
             }
             Ok(bytes)
@@ -1248,14 +1298,14 @@ impl Pool {
     ///
     /// # Errors
     /// [`EntropyError::InvalidLength`] for an empty batch, an end beyond the largest offset, or
-    /// (slotted pool) a batch or `at` not in whole slots. [`EntropyError::CapacityMismatch`] if the
+    /// a batch or `at` not in whole slots (slotted pool) or words. [`EntropyError::CapacityMismatch`] if the
     /// committed material does not end at `at` and the batch is not already in the pool,
     /// [`EntropyError::NotThisBatch`] if other material lies where the batch would, and
     /// [`EntropyError::UncommittedTail`]: in these cases nothing is written. Corrupt state, a
     /// witness failure or an I/O error: the call may be repeated with the same arguments.
     pub fn replenish(&self, at: u64, batch: &[u8]) -> Result<Replenished, EntropyError> {
-        let whole = self.purpose != Purpose::SlottedAuthentication
-            || (batch.len().is_multiple_of(AUTH_SLOT_LEN) && at.is_multiple_of(SLOT));
+        let unit = self.unit();
+        let whole = (batch.len() as u64).is_multiple_of(unit) && at.is_multiple_of(unit);
         let end = at
             .checked_add(batch.len() as u64)
             .filter(|e| !batch.is_empty() && whole && e.checked_add(HEADER_LEN).is_some())
@@ -1447,3 +1497,5 @@ mod slot_tests;
 mod tests;
 #[cfg(test)]
 mod witness_tests;
+#[cfg(test)]
+mod word_tests;
