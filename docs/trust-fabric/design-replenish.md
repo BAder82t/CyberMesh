@@ -106,7 +106,8 @@ before it**, contains a run of 8 or more zero bytes. A tail with spent bytes in 
 rolled-back record leaves (section 8), and appending its batch again would bring them back. Spent bytes
 in a tail always join such a run: everything below a cursor is erased, and the reservation or burn that
 crossed the older end erased bytes on both sides of it, at least 8 in all. Counting only the tail would
-miss a reservation that crossed the end by fewer than 8 bytes. Uniform material contains such a run
+miss a reservation that crossed the end by fewer than 8 bytes, which was possible until pools were used
+in whole words (`design-erased-words.md`); the wider count is kept as a second line. Uniform material contains such a run
 with probability about `n / 2^64` over `n` bytes; a foreign tail that starts with zero bytes right after
 a fully spent end is refused as well (section 14). A witnessed pool may discard any tail, because its
 floor burns whatever was issued, as far as the witness is independent of what was rolled back.
@@ -285,10 +286,10 @@ a crash, and how often, has not been measured here.
 * **False refusals.** On an unwitnessed pool spent to within 7 bytes of its end, a discard refuses a
   foreign tail that starts with zero bytes (about 1 in 256 for random bytes); someone then has to cut
   the file by hand.
-* **An older gap, found while reviewing this change.** After a cursor is rolled back, a reservation
-  that lies wholly in erased bytes is refused (`Burned`), but one that starts in them and runs past
-  their end is issued with the erased zero bytes in it (tested by hand: `00 00 00 00` then fresh bytes).
-  That predates this change and is not fixed here; `entropy-model.md` now says so.
+* **An older gap, found while reviewing this change.** After a cursor was rolled back, a reservation
+  that lay wholly in erased bytes was refused (`Burned`), but one that started in them and ran past
+  their end was issued with the erased zero bytes in it (tested by hand: `00 00 00 00` then fresh bytes).
+  It predated this change and is closed by `design-erased-words.md`.
 * Peers do not exchange capacities (section 11).
 * The bounded TLA+ model (`formal-model.md`) has no replenishment; the claims here rest on tests.
 * No outside review (section 17 is a review made during development). Known issue #1 stays Critical
@@ -309,7 +310,8 @@ call.
   `Appended`), after a reopen, and a replay of a whole provisioning log.
 * Rollback: the cursor file restored alone, unwitnessed and witnessed, and under an open witnessed
   handle; a discard over erased bytes refused on the unwitnessed pool, including bytes a reservation
-  carried across the older end by 1 to 7 bytes, and on a witnessed pool those bytes never issued again.
+  carried across the older end, and on a witnessed pool those bytes never issued again. (These tests
+  crossed the end by 1 to 7 bytes until pools were used in whole words; they now cross by whole words.)
 * Discard: a foreign tail after a pool spent to its end; a discard cut short by a crash finished later.
 * A cursor record whose sequence number is exhausted: refused, no panic, nothing appended.
 * Witnessed pools: crash-only runs never count a restore, and no floor passes the committed end.
@@ -322,7 +324,8 @@ call.
 Each of these changes to the code makes at least one test fail (checked by applying each and running
 the tests): capacity taken from the file length (the gap of section 1, 14 tests), a tail cut instead of
 refused (section 13, 5), `at` ignored (8), the record written before the batch (4), and undoing each
-fix of section 17 (1 each).
+fix of section 17 (1 each). Since pools are used in whole words, the first fix of section 17 can no
+longer be reached through the pool's calls; it is tested on a pool file changed by hand.
 
 ## 16. What was built
 

@@ -274,8 +274,9 @@ fn forged_and_tampered_messages_burn_nothing() {
     // receiver's copy at the exact offset the message spent, then put it back.
     let second = ei.sync_response(&rq.to_bytes()).unwrap();
     let path = rig.dr.path().join(format!("{}.pool", hex_id(IR_AUTH)));
-    let at = 26 + spent_offset(&second) as usize;
     let mut raw = std::fs::read(&path).unwrap();
+    let header = raw.len() - open(rig.dr.path(), IR_AUTH).stats().unwrap().capacity as usize;
+    let at = header + spent_offset(&second) as usize;
     for byte in [at, at + 16, at + 31] {
         raw[byte] ^= 0x01;
         std::fs::write(&path, &raw).unwrap();
@@ -534,8 +535,9 @@ fn a_restored_pool_hands_out_pad_bytes_that_were_already_used() {
     b.open(&rec).unwrap();
     drop((a, b));
     copy_files(snap.path(), rig.di.path());
-    let again = open(rig.di.path(), IR_ENC).reserve(18).unwrap();
-    let before = &crate::session::tests::fixture(IR_ENC, 1 << 18)[..18];
+    // "first message": a frame of 5 + 13 bytes, padded to 24.
+    let again = open(rig.di.path(), IR_ENC).reserve(24).unwrap();
+    let before = &crate::session::tests::fixture(IR_ENC, 1 << 18)[..24];
     assert_eq!(again.as_bytes(), before, "the consumed pad is back");
 }
 
@@ -829,6 +831,29 @@ fn a_restored_party_cannot_make_the_first_attempt_that_reused_material() {
         u64::from_be_bytes(hello[20..28].try_into().unwrap()) >= ahead.recv_auth,
         "the hello names fresh authentication material"
     );
+}
+
+#[test]
+fn a_response_with_an_encryption_cursor_off_a_word_is_refused_before_any_material_is_read() {
+    let rig = big();
+    let (ei, er) = (rig.ep(Role::Initiator), rig.ep(Role::Responder));
+    let mut rq = er.sync_request().unwrap();
+    let genuine = ei.sync_response(&rq.to_bytes()).unwrap();
+    let before = er.cursors().unwrap();
+    // Send encryption, then receive encryption.
+    for field in [0, 2] {
+        for shift in [1u64, 4, 7] {
+            let mut cursors = [0u64, 64, 0, 0];
+            cursors[field] += shift;
+            let m = forged(Role::Initiator, &rq.nonce, cursors, [3; 16]);
+            assert!(
+                matches!(er.resync(&m, &mut rq, POLICY), Err(TransportError::BadSync)),
+                "field {field} shift {shift}"
+            );
+        }
+    }
+    assert_eq!(er.cursors().unwrap(), before);
+    er.resync(&genuine, &mut rq, POLICY).unwrap();
 }
 
 #[test]

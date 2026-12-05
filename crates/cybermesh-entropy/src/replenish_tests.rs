@@ -357,16 +357,16 @@ fn a_discard_drops_a_foreign_tail_and_an_unwitnessed_pool_keeps_one_that_may_be_
 
 #[test]
 fn a_discard_sees_erased_bytes_that_a_reservation_carried_across_the_older_end() {
-    // A reservation crossing the committed end by fewer than 8 bytes leaves fewer than 8 zeros in
-    // the tail; the run continues before it.
-    for k in 1..8u64 {
+    // A reservation from 8 bytes before the committed end that runs k bytes past it. In whole
+    // words k is at least 8; the discard also counts zeros up to 7 bytes before the tail.
+    for k in [8u64, 16, 24] {
         let (r, p) = Rig::new(Purpose::Encryption, None, 64);
         let ctx = format!("crossing by {k}");
-        p.reserve(56 + k as usize).unwrap();
+        p.reserve(56).unwrap();
         let old = r.record_file();
         p.replenish(64, &seq(64, 96)).unwrap();
-        let crossing = p.reserve(8).unwrap();
-        assert_eq!(crossing.offset() + 8, 64 + k, "{ctx}");
+        let crossing = p.reserve(8 + k as usize).unwrap();
+        assert_eq!(crossing.offset() + 8 + k, 64 + k, "{ctx}");
         drop(p);
         r.put_record_file(&old);
         let p = r.open();
@@ -386,15 +386,40 @@ fn a_discard_sees_erased_bytes_that_a_reservation_carried_across_the_older_end()
     }
 }
 
+/// Whole words keep spent bytes in a tail at 8 or more, but the discard still counts zeros from 7
+/// bytes before the tail, as a second line. Only a file changed by hand can show it.
+#[test]
+fn a_discard_counts_zeros_from_before_the_tail() {
+    for k in 1..8usize {
+        let (r, p) = Rig::new(Purpose::Encryption, None, 64);
+        p.reserve(56).unwrap();
+        drop(p);
+        // The last committed word reads as erased, and the tail starts with k zero bytes.
+        let (pf, _) = paths(r.dir.path(), ID);
+        let mut raw = std::fs::read(&pf).unwrap();
+        let end = raw.len();
+        raw[end - 8..].fill(0);
+        std::fs::write(&pf, &raw).unwrap();
+        let mut tail = vec![0u8; k];
+        tail.extend_from_slice(&other(16));
+        r.append_raw(&tail);
+        let p = r.open();
+        assert!(
+            matches!(p.discard_uncommitted(), Err(EntropyError::TailMayBeErased)),
+            "{k} zero bytes"
+        );
+    }
+}
+
 #[test]
 fn a_witnessed_pool_never_reissues_bytes_a_reservation_carried_across_the_older_end() {
-    for k in 1..8u64 {
+    for k in [8u64, 16, 24] {
         let (r, p) = Rig::new(Purpose::Encryption, Some(1), 64);
         let ctx = format!("crossing by {k}");
-        p.reserve(56 + k as usize).unwrap();
+        p.reserve(56).unwrap();
         let old = r.record_file();
         p.replenish(64, &seq(64, 96)).unwrap();
-        let crossing = p.reserve(8).unwrap();
+        let crossing = p.reserve(8 + k as usize).unwrap();
         drop(p);
         r.put_record_file(&old);
         let p = r.open();
@@ -406,7 +431,9 @@ fn a_witnessed_pool_never_reissues_bytes_a_reservation_carried_across_the_older_
         let (from, bytes) = drain(&p);
         assert_eq!(from, 64 + k, "{ctx}: burned past what was issued");
         assert_eq!(bytes, seq(from, bytes.len()), "{ctx}");
-        assert!(!bytes.windows(8).any(|w| w == crossing.as_bytes()), "{ctx}");
+        for word in crossing.as_bytes().chunks(8) {
+            assert!(!bytes.windows(8).any(|w| w == word), "{ctx}");
+        }
     }
 }
 
@@ -789,7 +816,7 @@ fn a_crash_between_the_commit_and_the_burn_is_finished_at_the_next_open() {
 
 #[test]
 fn pools_of_the_earlier_format_are_refused() {
-    for magic in [b"CMEPOOL1", b"CMEPOOLW"] {
+    for magic in [b"CMEPOOL1", b"CMEPOOLW", b"CMEPOOL2", b"CMEPOLW2"] {
         let (d, w) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let witness = FileWitness::open(w.path()).unwrap();
         let (pp, cp) = paths(d.path(), ID);

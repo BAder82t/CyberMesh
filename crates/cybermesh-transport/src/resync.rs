@@ -58,7 +58,9 @@
 //!   allows, nothing heals until the policy is raised.
 //! * When both parties are restored to the same moment nothing is detected.
 
-use cybermesh_entropy::{AUTH_SLOT_LEN, EntropyError, MAX_RESERVATION, MIN_RESERVATION, Purpose};
+use cybermesh_entropy::{
+    AUTH_SLOT_LEN, EntropyError, MAX_RESERVATION, MIN_RESERVATION, Purpose, WORD_LEN,
+};
 use cybermesh_trust::mac::{ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, tag_one_time, verify_one_time};
 use zeroize::Zeroizing;
 
@@ -72,7 +74,7 @@ pub const REQUEST_LEN: usize = 3 + NONCE_LEN;
 pub const SYNC_LEN: usize = 3 + NONCE_LEN + 4 * 8 + TAG_LEN;
 const BODY_LEN: usize = SYNC_LEN - TAG_LEN;
 const CURSORS_AT: usize = 3 + NONCE_LEN;
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const DOM_SYNC: &[u8] = b"cybermesh-transport v3 sync";
 const AUTH: usize = 3; // index of the receive authentication pool in `Endpoint::pools`
 
@@ -244,6 +246,13 @@ impl Endpoint {
         if [theirs[1], theirs[3]]
             .iter()
             .any(|c| c % AUTH_SLOT_LEN as u64 != 0)
+        {
+            return Err(TransportError::BadSync);
+        }
+        // Its encryption cursors are always on word boundaries, as the pools are spent in words.
+        if [theirs[0], theirs[2]]
+            .iter()
+            .any(|c| c % WORD_LEN as u64 != 0)
         {
             return Err(TransportError::BadSync);
         }

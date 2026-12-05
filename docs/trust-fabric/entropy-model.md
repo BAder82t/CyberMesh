@@ -41,7 +41,7 @@ boundary (witness floors are rounded up to one) and refuses a slot with either h
 |---|---|
 | crash after step 2 | the region is burned, never reissued (tested) |
 | torn cursor write | the cursor has two alternating checksummed slots; the older one survives |
-| old cursor restored | a reservation wholly inside the erased regions: `Burned`, fail closed (tested). One that starts in them and runs past their end is **issued with the erased zero bytes in it** (found in review, not fixed) |
+| old cursor restored | any region holding an erased word is refused (`Burned`, fail closed), however a reservation cuts the erased stretch, so nothing issued before is issued again (tested; `design-erased-words.md`) |
 | both cursor slots damaged, cursor beyond the pool, wrong pool id | refuse to open |
 | a crash or an error during a replenishment | the batch is committed whole or not at all, and repeating the call with the same offset adds it once (crash injection at each step, tested; `design-replenish.md`) |
 | pool exhausted | `Exhausted`, nothing spent; `needs_replenishment(low_water)` says when to top up |
@@ -75,7 +75,12 @@ shows the same bytes coming back). Nothing in the type system prevents that misu
   the same replenishment; nothing here synchronises them.
 * Erasure is a file overwrite. Journaling file systems, snapshots and flash wear levelling can
   keep old copies. Pools are not encrypted at rest.
-* Reservations are 8 bytes to 16 MiB. The 8-byte minimum is what makes "erased region" a
-  reliable signal (an all-zero 8-byte region has probability 2^-64 by chance).
+* A pool that is not slotted is used in whole 8-byte words: material, reservations (8 bytes to
+  16 MiB), reads and the cursor are multiples of 8, and a region holding a word that is all zero
+  reads as erased (probability 2^-64 per word by chance; `design-erased-words.md`). Material starts
+  at file offset 32, so an erasure that storage cuts at a sector or page leaves whole words; storage
+  that tears a sector is not covered. After a
+  rollback of the cursor file an unwitnessed pool does not notice or count it: each reservation
+  into the spent stretch fails with `Burned` until the cursor has passed it.
 * Entropy accounting counts bytes, not an entropy estimate of their source.
 * Needs Rust 1.89 (`File::lock`).

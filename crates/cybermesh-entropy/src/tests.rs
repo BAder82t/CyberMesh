@@ -26,23 +26,23 @@ fn new_pool(dir: &Path, n: usize) -> Pool {
 #[test]
 fn bytes_are_issued_once_in_order_and_accounted() {
     let d = tempfile::tempdir().unwrap();
-    let pool = new_pool(d.path(), 100);
+    let pool = new_pool(d.path(), 104);
     assert_eq!(
         pool.stats().unwrap(),
         Stats {
-            capacity: 100,
+            capacity: 104,
             consumed: 0,
-            remaining: 100
+            remaining: 104
         }
     );
     let a = pool.reserve(16).unwrap();
     let b = pool.reserve(24).unwrap();
     assert_eq!((a.offset(), a.len(), b.offset(), b.len()), (0, 16, 16, 24));
-    assert_eq!(a.as_bytes(), &material(100)[..16]);
-    assert_eq!(b.as_bytes(), &material(100)[16..40]);
+    assert_eq!(a.as_bytes(), &material(104)[..16]);
+    assert_eq!(b.as_bytes(), &material(104)[16..40]);
     assert_eq!(a.purpose(), Purpose::Encryption);
     assert_eq!(a.pool(), ID);
-    assert_eq!(pool.stats().unwrap().remaining, 60);
+    assert_eq!(pool.stats().unwrap().remaining, 64);
     // The spent region is erased on disk.
     let raw = std::fs::read(paths(d.path(), ID).0).unwrap();
     assert!(
@@ -50,18 +50,18 @@ fn bytes_are_issued_once_in_order_and_accounted() {
             .iter()
             .all(|&x| x == 0)
     );
-    assert_eq!(&raw[HEADER_LEN as usize + 40..], &material(100)[40..]);
+    assert_eq!(&raw[HEADER_LEN as usize + 40..], &material(104)[40..]);
 }
 
 #[test]
 fn exhaustion_fails_without_spending() {
     let d = tempfile::tempdir().unwrap();
-    let pool = new_pool(d.path(), 20);
+    let pool = new_pool(d.path(), 24);
     pool.reserve(16).unwrap();
-    match pool.reserve(8) {
+    match pool.reserve(16) {
         Err(EntropyError::Exhausted {
-            remaining: 4,
-            requested: 8,
+            remaining: 8,
+            requested: 16,
         }) => {}
         other => panic!("{other:?}"),
     }
@@ -70,25 +70,15 @@ fn exhaustion_fails_without_spending() {
         16,
         "failed request spent nothing"
     );
-    assert!(pool.needs_replenishment(8).unwrap());
+    assert!(pool.needs_replenishment(16).unwrap());
     // Replenish, then the same request works and continues from the cursor.
-    pool.replenish(20, &[7u8; 40]).unwrap();
-    assert!(!pool.needs_replenishment(8).unwrap());
-    let r = pool.reserve(8).unwrap();
+    pool.replenish(24, &[7u8; 40]).unwrap();
+    assert!(!pool.needs_replenishment(16).unwrap());
+    let r = pool.reserve(16).unwrap();
     assert_eq!(r.offset(), 16);
-    assert_eq!(
-        r.as_bytes(),
-        &[
-            material(20)[16],
-            material(20)[17],
-            material(20)[18],
-            material(20)[19],
-            7,
-            7,
-            7,
-            7
-        ]
-    );
+    let mut want = material(24)[16..].to_vec();
+    want.extend_from_slice(&[7; 8]);
+    assert_eq!(r.as_bytes(), &want[..]);
 }
 
 #[test]
@@ -417,7 +407,7 @@ fn peeking_refuses_spent_out_of_range_and_erased_regions() {
         Err(EntropyError::OutOfRange)
     ));
     assert!(matches!(
-        pool.peek_unspent(u64::MAX - 4, 16),
+        pool.peek_unspent(u64::MAX - 7, 16),
         Err(EntropyError::OutOfRange)
     ));
     // Length bounds.

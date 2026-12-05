@@ -30,7 +30,7 @@ public-key primitive.
 Hello    'H' ver profile role session_id[16] auth_start[8] enc_start[8] tag[16]
 Finished 'F' ver session_id[16] tag[16]
 Record   ver session_id[16] dir seq[8] ctlen[4] ciphertext tag[16]
-Frame    type[1] len[4] data zero-padding        (at least 8 bytes, encrypted whole)
+Frame    type[1] len[4] data zero-padding        (a multiple of 8 bytes, at least 8, encrypted whole)
 ```
 
 Each direction's authentication stream is used in **32-byte slots**, a key half then a pad half
@@ -65,8 +65,9 @@ sequence number, length) and the ciphertext. The receiver reads the authenticati
 spending it**, verifies, and only then spends the authentication pad and the encryption pad; hellos and
 the finished message are checked the same way. A message that does not verify therefore costs the
 receiver nothing and cannot move it past its peer (`authentication.md` on repeated attempts). Types are data and close. Maximum data per
-record is 65,536 bytes; frames are at least 8 bytes (the pool's minimum reservation), so very
-short messages are padded.
+record is 65,536 bytes. A frame is padded to a multiple of 8 bytes, at least 8, because the encryption
+pools are spent in whole words (`design-erased-words.md`); a receiver refuses any other frame length
+before anything is spent. The record and handshake version is 3.
 
 ## Guarantees (in the model)
 
@@ -110,8 +111,8 @@ Request   'Q' ver 4 role nonce[16]                                       (19 byt
 Response  'S' ver 4 role nonce[16] cursors[4 x 8] tag[16]                (67 bytes)
 ```
 
-**The response is authenticated.** One whose authentication cursors are not slot boundaries is refused
-before any material is read. Its tag is a **one-time MAC** (`cybermesh_trust::mac::tag_one_time`)
+**The response is authenticated.** One whose authentication cursors are not slot boundaries, or whose
+encryption cursors are not multiples of 8, is refused before any material is read (sync version 5). Its tag is a **one-time MAC** (`cybermesh_trust::mac::tag_one_time`)
 over the whole body, nonce included: the responder spends 32 fresh bytes from its send authentication
 pool (one slot: a hash key, then a pad) and reports its cursors **after** spending them, so the message names
 where its material is. The requester reads those 32 bytes at that offset in its own copy of the pool
@@ -187,8 +188,8 @@ the request-role check, or the marking of a used request each fail a test.
 * **Resynchronisation is manual and burns material** (previous section). It is authenticated
   but not automatic; it needs a quiescent pair, and after a restore the order of the two
   messages matters.
-* **Cost.** One secret byte per plaintext byte (at least 8 per record) plus a 32-byte authentication
-  slot per record, and 64 / 32 authentication bytes per handshake. Throughput is bounded by
+* **Cost.** One secret byte per plaintext byte plus 5, rounded up to a multiple of 8 (at least 8 per
+  record), plus a 32-byte authentication slot per record, and 64 / 32 authentication bytes per handshake. Throughput is bounded by
   provisioning.
 * The pools are provisioned out of band: this crate does not establish keys. ITSAKE (IACR ePrint
   2026/222, Jacqmin and Lienardy, February 2026) is a two-message protocol from a pre-shared secret

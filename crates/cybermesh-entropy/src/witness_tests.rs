@@ -71,9 +71,9 @@ fn a_restored_pool_never_offers_spent_bytes_and_says_so() {
     let b = backup(r.pool.path());
     let spent_to = {
         let p = r.open(64);
-        p.reserve(100).unwrap();
-        let last = p.reserve(100).unwrap();
-        last.offset() + 100
+        p.reserve(104).unwrap();
+        let last = p.reserve(104).unwrap();
+        last.offset() + 104
     };
     restore(r.pool.path(), &b);
     let p = r.open(64);
@@ -109,12 +109,12 @@ fn a_crash_after_the_witness_write_burns_and_is_not_called_a_restore() {
         let p = r.open(64);
         p.reserve(16).unwrap();
         p.crash_after_witness.store(true, Ordering::SeqCst);
-        assert!(matches!(p.reserve(100), Err(EntropyError::Injected)));
+        assert!(matches!(p.reserve(104), Err(EntropyError::Injected)));
     }
-    assert!(r.mark().floor >= 116);
+    assert!(r.mark().floor >= 120);
     let p = r.open(64);
     assert_eq!(p.restores_detected(), 0);
-    assert!(p.stats().unwrap().consumed >= 116);
+    assert!(p.stats().unwrap().consumed >= 120);
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn creating_over_an_existing_witness_record_leaves_no_pool_behind() {
 #[test]
 fn a_witness_record_is_never_lowered() {
     let r = Rig::new(4096, 64);
-    r.open(64).reserve(100).unwrap();
+    r.open(64).reserve(104).unwrap();
     let mut c = r.witness().claim(ID).unwrap();
     let m = c.mark();
     for bad in [
@@ -326,7 +326,7 @@ fn the_floor_never_leaves_a_gap_too_small_to_burn() {
     let r = Rig::new(1 << 16, 32);
     let p = r.open(32);
     let mut end = 0;
-    for len in (8..80).chain([25, 31, 9]) {
+    for len in (8..80).step_by(8).chain([24, 32, 8]) {
         end = p.reserve(len).unwrap().offset() + len as u64;
         let floor = p.witness_floor().unwrap();
         let gap = floor - end;
@@ -362,7 +362,7 @@ fn no_offset_is_issued_twice_across_random_restarts_and_restores() {
                 3 => pool = None,
                 _ => {
                     let p = pool.get_or_insert_with(|| r.open(lease));
-                    let len = 8 + rnd(40) as usize;
+                    let len = 8 * (1 + rnd(5) as usize);
                     match p.reserve(len) {
                         Ok(res) => {
                             for o in res.offset()..res.offset() + len as u64 {
@@ -467,7 +467,7 @@ fn a_cursor_ahead_of_the_handle_but_within_the_floor_is_adopted_not_fatal() {
 fn the_rest_of_a_pool_can_be_discarded() {
     let r = Rig::new(64, 16);
     let p = r.open(16);
-    p.reserve(60).unwrap();
+    p.reserve(56).unwrap();
     p.discard_rest().unwrap();
     assert_eq!(p.stats().unwrap().remaining, 0);
     assert_eq!(p.witness_floor(), Some(64));

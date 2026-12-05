@@ -17,7 +17,7 @@
 //! Hello    'H' ver profile role  session_id[16]  auth_start[8]  enc_start[8]  tag[16]
 //! Finished 'F' ver session_id[16]  tag[16]
 //! Record   ver session_id[16] dir seq[8] ctlen[4]  ciphertext  tag[16]
-//! Frame    type[1] len[4] data  zero-padding    (at least 8 bytes), encrypted as a whole
+//! Frame    type[1] len[4] data  zero-padding    (a multiple of 8 bytes, at least 8), encrypted as a whole
 //! ```
 //!
 //! Handshake (initiator I, responder R): `I -> R: Hello`, `R -> I: Hello`, `I -> R: Finished`.
@@ -26,7 +26,7 @@
 //! binding without a hash). `auth_start` and `enc_start` are the sender's pool cursors; the
 //! receiver refuses unless its own cursors for the same pools equal them (`OutOfStep`).
 
-use cybermesh_entropy::{AUTH_SLOT_LEN, EntropyError, Pool, Purpose, Reservation};
+use cybermesh_entropy::{AUTH_SLOT_LEN, EntropyError, Pool, Purpose, Reservation, WORD_LEN};
 use cybermesh_trust::mac::{
     MacError, MacKey, ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, Verifier, verify_one_time,
 };
@@ -38,7 +38,10 @@ use crate::SecurityProfile;
 /// Largest data payload of one record.
 pub const MAX_RECORD_DATA: usize = 1 << 16;
 const MIN_FRAME: usize = 8;
-const VERSION: u8 = 2;
+/// A frame is whole words of encryption pad: the pool is spent in words
+/// (`docs/trust-fabric/design-erased-words.md`).
+const MAX_FRAME: usize = (MAX_RECORD_DATA + 5).next_multiple_of(WORD_LEN);
+const VERSION: u8 = 3;
 // A slot is exactly a key half and a pad half, and the material of a one-time tag.
 const _: () = assert!(AUTH_SLOT_LEN == 2 * TAG_LEN && AUTH_SLOT_LEN == ONE_TIME_MATERIAL_LEN);
 const HELLO_BODY: usize = 1 + 1 + 1 + 1 + 16 + 8 + 8;
@@ -714,7 +717,9 @@ impl Session {
         if data.len() > MAX_RECORD_DATA {
             return Err(TransportError::TooLarge);
         }
-        let frame_len = (1 + 4 + data.len()).max(MIN_FRAME);
+        let frame_len = (1 + 4 + data.len())
+            .max(MIN_FRAME)
+            .next_multiple_of(WORD_LEN);
         // Check both pools first: failing between the two reservations would burn one pool and
         // desynchronise the pair, so that case ends the session instead.
         if self.ep.send_enc.stats()?.remaining < frame_len as u64
@@ -816,7 +821,8 @@ impl Session {
                 .try_into()
                 .map_err(|_| TransportError::Malformed)?,
         ) as usize;
-        if !(MIN_FRAME..=MAX_RECORD_DATA + 5).contains(&frame_len)
+        if !(MIN_FRAME..=MAX_FRAME).contains(&frame_len)
+            || !frame_len.is_multiple_of(WORD_LEN)
             || rec.len() != REC_HEADER + frame_len + TAG_LEN
         {
             return Err(TransportError::Malformed);
@@ -840,16 +846,13 @@ impl Session {
             *c ^= p;
         }
         self.recv_seq += 1;
-        let kind = frame[0];
-        let len = u32::from_be_bytes(
-            frame[1..5]
-                .try_into()
-                .map_err(|_| TransportError::Malformed)?,
-        ) as usize;
-        if len > frame_len - 5 || frame[5 + len..].iter().any(|&b| b != 0) {
-            frame.zeroize();
-            return Err(TransportError::Malformed);
-        }
+        let (kind, len) = match frame_contents(&frame) {
+            Ok(c) => c,
+            Err(e) => {
+                frame.zeroize();
+                return Err(e);
+            }
+        };
         match kind {
             TYPE_DATA => Ok(Opened::Data(frame[5..5 + len].to_vec())),
             TYPE_CLOSE if len == 0 => {
@@ -859,6 +862,22 @@ impl Session {
             _ => Err(TransportError::Malformed),
         }
     }
+}
+
+/// The type and data length of a decrypted frame, refused unless the data fits and the padding
+/// after it is zero.
+fn frame_contents(frame: &[u8]) -> Result<(u8, usize), TransportError> {
+    let (&kind, rest) = frame.split_first().ok_or(TransportError::Malformed)?;
+    let len = rest
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_be_bytes)
+        .ok_or(TransportError::Malformed)? as usize;
+    let room = frame.len() - 5;
+    if len > room.min(MAX_RECORD_DATA) || frame[5 + len..].iter().any(|&b| b != 0) {
+        return Err(TransportError::Malformed);
+    }
+    Ok((kind, len))
 }
 
 #[cfg(test)]
