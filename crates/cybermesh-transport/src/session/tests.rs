@@ -29,7 +29,7 @@ fn make(dir: &Path, tag: u8, enc: usize, auth: usize, prov: Provenance) -> Pool 
     let (purpose, n) = if tag == IR_ENC || tag == RI_ENC {
         (Purpose::Encryption, enc)
     } else {
-        (Purpose::Authentication, auth)
+        (Purpose::SlottedAuthentication, auth)
     };
     Pool::create(
         dir,
@@ -153,12 +153,12 @@ fn ciphertext_is_the_plaintext_xor_the_pool_bytes_and_each_byte_is_spent_once() 
     }
     b.open(&rec).unwrap();
     b.open(&rec2).unwrap();
-    // Sender and receiver consumed the same: 16 encryption bytes; handshake took 48 / 32 of the
-    // authentication streams, plus 16 per record.
+    // Sender and receiver consumed the same: 16 encryption bytes; handshake took 64 / 32 of the
+    // authentication streams, plus one 32-byte slot per record.
     let s = |ep: &Session| ep.remaining_to_send().unwrap();
     let (enc, auth) = s(&a);
     assert_eq!((1 << 18) - enc, 16);
-    assert_eq!((1 << 12) - auth, 48 + 2 * 16);
+    assert_eq!((1 << 12) - auth, 64 + 2 * 32);
     let (_, rauth) = s(&b);
     assert_eq!((1 << 12) - rauth, 32, "responder has sent no record yet");
 }
@@ -179,7 +179,7 @@ fn any_change_to_a_record_ends_the_session() {
         ("direction", Box::new(|r| r[17] ^= 1)),
         ("sequence", Box::new(|r| r[25] ^= 1)),
         ("length field", Box::new(|r| r[29] ^= 1)),
-        ("version", Box::new(|r| r[0] = 2)),
+        ("version", Box::new(|r| r[0] = 1)),
         (
             "truncated",
             Box::new(|r| {

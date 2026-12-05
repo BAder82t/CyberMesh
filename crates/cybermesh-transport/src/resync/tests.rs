@@ -46,7 +46,7 @@ fn in_step(i: Cursors, r: Cursors) -> bool {
 /// A response with the right shape that echoes `nonce` (which is public) and whatever tag the forger
 /// chose.
 fn forged(role: Role, nonce: &[u8; NONCE_LEN], cursors: [u64; 4], tag: [u8; 16]) -> Vec<u8> {
-    let mut m = vec![b'S', 3, role as u8];
+    let mut m = vec![b'S', VERSION, role as u8];
     m.extend_from_slice(nonce);
     for c in cursors {
         m.extend_from_slice(&c.to_be_bytes());
@@ -227,7 +227,7 @@ fn forged_and_tampered_messages_burn_nothing() {
     let mut rq = er.sync_request().unwrap();
     let nonce = rq.nonce;
     // A forger with the right shape and a guessed tag, at the right offset and far ahead.
-    for ahead in [0u64, 8, 64, 1000] {
+    for ahead in [0u64, 32, 64, 1024] {
         let target = mine.recv_auth + 32 + ahead;
         let m = forged(
             Role::Initiator,
@@ -291,7 +291,12 @@ fn forged_and_tampered_messages_burn_nothing() {
     }
     std::fs::write(&path, &raw).unwrap();
     // Far beyond the provisioned material.
-    let m = forged(Role::Initiator, &nonce, [0, u64::MAX / 2, 0, 0], [0; 16]);
+    let m = forged(
+        Role::Initiator,
+        &nonce,
+        [0, u64::MAX / 64 * 32, 0, 0],
+        [0; 16],
+    );
     assert!(matches!(
         er.resync(&m, &mut rq, POLICY),
         Err(TransportError::ResyncExceedsPool { .. })
@@ -305,7 +310,7 @@ fn forged_and_tampered_messages_burn_nothing() {
         let m = forged(
             Role::Initiator,
             &nonce,
-            [i, mine.recv_auth + 32 + (i % 500), 0, 0],
+            [i, mine.recv_auth + 32 + 32 * (i % 15), 0, 0],
             [i as u8; 16],
         );
         assert!(er.resync(&m, &mut rq, POLICY).is_err());
@@ -321,7 +326,7 @@ fn a_forged_request_costs_the_responder_32_authentication_bytes() {
     // authentication material and leave the pair out of step until the next resync.
     let rig = big();
     let (ei, er) = (rig.ep(Role::Initiator), rig.ep(Role::Responder));
-    let mut request = vec![b'Q', 3, Role::Initiator as u8];
+    let mut request = vec![b'Q', VERSION, Role::Initiator as u8];
     request.extend_from_slice(&[9u8; NONCE_LEN]);
     let before = er.cursors().unwrap();
     er.sync_response(&request).unwrap();
@@ -370,7 +375,7 @@ fn a_genuine_message_further_ahead_than_the_policy_is_refused_until_it_is_raised
     let rig = big();
     let (ei, er) = (rig.ep(Role::Initiator), rig.ep(Role::Responder));
     // The initiator's authentication pool runs 1,024 bytes ahead of the responder's copy.
-    open(rig.di.path(), IR_AUTH).reserve(1024).unwrap();
+    open(rig.di.path(), IR_AUTH).burn_slots_to(1024).unwrap();
     let mut rq = er.sync_request().unwrap();
     let m = ei.sync_response(&rq.to_bytes()).unwrap();
     let before = er.cursors().unwrap();
@@ -426,7 +431,7 @@ fn malformed_sync_messages_are_refused() {
         ));
     }
     // A reported send-authentication cursor too small to hold the tag's 32 bytes.
-    let m = forged(Role::Initiator, &rq.nonce, [0, 10, 0, 0], [0; 16]);
+    let m = forged(Role::Initiator, &rq.nonce, [0, 0, 0, 0], [0; 16]);
     assert!(matches!(
         e.resync(&m, &mut rq, POLICY),
         Err(TransportError::BadSync)
@@ -824,4 +829,27 @@ fn a_restored_party_cannot_make_the_first_attempt_that_reused_material() {
         u64::from_be_bytes(hello[20..28].try_into().unwrap()) >= ahead.recv_auth,
         "the hello names fresh authentication material"
     );
+}
+
+#[test]
+fn a_response_with_a_cursor_inside_a_slot_is_refused_before_any_material_is_read() {
+    let rig = big();
+    let (ei, er) = (rig.ep(Role::Initiator), rig.ep(Role::Responder));
+    let mut rq = er.sync_request().unwrap();
+    let genuine = ei.sync_response(&rq.to_bytes()).unwrap();
+    let before = er.cursors().unwrap();
+    // Send authentication (the offset the tag's material is read at), then receive authentication.
+    for field in [1, 3] {
+        for shift in [1u64, 8, 16, 31] {
+            let mut cursors = [0u64, 64, 0, 0];
+            cursors[field] += shift;
+            let m = forged(Role::Initiator, &rq.nonce, cursors, [3; 16]);
+            assert!(
+                matches!(er.resync(&m, &mut rq, POLICY), Err(TransportError::BadSync)),
+                "field {field} shift {shift}"
+            );
+        }
+    }
+    assert_eq!(er.cursors().unwrap(), before);
+    er.resync(&genuine, &mut rq, POLICY).unwrap();
 }

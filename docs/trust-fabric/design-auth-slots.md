@@ -1,27 +1,27 @@
 # Design: one role for every authentication position (known issue #3)
 
-Status: **proposed; nothing here is implemented.** Experimental, unaudited. The argument in section 4
-has had no outside review and is not machine checked. Nothing here changes the status of any known
-issue.
+Status: **implemented** in `cybermesh-entropy` and `cybermesh-transport`. Experimental, unaudited. The
+argument in section 4 has had no outside review and is not machine checked, so no known issue is
+closed by this.
 
 ## 1. The problem
 
-A receiver reads key material at offsets that a message names or that its own cursor gives, and
-interprets the bytes according to the **type of the message it is checking**. The sender may have used
-the same bytes in another role:
+Before slots, a receiver read key material at offsets that a message named or that its own cursor
+gave, and interpreted the bytes according to the **type of the message it was checking**. The sender
+could have used the same bytes in another role:
 
-| Receiver reads | Sender may have used those bytes as |
+| Receiver read | Sender could have used those bytes as |
 |---|---|
 | 32 bytes at its cursor, as hash key and pad of a hello | the pads of two records (among other pairs) |
 | 32 bytes at **any byte offset** at or past its cursor (within `max_burn` and the pool), as key and pad of a sync response | parts of up to three earlier items: record, finished, hello or sync pads and hash keys |
 
-The first row needs a receiver that has fallen behind. So does the second, but there the offset is
+The first row needed a receiver that had fallen behind. So did the second, but there the offset was
 taken from the not yet authenticated response, so it need not fall on a boundary of anything the
 sender did. The union bound of `authentication.md` assumes that each position has one role, so it
-covers neither row. For the first row there is an unproved estimate; for offsets that cut across
-pads there is none. No attack is known, and none has been shown to be impossible.
+covered neither row. For the first row there was an unproved estimate; for offsets that cut across
+pads there was none. No attack was known, and none had been shown to be impossible.
 
-## 2. Proposal: fixed authentication slots
+## 2. Fixed authentication slots
 
 The authentication pools of the transport are used in **slots of 32 bytes**, starting at offset 0.
 
@@ -32,39 +32,42 @@ slot at offset 32 k:   bytes  0..16  key half
 
 | Use | Key half | Pad half | Bytes spent |
 |---|---|---|---|
-| Hello | session hash key `r` of this direction | hello pad | 32 (today 32) |
-| Finished | spent, never used | pad under `r` | 32 (today 16) |
-| Record | spent, never used | pad under `r` | 32 (today 16) |
-| Sync response | one-time key | one-time pad | 32 (today 32) |
+| Hello | session hash key `r` of this direction | hello pad | 32 (before: 32) |
+| Finished | spent, never used | pad under `r` | 32 (before: 16) |
+| Record | spent, never used | pad under `r` | 32 (before: 16) |
+| Sync response | one-time key | one-time pad | 32 (before: 32) |
 
-Rules:
+**The pool keeps the layout**, so it does not depend on each caller keeping it. Slots belong to a
+separate pool purpose, `SlottedAuthentication`:
 
-1. Every use of an authentication slot spends the whole slot in one operation. A resync burn spends
-   whole slots.
-2. The offset **actually returned** by a reservation is checked, not a cursor read beforehand: the
-   pool can move its cursor under its own lock (a rollback seen under a live handle). A reservation
-   off a boundary is refused, or the pool gains a reservation that aligns itself. A receiver also
-   requires that the slot it spends has the offset of the slot it checked.
-3. A cursor off a boundary (a witness restore with an odd lease, `discard_rest`, a floor capped at a
-   pool's size, then replenished) is burned forward to a later boundary before it is used or
-   reported, on receive pools too. A burn is at least 8 bytes, so it can skip one more slot.
-4. `Endpoint::new` requires the witness lease of a send authentication pool to be 1 or a multiple of
-   32, as it already requires 1 of receive pools.
-5. A sync response whose send or receive authentication cursor is not a multiple of 32 is refused
+1. Only whole slots are offered: `reserve_slot` and `peek_slot`. `reserve` and `peek_unspent` are
+   refused, and share dealing, which uses another layout, refuses the purpose.
+2. Material is accepted only in whole slots (`create`, `replenish`), and bytes after the last whole
+   slot of a pool (a torn replenishment) are not counted.
+3. The cursor stays on a boundary: reservations are whole slots, burns must end on a boundary, and
+   witness floors are rounded up to one, whatever the lease. A cursor found off a boundary is
+   corrupt state and the pool is refused.
+4. A slot with either half all zero is refused as erased. The two halves are handed out marked as
+   key and pad, and the MAC layer refuses either in the other's role. Bytes read without spending are
+   not marked: there the role rests on the transport.
+   A replenishment first drops part of a slot left by an interrupted one, and one that reports an
+   error takes back what it wrote.
+
+**The transport adds:**
+
+5. Every message takes one slot in one operation, and a hello announces the offset actually issued.
+6. A receiver spends the slot it checked: the offset must be the same, and the tag is verified again
+   on the bytes issued.
+7. A sync response whose send or receive authentication cursor is not a multiple of 32 is refused
    before any material is read.
-6. Bytes after the last whole slot of a pool are not used until replenishment completes the slot.
-7. Room checks count slots: sealing a record needs 32 authentication bytes.
-8. The transport's authentication pools are used for nothing else. Share dealing takes blocks of
-   another layout from pools of the same purpose, so this needs a separate purpose or a layout marker
-   in the pool header; a rule in the documentation alone cannot be enforced.
-9. Each half of a slot is refused if it is all zero (today only a wholly zero region is).
+8. Sealing a record needs a free slot, checked before anything is spent.
 
 With these rules a position is a key half or a pad half by its offset alone, for sender and receiver
 alike.
 
 ## 3. Cost
 
-| | Today | With slots |
+| | Before | With slots |
 |---|---|---|
 | Authentication bytes per record | 16 | 32 |
 | Initiator's handshake | 48 | 64 |
@@ -76,9 +79,9 @@ encryption pad; a stream of very short records goes from 24 to 40 bytes of mater
 record's key half is wasted on purpose: it is what a lagging receiver finds where it expects a key, and
 it was never used for anything.
 
-Message formats keep their shape. The protocol version changes, because the two sides must agree on
-the layout; pools in use cannot carry over without a resync that aligns them. Nothing is released, so
-no migration is planned.
+Message formats keep their shape. The record and handshake version is 2 and the sync version 4,
+because the two sides must agree on the layout. Authentication pools must be provisioned with the new
+purpose; nothing is released, so there is no migration.
 
 ## 4. Security argument
 
@@ -102,8 +105,8 @@ response) or of an earlier hello slot (`r`, for finished and records). It accept
 `n` is the number of blocks of the longer message involved. `m' != m` in the first row holds for a
 forgery: domain strings separate the message types, and records carry session, direction and sequence
 number. With every failed check answering the same refusal, the union bound over `q` attempts is
-again `q (n+1) / 2^128`, now without the condition that sender and receiver use a position in the same
-role, which the layout guarantees as far as roles can differ: a pad half is never a key, and a key
+again `q (n+1) / 2^128`, without having to assume that sender and receiver use a position in the same
+role: the layout guarantees it as far as roles can differ: a pad half is never a key, and a key
 half is never a pad.
 
 ## 5. Alternatives
@@ -117,11 +120,9 @@ half is never a pad.
 
 ## 6. Order of work
 
-1. This design, and the corrected description of the gap in `authentication.md`.
-2. Slots in the pools and the transport: one reservation per slot (needs a way to tag and verify with
-   the pad half of a 32-byte reservation), the rules of section 2, a version bump, and tests that fail
-   when any rule is removed.
-3. Then catch-up from the hello (`design-peer-sync.md`, section 3).
+1. Done: this design, and the corrected description of the gap.
+2. Done: slots in the pools and the transport, a version bump, and tests of the rules.
+3. Next: catch-up from the hello (`design-peer-sync.md`, section 3).
 
-The bounded TLA+ model counts abstract slots and has no notion of roles or byte offsets, so it neither
-shows this problem nor checks this fix.
+The bounded TLA+ model counts abstract slots and has no notion of roles or byte offsets, so it
+neither showed this problem nor checks this layout.

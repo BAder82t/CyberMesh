@@ -133,7 +133,7 @@ fn a_change_anywhere_in_a_hello_spends_nothing() {
 fn steal_receive_authentication(dir: &Path) {
     let dir = dir.to_path_buf();
     between_check_and_spend::set(move || {
-        open(&dir, IR_AUTH).reserve(TAG_LEN).unwrap();
+        open(&dir, IR_AUTH).reserve_slot().unwrap();
     });
 }
 
@@ -159,13 +159,13 @@ fn a_record_is_verified_again_on_the_bytes_actually_spent() {
 fn an_exhausted_receive_pool_is_reported_as_exhaustion() {
     let rig = Rig::new(1 << 10, 64);
     let ep = rig.ep(Role::Responder);
-    open(rig.dr.path(), IR_AUTH).reserve(48).unwrap();
+    open(rig.dr.path(), IR_AUTH).burn_slots_to(64).unwrap();
     let r = check_hello_unspent(&ep, b"m", &Tag::from_bytes([0; TAG_LEN]));
     assert!(
         matches!(
             r,
             Err(TransportError::Entropy(EntropyError::Exhausted {
-                remaining: 16,
+                remaining: 0,
                 requested: 32
             }))
         ),

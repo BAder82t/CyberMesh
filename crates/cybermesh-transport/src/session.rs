@@ -5,9 +5,11 @@
 //! Each direction has two pools: encryption (pad) and authentication. Each party holds a copy
 //! of all four; the sender consumes its direction's pools and the receiver consumes its copy of
 //! the same pools, in the same order, so both stay in lockstep. The authentication stream of a
-//! direction is, in order: one 16-byte hash key, one pad for the hello, (initiator only) one pad
-//! for the finished message, then one pad per record. The encryption stream is one pad per record,
-//! as long as the record's frame.
+//! direction is used in 32-byte slots, a key half then a pad half (pool purpose
+//! `SlottedAuthentication`): one slot for the hello (the session hash key and the hello's pad),
+//! (initiator only) one for the finished message, then one per record, of which only the pad half
+//! is used. A byte therefore has one role for both parties. The encryption stream is one pad per
+//! record, as long as the record's frame.
 //!
 //! # Messages
 //!
@@ -24,7 +26,7 @@
 //! binding without a hash). `auth_start` and `enc_start` are the sender's pool cursors; the
 //! receiver refuses unless its own cursors for the same pools equal them (`OutOfStep`).
 
-use cybermesh_entropy::{EntropyError, Pool, Purpose};
+use cybermesh_entropy::{AUTH_SLOT_LEN, EntropyError, Pool, Purpose, Reservation};
 use cybermesh_trust::mac::{
     MacError, MacKey, ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, Verifier, verify_one_time,
 };
@@ -36,15 +38,17 @@ use crate::SecurityProfile;
 /// Largest data payload of one record.
 pub const MAX_RECORD_DATA: usize = 1 << 16;
 const MIN_FRAME: usize = 8;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+// A slot is exactly a key half and a pad half, and the material of a one-time tag.
+const _: () = assert!(AUTH_SLOT_LEN == 2 * TAG_LEN && AUTH_SLOT_LEN == ONE_TIME_MATERIAL_LEN);
 const HELLO_BODY: usize = 1 + 1 + 1 + 1 + 16 + 8 + 8;
 const HELLO_LEN: usize = HELLO_BODY + TAG_LEN;
 const FINISHED_BODY: usize = 1 + 1 + 16;
 const FINISHED_LEN: usize = FINISHED_BODY + TAG_LEN;
 const REC_HEADER: usize = 1 + 16 + 1 + 8 + 4;
-const DOM_HELLO: &[u8] = b"cybermesh-transport v1 hello";
-const DOM_FINISHED: &[u8] = b"cybermesh-transport v1 finished";
-const DOM_RECORD: &[u8] = b"cybermesh-transport v1 record";
+const DOM_HELLO: &[u8] = b"cybermesh-transport v2 hello";
+const DOM_FINISHED: &[u8] = b"cybermesh-transport v2 finished";
+const DOM_RECORD: &[u8] = b"cybermesh-transport v2 record";
 const TYPE_DATA: u8 = 0;
 const TYPE_CLOSE: u8 = 1;
 
@@ -147,7 +151,7 @@ impl core::fmt::Debug for Endpoint {
 
 impl Endpoint {
     /// Check and take the four pools: encryption pools must have purpose `Encryption`,
-    /// authentication pools `Authentication`, all must be shared-secret provenance (local
+    /// authentication pools `SlottedAuthentication`, all must be shared-secret provenance (local
     /// randomness is refused) and all four must be distinct.
     ///
     /// # Errors
@@ -171,7 +175,7 @@ impl Endpoint {
             }
         }
         for p in [&send_auth, &recv_auth] {
-            if p.purpose() != Purpose::Authentication {
+            if p.purpose() != Purpose::SlottedAuthentication {
                 return Err(TransportError::BadEndpoint(
                     "authentication pool has the wrong purpose",
                 ));
@@ -339,8 +343,28 @@ fn parse_hello(b: &[u8], want_role: Role) -> Result<Hello, TransportError> {
     })
 }
 
-fn key(p: &Pool) -> Result<MacKey, TransportError> {
-    Ok(MacKey::from_reservation(p.reserve(TAG_LEN)?)?)
+/// Spend the next slot of an authentication pool on a hello: the session hash key and the
+/// hello's pad. Returns the slot's offset too.
+fn hello_slot(p: &Pool) -> Result<(u64, MacKey, Reservation), TransportError> {
+    let slot = p.reserve_slot()?;
+    let at = slot.offset();
+    let (key, pad) = slot.into_halves();
+    Ok((at, MacKey::from_reservation(key)?, pad))
+}
+
+/// Spend the next slot for a message under the session key. Only the pad half is used; the key
+/// half is dropped unused, so that no byte a peer might read as a key was ever a pad.
+fn pad_slot(p: &Pool) -> Result<Reservation, TransportError> {
+    Ok(p.reserve_slot()?.into_halves().1)
+}
+
+/// The bytes spent must be the bytes that were checked.
+fn spent_what_was_checked(spent: u64, checked: u64) -> Result<(), TransportError> {
+    if spent == checked {
+        Ok(())
+    } else {
+        Err(TransportError::Authentication)
+    }
 }
 
 fn check_in_step(ep: &Endpoint, h: &Hello) -> Result<(), TransportError> {
@@ -362,45 +386,46 @@ fn check_in_step(ep: &Endpoint, h: &Hello) -> Result<(), TransportError> {
     Ok(())
 }
 
-/// Check a hello against the peer's hash key and pad **before** spending them, so a message that
-/// does not verify costs this side nothing and cannot move it past its peer. The caller then spends
-/// the same bytes and verifies again on what it was actually issued.
-fn check_hello_unspent(ep: &Endpoint, msg: &[u8], tag: &Tag) -> Result<(), TransportError> {
-    let bytes = peek_next(&ep.recv_auth, ONE_TIME_MATERIAL_LEN)?;
+/// Check a hello against the peer's slot **before** spending it, so a message that does not
+/// verify costs this side nothing and cannot move it past its peer. Returns the slot's offset; the
+/// caller then spends that slot and verifies again on what it was actually issued.
+fn check_hello_unspent(ep: &Endpoint, msg: &[u8], tag: &Tag) -> Result<u64, TransportError> {
+    let (at, bytes) = peek_next_slot(&ep.recv_auth)?;
     let mut material = Zeroizing::new([0u8; ONE_TIME_MATERIAL_LEN]);
     material.copy_from_slice(&bytes);
     verify_one_time(&material, msg, tag).map_err(|_| TransportError::Authentication)?;
     #[cfg(test)]
     between_check_and_spend::run();
-    Ok(())
+    Ok(at)
 }
 
-/// As [`check_hello_unspent`], for a message under the session's hash key: only the pad is read.
+/// As [`check_hello_unspent`], for a message under the session's hash key: only the pad half is
+/// used.
 fn check_unspent(
     ep: &Endpoint,
     recv: &mut Verifier,
     msg: &[u8],
     tag: &Tag,
-) -> Result<(), TransportError> {
-    let pad = peek_next(&ep.recv_auth, TAG_LEN)?;
-    recv.check_unspent(msg, tag, &pad)
+) -> Result<u64, TransportError> {
+    let (at, slot) = peek_next_slot(&ep.recv_auth)?;
+    recv.check_unspent(msg, tag, &slot[TAG_LEN..])
         .map_err(|_| TransportError::Authentication)?;
     #[cfg(test)]
     between_check_and_spend::run();
-    Ok(())
+    Ok(at)
 }
 
-/// The next `len` bytes of a receive pool, not spent. A pool with too little left reports it as
-/// [`Pool::reserve`] would.
-fn peek_next(pool: &Pool, len: usize) -> Result<Zeroizing<Vec<u8>>, TransportError> {
+/// The next slot of a receive pool and its offset, not spent. A pool with too little left reports
+/// it as [`Pool::reserve_slot`] would.
+fn peek_next_slot(pool: &Pool) -> Result<(u64, Zeroizing<Vec<u8>>), TransportError> {
     let at = consumed(pool)?;
-    match pool.peek_unspent(at, len) {
+    match pool.peek_slot(at) {
         Err(EntropyError::OutOfRange) => Err(EntropyError::Exhausted {
             remaining: pool.stats()?.remaining,
-            requested: len,
+            requested: AUTH_SLOT_LEN,
         }
         .into()),
-        other => Ok(other?),
+        other => Ok((at, other?)),
     }
 }
 
@@ -453,10 +478,11 @@ impl Initiator {
         ep.require_synced()?;
         let mut sid = [0u8; 16];
         getrandom::fill(&mut sid).map_err(|_| TransportError::Randomness)?; // public nonce
-        let (auth_start, enc_start) = (consumed(&ep.send_auth)?, consumed(&ep.send_enc)?);
-        let send_key = key(&ep.send_auth)?;
+        let enc_start = consumed(&ep.send_enc)?;
+        // The offset announced is the offset actually issued.
+        let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
         let body = hello_body(Role::Initiator, &sid, auth_start, enc_start);
-        let tag = send_key.tag(&tagged(DOM_HELLO, &[&body]), ep.send_auth.reserve(TAG_LEN)?)?;
+        let tag = send_key.tag(&tagged(DOM_HELLO, &[&body]), pad)?;
         let mut hello = body;
         hello.extend_from_slice(&tag.to_bytes());
         Ok((
@@ -487,15 +513,17 @@ impl Initiator {
         }
         check_in_step(&ep, &r)?;
         let msg = tagged(DOM_HELLO, &[&responder_hello[..HELLO_BODY], &hello]);
-        check_hello_unspent(&ep, &msg, &r.tag)?;
-        let mut recv = Verifier::new(key(&ep.recv_auth)?, 1);
-        recv.verify(&msg, &r.tag, ep.recv_auth.reserve(TAG_LEN)?)
+        let checked = check_hello_unspent(&ep, &msg, &r.tag)?;
+        let (spent, recv_key, pad) = hello_slot(&ep.recv_auth)?;
+        spent_what_was_checked(spent, checked)?;
+        let mut recv = Verifier::new(recv_key, 1);
+        recv.verify(&msg, &r.tag, pad)
             .map_err(|_| TransportError::Authentication)?;
         let mut fin = vec![b'F', VERSION];
         fin.extend_from_slice(&sid);
         let t = send_key.tag(
             &tagged(DOM_FINISHED, &[&hello, responder_hello]),
-            ep.send_auth.reserve(TAG_LEN)?,
+            pad_slot(&ep.send_auth)?,
         )?;
         fin.extend_from_slice(&t.to_bytes());
         Ok((Session::new(ep, sid, send_key, recv), fin))
@@ -533,17 +561,16 @@ impl Responder {
         let i = parse_hello(initiator_hello, Role::Initiator)?;
         check_in_step(&ep, &i)?;
         let msg = tagged(DOM_HELLO, &[&initiator_hello[..HELLO_BODY]]);
-        check_hello_unspent(&ep, &msg, &i.tag)?;
-        let mut recv = Verifier::new(key(&ep.recv_auth)?, 1);
-        recv.verify(&msg, &i.tag, ep.recv_auth.reserve(TAG_LEN)?)
+        let checked = check_hello_unspent(&ep, &msg, &i.tag)?;
+        let (spent, recv_key, pad) = hello_slot(&ep.recv_auth)?;
+        spent_what_was_checked(spent, checked)?;
+        let mut recv = Verifier::new(recv_key, 1);
+        recv.verify(&msg, &i.tag, pad)
             .map_err(|_| TransportError::Authentication)?;
-        let (auth_start, enc_start) = (consumed(&ep.send_auth)?, consumed(&ep.send_enc)?);
-        let send_key = key(&ep.send_auth)?;
+        let enc_start = consumed(&ep.send_enc)?;
+        let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
         let body = hello_body(Role::Responder, &i.sid, auth_start, enc_start);
-        let tag = send_key.tag(
-            &tagged(DOM_HELLO, &[&body, initiator_hello]),
-            ep.send_auth.reserve(TAG_LEN)?,
-        )?;
+        let tag = send_key.tag(&tagged(DOM_HELLO, &[&body, initiator_hello]), pad)?;
         let mut hello_r = body;
         hello_r.extend_from_slice(&tag.to_bytes());
         Ok((
@@ -582,8 +609,10 @@ impl Responder {
         t.copy_from_slice(&finished[FINISHED_BODY..]);
         let msg = tagged(DOM_FINISHED, &[&hello_i, &hello_r]);
         let tag = Tag::from_bytes(t);
-        check_unspent(&ep, &mut recv, &msg, &tag)?;
-        recv.verify(&msg, &tag, ep.recv_auth.reserve(TAG_LEN)?)
+        let checked = check_unspent(&ep, &mut recv, &msg, &tag)?;
+        let pad = pad_slot(&ep.recv_auth)?;
+        spent_what_was_checked(pad.offset(), checked + TAG_LEN as u64)?;
+        recv.verify(&msg, &tag, pad)
             .map_err(|_| TransportError::Authentication)?;
         Ok(Session::new(ep, sid, send_key, recv))
     }
@@ -689,7 +718,7 @@ impl Session {
         // Check both pools first: failing between the two reservations would burn one pool and
         // desynchronise the pair, so that case ends the session instead.
         if self.ep.send_enc.stats()?.remaining < frame_len as u64
-            || self.ep.send_auth.stats()?.remaining < TAG_LEN as u64
+            || self.ep.send_auth.stats()?.remaining < AUTH_SLOT_LEN as u64
         {
             return Err(TransportError::KeyExhausted);
         }
@@ -711,9 +740,9 @@ impl Session {
         rec.extend_from_slice(&self.send_seq.to_be_bytes());
         rec.extend_from_slice(&(frame_len as u32).to_be_bytes());
         rec.extend_from_slice(&frame);
-        let auth_pad = match self.ep.send_auth.reserve(TAG_LEN) {
+        let auth_pad = match pad_slot(&self.ep.send_auth) {
             Ok(p) => p,
-            Err(e) => return self.kill(e.into()),
+            Err(e) => return self.kill(e),
         };
         let tag = match self.send_key.tag(&tagged(DOM_RECORD, &[&rec]), auth_pad) {
             Ok(t) => t,
@@ -798,8 +827,9 @@ impl Session {
         // A record that does not verify ends the session but spends nothing.
         let msg = tagged(DOM_RECORD, &[signed]);
         let tag = Tag::from_bytes(t);
-        check_unspent(&self.ep, &mut self.recv, &msg, &tag)?;
-        let auth_pad = self.ep.recv_auth.reserve(TAG_LEN)?;
+        let checked = check_unspent(&self.ep, &mut self.recv, &msg, &tag)?;
+        let auth_pad = pad_slot(&self.ep.recv_auth)?;
+        spent_what_was_checked(auth_pad.offset(), checked + TAG_LEN as u64)?;
         self.recv
             .verify(&msg, &tag, auth_pad)
             .map_err(|_| TransportError::Authentication)?;
@@ -831,6 +861,8 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod slot_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]

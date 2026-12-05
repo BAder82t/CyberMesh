@@ -41,7 +41,7 @@
 //! session. Sessions are strictly in-order over a reliable byte transport; a lost record
 //! desynchronises the pools; [`Endpoint::resync`] brings them back by burning forward. The
 //! number of bytes sent is limited by the pool size: confidentiality costs as many secret bytes
-//! as plaintext bytes, plus 16 bytes of authentication pad per record.
+//! as plaintext bytes, plus a 32-byte authentication slot per record.
 
 #![forbid(unsafe_code)]
 

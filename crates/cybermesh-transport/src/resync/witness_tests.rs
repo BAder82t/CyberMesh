@@ -33,7 +33,7 @@ impl Party {
             let (purpose, n) = if tag == IR_ENC || tag == RI_ENC {
                 (Purpose::Encryption, 1 << 16)
             } else {
-                (Purpose::Authentication, 1 << 13)
+                (Purpose::SlottedAuthentication, 1 << 13)
             };
             Pool::create(
                 p.pools.path(),

@@ -58,7 +58,7 @@
 //!   allows, nothing heals until the policy is raised.
 //! * When both parties are restored to the same moment nothing is detected.
 
-use cybermesh_entropy::{EntropyError, MAX_RESERVATION, MIN_RESERVATION};
+use cybermesh_entropy::{AUTH_SLOT_LEN, EntropyError, MAX_RESERVATION, MIN_RESERVATION, Purpose};
 use cybermesh_trust::mac::{ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, tag_one_time, verify_one_time};
 use zeroize::Zeroizing;
 
@@ -72,8 +72,8 @@ pub const REQUEST_LEN: usize = 3 + NONCE_LEN;
 pub const SYNC_LEN: usize = 3 + NONCE_LEN + 4 * 8 + TAG_LEN;
 const BODY_LEN: usize = SYNC_LEN - TAG_LEN;
 const CURSORS_AT: usize = 3 + NONCE_LEN;
-const VERSION: u8 = 3;
-const DOM_SYNC: &[u8] = b"cybermesh-transport v2 sync";
+const VERSION: u8 = 4;
+const DOM_SYNC: &[u8] = b"cybermesh-transport v3 sync";
 const AUTH: usize = 3; // index of the receive authentication pool in `Endpoint::pools`
 
 /// One party's four cursors (bytes consumed), in its own send/receive terms.
@@ -184,19 +184,15 @@ impl Endpoint {
         if request[2] > 1 || request[2] == self.role() as u8 {
             return Err(TransportError::BadSync);
         }
-        let material = self.pools()[1]
-            .1
-            .reserve(ONE_TIME_MATERIAL_LEN)?
-            .into_secret();
-        let mut m = [0u8; ONE_TIME_MATERIAL_LEN];
-        m.copy_from_slice(&material);
+        let slot = self.pools()[1].1.reserve_slot()?;
+        let mut m = Zeroizing::new([0u8; ONE_TIME_MATERIAL_LEN]);
+        m.copy_from_slice(slot.as_bytes());
         let mut body = vec![b'S', VERSION, self.role() as u8];
         body.extend_from_slice(&request[3..]);
         for c in self.cursors()?.as_array() {
             body.extend_from_slice(&c.to_be_bytes());
         }
         let tag = tag_one_time(&m, &tagged(&body))?;
-        zeroize::Zeroize::zeroize(&mut m);
         body.extend_from_slice(&tag.to_bytes());
         Ok(body)
     }
@@ -243,6 +239,14 @@ impl Endpoint {
             .collect();
         let mut tag = [0u8; TAG_LEN];
         tag.copy_from_slice(&peer[BODY_LEN..]);
+        // An honest peer's authentication cursors are always on slot boundaries. Refused before
+        // any material is read: an offset inside a slot would give a byte another role.
+        if [theirs[1], theirs[3]]
+            .iter()
+            .any(|c| c % AUTH_SLOT_LEN as u64 != 0)
+        {
+            return Err(TransportError::BadSync);
+        }
 
         // 1. Authenticate first, changing nothing. The tag's material is the 32 bytes the peer
         //    spent just before the cursor it reports for its send authentication pool.
@@ -262,15 +266,11 @@ impl Endpoint {
                 max: max_burn,
             });
         }
-        let bytes = auth_pool
-            .peek_unspent(offset, ONE_TIME_MATERIAL_LEN)
-            .map_err(|e| match e {
-                EntropyError::AlreadySpent { .. } | EntropyError::Burned => {
-                    TransportError::SyncStale
-                }
-                EntropyError::OutOfRange => TransportError::ResyncExceedsPool { pool: name },
-                other => other.into(),
-            })?;
+        let bytes = auth_pool.peek_slot(offset).map_err(|e| match e {
+            EntropyError::AlreadySpent { .. } | EntropyError::Burned => TransportError::SyncStale,
+            EntropyError::OutOfRange => TransportError::ResyncExceedsPool { pool: name },
+            other => other.into(),
+        })?;
         let mut material = Zeroizing::new([0u8; ONE_TIME_MATERIAL_LEN]);
         material.copy_from_slice(&bytes);
         verify_one_time(&material, &tagged(&peer[..BODY_LEN]), &Tag::from_bytes(tag))
@@ -279,6 +279,7 @@ impl Endpoint {
         // 2. Plan: validate all four targets before burning anything.
         let paired = [theirs[2], theirs[3], theirs[0], theirs[1]];
         let mut plan = [0u64; 4]; // bytes to move each pool forward
+        let mut targets = [0u64; 4];
         for (i, (pname, pool)) in self.pools().into_iter().enumerate() {
             let st = pool.stats()?;
             let target = st.consumed.max(paired[i]);
@@ -309,12 +310,18 @@ impl Endpoint {
                 });
             }
             plan[i] = gap;
+            targets[i] = target;
         }
 
         // 3. Spend and burn.
         let mut burned = [0u64; 4];
         for (i, (_, pool)) in self.pools().into_iter().enumerate() {
             let mut left = plan[i];
+            if pool.purpose() == Purpose::SlottedAuthentication {
+                // To the planned offset: a no-op for a cursor that has meanwhile passed it.
+                pool.burn_slots_to(targets[i])?;
+                left = 0;
+            }
             if (1..MIN_RESERVATION as u64).contains(&left) {
                 pool.discard_rest()?;
                 left = 0;

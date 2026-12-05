@@ -34,6 +34,14 @@
 //! If an old cursor is restored, the regions it points to were erased, so the pool fails closed
 //! with [`EntropyError::Burned`] rather than issuing zeros or reused bytes.
 //!
+//! # Authentication slots
+//!
+//! A pool of purpose [`Purpose::SlottedAuthentication`] is used only in slots of [`AUTH_SLOT_LEN`]
+//! bytes: the first half is only ever a hash key, the second only ever a pad. The pool itself keeps
+//! its cursor on a slot boundary (it accepts only whole slots of material, rounds witness floors up
+//! to a slot and refuses any other cursor), so a byte has the same role for both parties by its
+//! offset alone. [`Pool::reserve`] and [`Pool::peek_unspent`] are refused on such a pool.
+//!
 //! # Restore witnesses
 //!
 //! A pool is opened either [`Witnessing::Unwitnessed`] or with a [`Witness`] kept outside its
@@ -75,6 +83,10 @@ const SLOT_LEN: usize = 24;
 pub const MIN_RESERVATION: usize = 8;
 /// Largest single reservation (bounds memory use).
 pub const MAX_RESERVATION: usize = 16 << 20;
+/// Length of an authentication slot: a key half, then a pad half.
+pub const AUTH_SLOT_LEN: usize = 32;
+const HALF_SLOT: usize = AUTH_SLOT_LEN / 2;
+const SLOT: u64 = AUTH_SLOT_LEN as u64;
 
 /// Failures. None carries secret material.
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +121,12 @@ pub enum EntropyError {
     WitnessBehind,
     #[error("a witness lease must be at least 1")]
     InvalidLease,
+    #[error("this pool is used in authentication slots only")]
+    SlottedPool,
+    #[error("this pool is not used in authentication slots")]
+    NotSlotted,
+    #[error("offset {0} is not on an authentication slot boundary")]
+    OffBoundary(u64),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[cfg(test)]
@@ -162,6 +180,9 @@ pub enum Purpose {
     Encryption = 1,
     Authentication = 2,
     Local = 3,
+    /// Authentication material used in slots of [`AUTH_SLOT_LEN`] bytes with a fixed role for each
+    /// half (see the crate docs). A separate purpose so that no other layout can be laid over it.
+    SlottedAuthentication = 4,
 }
 
 impl Purpose {
@@ -170,6 +191,7 @@ impl Purpose {
             1 => Self::Encryption,
             2 => Self::Authentication,
             3 => Self::Local,
+            4 => Self::SlottedAuthentication,
             _ => return None,
         })
     }
@@ -194,6 +216,7 @@ pub struct Stats {
 pub struct Reservation {
     pool: PoolId,
     purpose: Purpose,
+    half: Option<SlotHalf>,
     offset: u64,
     bytes: Zeroizing<Vec<u8>>,
 }
@@ -218,6 +241,11 @@ impl Reservation {
     #[must_use]
     pub fn purpose(&self) -> Purpose {
         self.purpose
+    }
+    /// For half of an authentication slot, which half: a MAC layer refuses the wrong use.
+    #[must_use]
+    pub fn slot_half(&self) -> Option<SlotHalf> {
+        self.half
     }
     /// Position in the pool: two peers must use the same offsets for the same message.
     #[must_use]
@@ -244,6 +272,54 @@ impl Reservation {
     pub fn into_secret(self) -> Zeroizing<Vec<u8>> {
         self.bytes
     }
+}
+
+/// The role a half of an authentication slot has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotHalf {
+    /// Only ever a hash key.
+    Key,
+    /// Only ever a pad.
+    Pad,
+}
+
+/// One authentication slot, taken from a pool exactly once.
+#[derive(Debug)]
+pub struct AuthSlot(Reservation);
+
+impl AuthSlot {
+    /// Position of the slot in the pool, always a multiple of [`AUTH_SLOT_LEN`].
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        self.0.offset
+    }
+    /// Both halves, key first: the material of a one-time tag.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0.bytes
+    }
+    /// The key half and the pad half, as `Authentication` reservations that record which they are
+    /// ([`Reservation::slot_half`]); drop whichever is not needed.
+    #[must_use]
+    pub fn into_halves(self) -> (Reservation, Reservation) {
+        let r = self.0;
+        let half = |at: usize, which| Reservation {
+            pool: r.pool,
+            purpose: Purpose::Authentication,
+            half: Some(which),
+            offset: r.offset + at as u64,
+            bytes: Zeroizing::new(r.bytes[at..at + HALF_SLOT].to_vec()),
+        };
+        (half(0, SlotHalf::Key), half(HALF_SLOT, SlotHalf::Pad))
+    }
+}
+
+/// A slot with a zero half is not secret material: it reads as erased.
+fn check_halves(slot: &[u8]) -> Result<(), EntropyError> {
+    if slot.chunks(HALF_SLOT).any(|h| h.iter().all(|&b| b == 0)) {
+        return Err(EntropyError::Burned);
+    }
+    Ok(())
 }
 
 struct Files {
@@ -311,6 +387,8 @@ pub struct Pool {
     crash_after_cursor: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     crash_after_witness: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    tear_append: std::sync::atomic::AtomicBool,
 }
 
 impl core::fmt::Debug for Pool {
@@ -456,7 +534,10 @@ impl Pool {
         if !provenance.is_secret() {
             return Err(EntropyError::Unsuitable(provenance));
         }
-        if material.is_empty() {
+        if material.is_empty()
+            || (purpose == Purpose::SlottedAuthentication
+                && !material.len().is_multiple_of(AUTH_SLOT_LEN))
+        {
             return Err(EntropyError::InvalidLength);
         }
         let (pp, cp) = paths(dir, id);
@@ -528,6 +609,8 @@ impl Pool {
             crash_after_cursor: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             crash_after_witness: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            tear_append: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -540,7 +623,7 @@ impl Pool {
         check_witnessing(dir, witnessing)?;
         let (pp, cp) = paths(dir, id);
         let mut pool = open_rw(&pp, false)?;
-        let mut cursor = open_rw(&cp, false)?;
+        let cursor = open_rw(&cp, false)?;
         check_private(&pool)?;
         check_private(&cursor)?;
         let mut head = [0u8; HEADER_LEN as usize];
@@ -559,11 +642,18 @@ impl Pool {
             .filter(|p| p.is_secret())
             .ok_or(EntropyError::Corrupt("bad provenance"))?;
         let purpose = Purpose::from_u8(head[9]).ok_or(EntropyError::Corrupt("bad purpose"))?;
-        let (_, cur) = read_cursor(&mut cursor, id)?;
-        if cur > capacity(&pool)? {
-            return Err(EntropyError::Corrupt("cursor beyond pool"));
-        }
         let opened = Self::from_parts(id, purpose, provenance, pool, cursor);
+        {
+            let mut g = opened.lock()?;
+            let r = opened.cursor(&mut g.cursor).and_then(|(_, cur)| {
+                if cur > opened.capacity(&g.pool)? {
+                    return Err(EntropyError::Corrupt("cursor beyond pool"));
+                }
+                Ok(())
+            });
+            let _ = g.cursor.unlock();
+            r?;
+        }
         if let Witnessing::Witnessed { witness, lease } = witnessing {
             opened.attach(witness, lease)?;
         }
@@ -576,13 +666,13 @@ impl Pool {
         let mark = claim.mark();
         let mut g = self.lock()?;
         let r = (|| {
-            let (_, cur) = read_cursor(&mut g.cursor, self.id)?;
+            let (_, cur) = self.cursor(&mut g.cursor)?;
             if cur > mark.floor {
                 return Err(EntropyError::WitnessBehind);
             }
             // The floor is capped at the pool's size when it is written and a pool only grows,
             // so a floor beyond the end also shows an older copy.
-            let rolled_back = cur < mark.base || mark.floor > capacity(&g.pool)?;
+            let rolled_back = cur < mark.base || mark.floor > self.capacity(&g.pool)?;
             g.guard = Some(Guard {
                 claim,
                 lease,
@@ -607,7 +697,7 @@ impl Pool {
         let Some(guard) = guard else {
             return Ok(());
         };
-        let (seq, cur) = read_cursor(cursor, self.id)?;
+        let (seq, cur) = self.cursor(cursor)?;
         if cur > guard.claim.mark().floor {
             return Err(EntropyError::Corrupt(
                 "cursor passed the witness floor while the claim was held",
@@ -620,7 +710,7 @@ impl Pool {
             guard.restores += 1;
             guard.must_reach = guard.claim.mark().floor;
         }
-        let target = guard.seen.max(guard.must_reach.min(capacity(pool)?));
+        let target = guard.seen.max(guard.must_reach.min(self.capacity(pool)?));
         if cur < target {
             write_cursor(cursor, self.id, seq + 1, target)?;
             erase(pool, cur, target)?;
@@ -644,26 +734,94 @@ impl Pool {
         let mut g = self.lock()?;
         let r = (|| {
             self.settle(&mut g)?;
-            let (seq, cur) = read_cursor(&mut g.cursor, self.id)?;
-            let cap = capacity(&g.pool)?;
-            if cur >= cap {
-                return Ok(());
-            }
-            if let Some(guard) = &mut g.guard {
-                let mark = guard.claim.mark();
-                guard.claim.raise(Mark {
-                    base: mark.base.max(cur),
-                    floor: mark.floor.max(cap),
-                })?;
-            }
-            write_cursor(&mut g.cursor, self.id, seq + 1, cap)?;
-            if let Some(guard) = &mut g.guard {
-                guard.seen = cap;
-            }
-            erase(&mut g.pool, cur, cap)
+            let cap = self.capacity(&g.pool)?;
+            self.burn_locked(&mut g, cap)
         })();
         let _ = g.cursor.unlock();
         r
+    }
+
+    /// Burn a slotted pool forward to the slot boundary `target`, reading nothing. Does nothing if
+    /// the cursor is already there or beyond.
+    ///
+    /// # Errors
+    /// [`EntropyError::NotSlotted`], [`EntropyError::OffBoundary`], [`EntropyError::OutOfRange`]
+    /// beyond the provisioned material, corrupt state, a witness failure or an I/O error.
+    pub fn burn_slots_to(&self, target: u64) -> Result<(), EntropyError> {
+        if self.purpose != Purpose::SlottedAuthentication {
+            return Err(EntropyError::NotSlotted);
+        }
+        if !target.is_multiple_of(SLOT) {
+            return Err(EntropyError::OffBoundary(target));
+        }
+        let mut g = self.lock()?;
+        let r = (|| {
+            self.settle(&mut g)?;
+            if target > self.capacity(&g.pool)? {
+                return Err(EntropyError::OutOfRange);
+            }
+            self.burn_locked(&mut g, target)
+        })();
+        let _ = g.cursor.unlock();
+        r
+    }
+
+    /// Advance the cursor to `target` (witness first) and erase what was passed. The caller holds
+    /// the lock, has settled, and keeps `target` within the pool.
+    fn burn_locked(&self, g: &mut Files, target: u64) -> Result<(), EntropyError> {
+        let (seq, cur) = self.cursor(&mut g.cursor)?;
+        if cur >= target {
+            return Ok(());
+        }
+        let cap = self.capacity(&g.pool)?;
+        if let Some(guard) = &mut g.guard {
+            let mark = guard.claim.mark();
+            guard.claim.raise(Mark {
+                base: mark.base.max(cur),
+                floor: mark.floor.max(self.floor_for(target, guard.lease, cap)),
+            })?;
+        }
+        #[cfg(test)]
+        if self
+            .crash_after_witness
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(EntropyError::Injected);
+        }
+        write_cursor(&mut g.cursor, self.id, seq + 1, target)?;
+        if let Some(guard) = &mut g.guard {
+            guard.seen = target;
+        }
+        erase(&mut g.pool, cur, target)
+    }
+
+    /// [`next_floor`], kept on a slot boundary for a slotted pool.
+    fn floor_for(&self, end: u64, lease: u64, cap: u64) -> u64 {
+        let f = next_floor(end, lease, cap);
+        if self.purpose == Purpose::SlottedAuthentication {
+            f.next_multiple_of(SLOT).min(cap)
+        } else {
+            f
+        }
+    }
+
+    /// Material usable in this pool: for a slotted pool only whole slots count.
+    fn capacity(&self, pool: &File) -> Result<u64, EntropyError> {
+        let c = capacity(pool)?;
+        Ok(if self.purpose == Purpose::SlottedAuthentication {
+            c - c % SLOT
+        } else {
+            c
+        })
+    }
+
+    /// The cursor, refused if a slotted pool's is off a boundary.
+    fn cursor(&self, f: &mut File) -> Result<(u64, u64), EntropyError> {
+        let (seq, cur) = read_cursor(f, self.id)?;
+        if self.purpose == Purpose::SlottedAuthentication && !cur.is_multiple_of(SLOT) {
+            return Err(EntropyError::Corrupt("cursor off a slot boundary"));
+        }
+        Ok((seq, cur))
     }
 
     /// True if this pool is guarded by a witness; then its lease in bytes.
@@ -726,8 +884,8 @@ impl Pool {
         let mut g = self.lock()?;
         let r = (|| {
             self.settle(&mut g)?;
-            let (_, consumed) = read_cursor(&mut g.cursor, self.id)?;
-            let capacity = capacity(&g.pool)?;
+            let (_, consumed) = self.cursor(&mut g.cursor)?;
+            let capacity = self.capacity(&g.pool)?;
             Ok(Stats {
                 capacity,
                 consumed,
@@ -756,6 +914,9 @@ impl Pool {
     /// [`EntropyError::InvalidLength`], [`EntropyError::Exhausted`] (cursor unchanged),
     /// [`EntropyError::Burned`], corrupt state or an I/O error.
     pub fn reserve(&self, len: usize) -> Result<Reservation, EntropyError> {
+        if self.purpose == Purpose::SlottedAuthentication {
+            return Err(EntropyError::SlottedPool);
+        }
         if !(MIN_RESERVATION..=MAX_RESERVATION).contains(&len) {
             return Err(EntropyError::InvalidLength);
         }
@@ -765,10 +926,28 @@ impl Pool {
         r
     }
 
+    /// Take the next authentication slot of a slotted pool, exactly once, as
+    /// [`Pool::reserve`] does for other pools.
+    ///
+    /// # Errors
+    /// [`EntropyError::NotSlotted`], and as [`Pool::reserve`]; [`EntropyError::Burned`] also if
+    /// either half is all zero.
+    pub fn reserve_slot(&self) -> Result<AuthSlot, EntropyError> {
+        if self.purpose != Purpose::SlottedAuthentication {
+            return Err(EntropyError::NotSlotted);
+        }
+        let mut g = self.lock()?;
+        let r = self.reserve_locked(&mut g, AUTH_SLOT_LEN);
+        let _ = g.cursor.unlock();
+        let r = r?;
+        check_halves(&r.bytes)?;
+        Ok(AuthSlot(r))
+    }
+
     fn reserve_locked(&self, g: &mut Files, len: usize) -> Result<Reservation, EntropyError> {
         self.settle(g)?;
-        let (seq, cur) = read_cursor(&mut g.cursor, self.id)?;
-        let cap = capacity(&g.pool)?;
+        let (seq, cur) = self.cursor(&mut g.cursor)?;
+        let cap = self.capacity(&g.pool)?;
         let end =
             cur.checked_add(len as u64)
                 .filter(|&e| e <= cap)
@@ -783,7 +962,7 @@ impl Pool {
             if gap.is_none_or(|g| g != 0 && g < MIN_RESERVATION as u64) {
                 guard.claim.raise(Mark {
                     base: cur,
-                    floor: next_floor(end, guard.lease, cap).max(mark.floor),
+                    floor: self.floor_for(end, guard.lease, cap).max(mark.floor),
                 })?;
             }
             #[cfg(test)]
@@ -819,6 +998,7 @@ impl Pool {
         Ok(Reservation {
             pool: self.id,
             purpose: self.purpose,
+            half: None,
             offset: cur,
             bytes,
         })
@@ -842,17 +1022,42 @@ impl Pool {
         offset: u64,
         len: usize,
     ) -> Result<Zeroizing<Vec<u8>>, EntropyError> {
+        if self.purpose == Purpose::SlottedAuthentication {
+            return Err(EntropyError::SlottedPool);
+        }
         if !(MIN_RESERVATION..=MAX_RESERVATION).contains(&len) {
             return Err(EntropyError::InvalidLength);
         }
+        self.peek(offset, len)
+    }
+
+    /// Read the **unspent** slot at `offset` of a slotted pool without consuming it, under the
+    /// same terms as [`Pool::peek_unspent`]: for verification only.
+    ///
+    /// # Errors
+    /// [`EntropyError::NotSlotted`], [`EntropyError::OffBoundary`], and as
+    /// [`Pool::peek_unspent`]; [`EntropyError::Burned`] also if either half is all zero.
+    pub fn peek_slot(&self, offset: u64) -> Result<Zeroizing<Vec<u8>>, EntropyError> {
+        if self.purpose != Purpose::SlottedAuthentication {
+            return Err(EntropyError::NotSlotted);
+        }
+        if !offset.is_multiple_of(SLOT) {
+            return Err(EntropyError::OffBoundary(offset));
+        }
+        let bytes = self.peek(offset, AUTH_SLOT_LEN)?;
+        check_halves(&bytes)?;
+        Ok(bytes)
+    }
+
+    fn peek(&self, offset: u64, len: usize) -> Result<Zeroizing<Vec<u8>>, EntropyError> {
         let mut g = self.lock()?;
         let r = (|| {
             self.settle(&mut g)?;
-            let (_, cursor) = read_cursor(&mut g.cursor, self.id)?;
+            let (_, cursor) = self.cursor(&mut g.cursor)?;
             if offset < cursor {
                 return Err(EntropyError::AlreadySpent { offset, cursor });
             }
-            let cap = capacity(&g.pool)?;
+            let cap = self.capacity(&g.pool)?;
             offset
                 .checked_add(len as u64)
                 .filter(|&end| end <= cap)
@@ -869,27 +1074,57 @@ impl Pool {
         r
     }
 
+    fn append(&self, pool: &mut File, material: &[u8]) -> Result<(), EntropyError> {
+        pool.seek(SeekFrom::End(0))?;
+        #[cfg(test)]
+        if self
+            .tear_append
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            pool.write_all(&material[..material.len() / 2])?;
+            return Err(EntropyError::Injected);
+        }
+        pool.write_all(material)?;
+        pool.sync_all()?;
+        Ok(())
+    }
+
     /// Append freshly provisioned material. Both peers must append identical bytes in the same
     /// order; this crate does not check that.
     ///
     /// # Errors
     /// [`EntropyError::InvalidLength`] for empty material, or an I/O error.
     pub fn replenish(&self, material: &[u8]) -> Result<(), EntropyError> {
-        if material.is_empty() {
+        if material.is_empty()
+            || (self.purpose == Purpose::SlottedAuthentication
+                && !material.len().is_multiple_of(AUTH_SLOT_LEN))
+        {
             return Err(EntropyError::InvalidLength);
         }
         let mut g = self.lock()?;
         let r = (|| {
-            g.pool.seek(SeekFrom::End(0))?;
-            g.pool.write_all(material)?;
-            g.pool.sync_all()?;
-            Ok(())
+            // A slotted pool appends at the end of its last whole slot: part of a slot left by an
+            // earlier interrupted append is dropped, or every later slot would be shifted.
+            if self.purpose == Purpose::SlottedAuthentication {
+                let whole = HEADER_LEN + self.capacity(&g.pool)?;
+                g.pool.set_len(whole)?;
+            }
+            let before = g.pool.metadata()?.len();
+            let appended = self.append(&mut g.pool, material);
+            if appended.is_err() {
+                // Take back what was written, so that a retry does not repeat or shift bytes.
+                let _ = g.pool.set_len(before);
+                let _ = g.pool.sync_all();
+            }
+            appended
         })();
         let _ = g.cursor.unlock();
         r
     }
 }
 
+#[cfg(test)]
+mod slot_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

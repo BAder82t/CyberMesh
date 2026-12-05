@@ -72,6 +72,10 @@ Operational rule until it is closed: **no backups of pool directories**, and tre
 or disk image rollback as a full compromise of the affected pools. A file witness does not change the
 second part: a disk image rollback restores it as well.
 
+A second way to repeat material: replenishment is not atomic, and a crash in the middle of one,
+followed by appending the same material again, leaves repeated bytes in the pool
+(`entropy-model.md`). Not fixed.
+
 ## 2. Synchronisation between peers
 
 Partially mitigated, not resolved. Built: the handshake compares pool cursors before consuming
@@ -107,10 +111,9 @@ mutation and property tests, and its limits are written down. A bounded TLA+ mod
 cursors and resynchronisation only (`formal-model.md`). It has **no formal model of the handshake
 itself, no composable security proof, no analysis of the whole protocol against an active adversary,
 and no independent review**. Until it does, "information-theoretically secure handshake" is a design
-intention, not a result. One known gap: a receiver can be made to read bytes the sender used as
-record pads (whole after lost records, or in parts at an offset a forged sync response names) as the
-key and pad of a hello or sync response, which the stated MAC bound does not cover
-(`authentication.md`; a fix is proposed, not implemented, in `design-auth-slots.md`).
+intention, not a result. A gap found earlier, in which a receiver could be made to read the sender's
+pads as keys, is addressed by fixed authentication slots (`design-auth-slots.md`); the argument for
+them has had no outside review either.
 
 ## 4 to 8
 
