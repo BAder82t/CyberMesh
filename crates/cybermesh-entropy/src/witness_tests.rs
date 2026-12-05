@@ -310,14 +310,14 @@ fn restoring_a_copy_from_before_a_replenishment_burns_the_new_material_too() {
     let b = backup(r.pool.path());
     {
         let p = r.open(1);
-        p.replenish(&material(128)).unwrap();
+        p.replenish(128, &material(128)).unwrap();
         p.reserve(200).unwrap();
     }
     restore(r.pool.path(), &b);
     let p = r.open(1);
     assert_eq!(p.restores_detected(), 1);
     assert_eq!(p.stats().unwrap().remaining, 0);
-    p.replenish(&material(128)).unwrap();
+    p.replenish(128, &material(128)).unwrap();
     assert!(p.reserve(16).unwrap().offset() >= 200);
 }
 
@@ -449,8 +449,17 @@ fn a_cursor_ahead_of_the_handle_but_within_the_floor_is_adopted_not_fatal() {
         .write(true)
         .open(c)
         .unwrap();
-    let (seq, _) = read_cursor(&mut f, ID).unwrap();
-    write_cursor(&mut f, ID, seq + 1, 64).unwrap();
+    let rec = read_record(&mut f, ID).unwrap();
+    write_record(
+        &mut f,
+        ID,
+        Record {
+            seq: rec.seq + 1,
+            cursor: 64,
+            ..rec
+        },
+    )
+    .unwrap();
     assert_eq!(p.reserve(16).unwrap().offset(), 64);
 }
 

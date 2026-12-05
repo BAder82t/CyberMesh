@@ -280,8 +280,8 @@ fn exhaustion_leaves_everything_untouched_and_replenishing_resumes() {
     assert!(matches!(a.seal(b"tiny"), Err(TransportError::KeyExhausted)));
     // Both parties provision the same new material; the session continues.
     let extra: Vec<u8> = fixture(99, 100);
-    open(rig.di.path(), IR_ENC).replenish(&extra).unwrap();
-    open(rig.dr.path(), IR_ENC).replenish(&extra).unwrap();
+    open(rig.di.path(), IR_ENC).replenish(64, &extra).unwrap();
+    open(rig.dr.path(), IR_ENC).replenish(64, &extra).unwrap();
     // The Session owns its own handles on the same files, so it sees the new bytes.
     assert_eq!(
         b.open(&a.seal(&m).unwrap()).unwrap(),

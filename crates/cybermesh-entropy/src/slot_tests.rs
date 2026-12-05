@@ -104,7 +104,7 @@ fn only_whole_slots_of_material_are_accepted_or_counted() {
     ));
     let p = pool(d.path(), 64);
     assert!(matches!(
-        p.replenish(&material(40)),
+        p.replenish(64, &material(40)),
         Err(EntropyError::InvalidLength)
     ));
     drop(p);
@@ -114,8 +114,14 @@ fn only_whole_slots_of_material_are_accepted_or_counted() {
     f.write_all(&material(20)).unwrap();
     let p = Pool::open(d.path(), ID, Witnessing::Unwitnessed).unwrap();
     assert_eq!(p.stats().unwrap().capacity, 64);
-    // The next replenishment replaces it: the new material starts at a slot boundary, whole.
-    p.replenish(&material(64)[32..]).unwrap();
+    // Bytes that are not the start of the next batch stay until they are discarded; then the new
+    // material starts at a slot boundary, whole.
+    assert!(matches!(
+        p.replenish(64, &material(64)[32..]),
+        Err(EntropyError::UncommittedTail { len: 20 })
+    ));
+    assert_eq!(p.discard_uncommitted().unwrap(), 20);
+    p.replenish(64, &material(64)[32..]).unwrap();
     assert_eq!(p.stats().unwrap().capacity, 96);
     p.burn_slots_to(64).unwrap();
     assert_eq!(p.reserve_slot().unwrap().as_bytes(), &material(64)[32..]);
@@ -135,11 +141,10 @@ fn a_replenishment_that_fails_part_way_leaves_nothing_behind() {
         )
         .unwrap();
         let more = &material(192)[64..];
-        p.tear_append
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(matches!(p.replenish(more), Err(EntropyError::Injected)));
+        p.crash_next(Crash::ErrorInBatch);
+        assert!(matches!(p.replenish(64, more), Err(EntropyError::Injected)));
         assert_eq!(p.stats().unwrap().capacity, 64);
-        p.replenish(more).unwrap();
+        p.replenish(64, more).unwrap();
         assert_eq!(p.stats().unwrap().capacity, 192);
         let (file, _) = paths(d.path(), ID);
         assert_eq!(
@@ -206,7 +211,15 @@ fn a_cursor_off_a_boundary_is_refused() {
     drop(pool(d.path(), 96));
     let (_, file) = paths(d.path(), ID);
     let mut f = OpenOptions::new().write(true).open(file).unwrap();
-    f.write_all(&encode_slot(ID, 0, 16)).unwrap();
+    f.write_all(&encode_record(
+        ID,
+        Record {
+            seq: 0,
+            cursor: 16,
+            committed: 96,
+        },
+    ))
+    .unwrap();
     assert!(matches!(
         Pool::open(d.path(), ID, Witnessing::Unwitnessed),
         Err(EntropyError::Corrupt("cursor off a slot boundary"))

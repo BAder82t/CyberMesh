@@ -72,7 +72,7 @@ fn exhaustion_fails_without_spending() {
     );
     assert!(pool.needs_replenishment(8).unwrap());
     // Replenish, then the same request works and continues from the cursor.
-    pool.replenish(&[7u8; 40]).unwrap();
+    pool.replenish(20, &[7u8; 40]).unwrap();
     assert!(!pool.needs_replenishment(8).unwrap());
     let r = pool.reserve(8).unwrap();
     assert_eq!(r.offset(), 16);
@@ -102,7 +102,7 @@ fn length_bounds() {
         );
     }
     assert!(matches!(
-        pool.replenish(&[]),
+        pool.replenish(64, &[]),
         Err(EntropyError::InvalidLength)
     ));
 }
@@ -286,7 +286,14 @@ fn a_cursor_beyond_the_pool_is_corrupt() {
     new_pool(d.path(), 16);
     let (_, cp) = paths(d.path(), ID);
     let mut raw = std::fs::read(&cp).unwrap();
-    raw[..SLOT_LEN].copy_from_slice(&encode_slot(ID, 5, 1_000));
+    raw[..SLOT_LEN].copy_from_slice(&encode_record(
+        ID,
+        Record {
+            seq: 5,
+            cursor: 1_000,
+            committed: 16,
+        },
+    ));
     std::fs::write(&cp, &raw).unwrap();
     assert!(matches!(
         Pool::open(d.path(), ID, Witnessing::Unwitnessed),

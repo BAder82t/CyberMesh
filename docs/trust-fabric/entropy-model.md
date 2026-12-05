@@ -41,9 +41,9 @@ boundary (witness floors are rounded up to one) and refuses a slot with either h
 |---|---|
 | crash after step 2 | the region is burned, never reissued (tested) |
 | torn cursor write | the cursor has two alternating checksummed slots; the older one survives |
-| old cursor restored | the regions it names are erased: `Burned`, fail closed (tested) |
+| old cursor restored | a reservation wholly inside the erased regions: `Burned`, fail closed (tested). One that starts in them and runs past their end is **issued with the erased zero bytes in it** (found in review, not fixed) |
 | both cursor slots damaged, cursor beyond the pool, wrong pool id | refuse to open |
-| a replenishment fails with an error | what it wrote is taken back (tested); a crash in the middle of one is not covered (below) |
+| a crash or an error during a replenishment | the batch is committed whole or not at all, and repeating the call with the same offset adds it once (crash injection at each step, tested; `design-replenish.md`) |
 | pool exhausted | `Exhausted`, nothing spent; `needs_replenishment(low_water)` says when to top up |
 | two handles or processes | serialised by the file lock; a test shows duplicates appear without it |
 
@@ -65,11 +65,12 @@ shows the same bytes coming back). Nothing in the type system prevents that misu
   be detected locally. With a live, honest peer the transport detects a one-sided restore and
   burns past it, but a restore of both parties goes unnoticed (tested; `known-issues.md` #1).
   Defence: no backups of pool directories, or an external monotonic counter.
-* Replenishment is not atomic. A replenishment that returns an error is taken back, but a crash or
-  power loss in the middle of one leaves part of the new material in the pool; appending the same
-  material again then repeats bytes (**pad reuse**) and shifts them against the peer's copy. A
-  slotted pool drops only a part slot. Compare capacities with what was intended before replenishing
-  again.
+* Replenishment (`design-replenish.md`) is atomic only as far as the platform's sync keeps its
+  promises; nothing has been tested against power loss. A batch is named by the offset at which it
+  starts, and the caller must keep that offset with the batch: a caller that has lost it cannot tell
+  whether its batch is in. Bytes an interrupted replenishment left past the committed end are used
+  only if they are the start of the same batch; other bytes there are kept until
+  `discard_uncommitted`, which an unwitnessed pool refuses when they may be erased material.
 * It manages one party's copy. Peers must consume matching offsets in the same order and append
   the same replenishment; nothing here synchronises them.
 * Erasure is a file overwrite. Journaling file systems, snapshots and flash wear levelling can

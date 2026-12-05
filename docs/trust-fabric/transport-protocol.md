@@ -86,8 +86,9 @@ short messages are padded.
 * **Fail closed.** Any authentication, order, session, malformed or entropy failure ends the
   session; later calls return `Terminated`. Nothing falls back to another profile.
 * **Exhaustion** (`KeyExhausted`) is checked on both pools before anything is spent, so it
-  leaves the session and the pools untouched. Both parties provision the same new bytes
-  (`Pool::replenish`) and continue. If a pool fails between the two reservations, the session
+  leaves the session and the pools untouched. Both parties append the same new batch at
+  the same offset (`Pool::replenish`, the receiving side of a direction first;
+  `design-replenish.md`) and continue. If a pool fails between the two reservations, the session
   ends because the pair would be desynchronised.
 * **Crash.** Session state (sequence numbers, keys in memory) is lost. The pools survive and
   are never reissued. A new handshake works only if both sides' cursors still agree.
