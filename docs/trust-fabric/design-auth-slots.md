@@ -42,16 +42,15 @@ separate pool purpose, `SlottedAuthentication`:
 
 1. Only whole slots are offered: `reserve_slot` and `peek_slot`. `reserve` and `peek_unspent` are
    refused, and share dealing, which uses another layout, refuses the purpose.
-2. Material is accepted only in whole slots (`create`, `replenish`), and bytes after the last whole
-   slot of a pool (a torn replenishment) are not counted.
+2. Material is accepted only in whole slots (`create`, `replenish`), and the committed length of
+   the pool is a whole number of slots. Bytes past it (a torn replenishment) are not counted
+   (`design-replenish.md`).
 3. The cursor stays on a boundary: reservations are whole slots, burns must end on a boundary, and
    witness floors are rounded up to one, whatever the lease. A cursor found off a boundary is
    corrupt state and the pool is refused.
 4. A slot with either half all zero is refused as erased. The two halves are handed out marked as
    key and pad, and the MAC layer refuses either in the other's role. Bytes read without spending are
    not marked: there the role rests on the transport.
-   A replenishment first drops part of a slot left by an interrupted one, and one that reports an
-   error takes back what it wrote.
 
 **The transport adds:**
 

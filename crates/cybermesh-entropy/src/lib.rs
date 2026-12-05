@@ -31,8 +31,9 @@
 //!
 //! A crash at any point therefore *burns* material instead of re-issuing it. The cursor lives in
 //! two checksummed slots written alternately, so a torn write leaves the previous slot intact.
-//! If an old cursor is restored, the regions it points to were erased, so the pool fails closed
-//! with [`EntropyError::Burned`] rather than issuing zeros or reused bytes.
+//! If an old cursor is restored, the regions it points to were erased, so a reservation that lies
+//! wholly in them fails closed with [`EntropyError::Burned`]. **One that starts in them and runs past
+//! their end is issued with the erased zero bytes in it** (a known gap).
 //!
 //! # Authentication slots
 //!
@@ -49,6 +50,16 @@
 //! raises the witness's floor before it advances its cursor, burns forward to the floor when it
 //! is opened, and holds the witness record exclusively while open.
 //!
+//! # Replenishment
+//!
+//! [`Pool::replenish`] appends a batch that starts at an offset the caller names, the same for
+//! both peers. Next to the cursor, the cursor file records the length of the committed material,
+//! and that length is moved past a batch only after the batch is synced, so a crash leaves the
+//! batch in the pool whole or not at all. Repeating the call with the same offset and batch finds
+//! it present instead of appending it twice. Bytes that an interrupted attempt left past the
+//! committed end are used only if they are the start of the same batch: a replenishment never
+//! overwrites anything already in the pool file (`docs/trust-fabric/design-replenish.md`).
+//!
 //! # Not covered
 //!
 //! * A restore of the *whole* pool directory from a backup resurrects erased material. An
@@ -59,6 +70,8 @@
 //! * Erasure is a file overwrite. Journaling file systems, snapshots and flash wear levelling can
 //!   keep old copies.
 //! * Reads of the pool are not constant time and the files are not encrypted.
+//! * Durability rests on the platform's sync: storage that loses or reorders synced writes is not
+//!   covered, and nothing has been tested against power loss.
 
 #![forbid(unsafe_code)]
 
@@ -73,11 +86,17 @@ use zeroize::Zeroizing;
 pub mod witness;
 pub use witness::{FileWitness, Mark, Witness, WitnessClaim, WitnessError};
 
-const MAGIC: &[u8; 8] = b"CMEPOOL1";
+const MAGIC: &[u8; 8] = b"CMEPOOL2";
 /// Header of a pool that may only be opened with its witness.
-const MAGIC_WITNESSED: &[u8; 8] = b"CMEPOOLW";
+const MAGIC_WITNESSED: &[u8; 8] = b"CMEPOLW2";
+/// Headers of the earlier format, whose capacity was the file length, so that an interrupted
+/// replenishment was counted and could be issued: refused.
+const OLD_MAGICS: [&[u8; 8]; 2] = [b"CMEPOOL1", b"CMEPOOLW"];
 const HEADER_LEN: u64 = 8 + 1 + 1 + 16;
-const SLOT_LEN: usize = 24;
+/// One slot of the cursor record: sequence number, cursor, committed length, check.
+const SLOT_LEN: usize = 32;
+/// Pool material read for a comparison is read in pieces of this size.
+const CHUNK: usize = 64 << 10;
 /// Smallest reservation: erased regions are recognised by being all zero, which is only
 /// meaningful (probability 2^-64 by chance) from 8 bytes.
 pub const MIN_RESERVATION: usize = 8;
@@ -127,6 +146,21 @@ pub enum EntropyError {
     NotSlotted,
     #[error("offset {0} is not on an authentication slot boundary")]
     OffBoundary(u64),
+    #[error("the batch starts at {at}, but the pool's committed material ends at {committed}")]
+    CapacityMismatch { at: u64, committed: u64 },
+    #[error("the pool holds other material where this batch would lie")]
+    NotThisBatch,
+    #[error("the pool file holds {len} uncommitted bytes that are not the start of this batch")]
+    UncommittedTail { len: u64 },
+    #[error(
+        "the uncommitted bytes may be erased material behind a rolled-back cursor record: kept"
+    )]
+    TailMayBeErased,
+    #[error(
+        "pool of an earlier format, which cannot tell committed material from an interrupted \
+         replenishment: provision it again"
+    )]
+    OldFormat,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[cfg(test)]
@@ -210,6 +244,37 @@ pub struct Stats {
     pub consumed: u64,
     /// Bytes still available.
     pub remaining: u64,
+}
+
+/// What [`Pool::replenish`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replenished {
+    /// The batch was appended and committed by this call.
+    Appended,
+    /// The batch was already in the pool (an earlier attempt committed it): nothing was added.
+    AlreadyPresent,
+}
+
+/// Test hook: where a replenishment stops, as if the process died there or, for the `Error`
+/// steps, as if a write reported an error.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Crash {
+    /// Half of what is left of the batch is written, then the write reports an error.
+    ErrorInBatch = 1,
+    /// Half of what is left of the batch is written, then the process dies.
+    InBatch,
+    /// The batch is written and synced, then the process dies.
+    AfterBatch,
+    /// Half of the new record slot is written, then the process dies.
+    InRecord,
+    /// The record is written and synced, then its write reports an error.
+    ErrorAfterRecord,
+    /// The record is written and synced, then the process dies.
+    AfterRecord,
+    /// A discard has overwritten the tail and synced it, then the process dies.
+    AfterDiscardFill,
 }
 
 /// Bytes taken from a pool, exactly once. Zeroized on drop; not `Clone`; `Debug` is redacted.
@@ -388,7 +453,7 @@ pub struct Pool {
     #[cfg(test)]
     crash_after_witness: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    tear_append: std::sync::atomic::AtomicBool,
+    crash: std::sync::atomic::AtomicU8,
 }
 
 impl core::fmt::Debug for Pool {
@@ -435,50 +500,89 @@ fn check_private(f: &File) -> Result<(), EntropyError> {
     Ok(())
 }
 
-fn slot_check(id: PoolId, seq: u64, cursor: u64) -> [u8; 8] {
+/// The cursor record. Cursor and committed length are always written together, so a torn write
+/// falls back to a slot in which the two agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Record {
+    seq: u64,
+    /// Everything below this offset is spent or burned.
+    cursor: u64,
+    /// The pool's material ends here. Bytes after it in the pool file are an uncommitted tail:
+    /// never counted, never issued.
+    committed: u64,
+}
+
+impl Record {
+    /// The record that follows this one, with `cursor` and `committed`.
+    fn next(self, cursor: u64, committed: u64) -> Result<Self, EntropyError> {
+        let seq = self
+            .seq
+            .checked_add(1)
+            .ok_or(EntropyError::Corrupt("cursor record sequence exhausted"))?;
+        Ok(Self {
+            seq,
+            cursor,
+            committed,
+        })
+    }
+}
+
+fn record_check(id: PoolId, r: Record) -> [u8; 8] {
     let mut h = Sha256::new();
-    h.update(b"cybermesh-entropy cursor v1");
+    h.update(b"cybermesh-entropy cursor v2");
     h.update(id.0);
-    h.update(seq.to_be_bytes());
-    h.update(cursor.to_be_bytes());
+    h.update(r.seq.to_be_bytes());
+    h.update(r.cursor.to_be_bytes());
+    h.update(r.committed.to_be_bytes());
     let d = h.finalize();
     let mut out = [0u8; 8];
     out.copy_from_slice(&d[..8]);
     out
 }
 
-fn encode_slot(id: PoolId, seq: u64, cursor: u64) -> [u8; SLOT_LEN] {
+fn encode_record(id: PoolId, r: Record) -> [u8; SLOT_LEN] {
     let mut s = [0u8; SLOT_LEN];
-    s[..8].copy_from_slice(&seq.to_be_bytes());
-    s[8..16].copy_from_slice(&cursor.to_be_bytes());
-    s[16..].copy_from_slice(&slot_check(id, seq, cursor));
+    s[..8].copy_from_slice(&r.seq.to_be_bytes());
+    s[8..16].copy_from_slice(&r.cursor.to_be_bytes());
+    s[16..24].copy_from_slice(&r.committed.to_be_bytes());
+    s[24..].copy_from_slice(&record_check(id, r));
     s
 }
 
-fn decode_slot(id: PoolId, s: &[u8]) -> Option<(u64, u64)> {
-    let seq = u64::from_be_bytes(s[..8].try_into().ok()?);
-    let cursor = u64::from_be_bytes(s[8..16].try_into().ok()?);
-    (s[16..SLOT_LEN] == slot_check(id, seq, cursor)).then_some((seq, cursor))
+fn decode_record(id: PoolId, s: &[u8]) -> Option<Record> {
+    let word = |at: usize| Some(u64::from_be_bytes(s.get(at..at + 8)?.try_into().ok()?));
+    let r = Record {
+        seq: word(0)?,
+        cursor: word(8)?,
+        committed: word(16)?,
+    };
+    (s.get(24..SLOT_LEN)? == record_check(id, r)).then_some(r)
 }
 
-/// The valid slot with the highest sequence number: `(seq, cursor)`.
-fn read_cursor(f: &mut File, id: PoolId) -> Result<(u64, u64), EntropyError> {
+/// The valid slot with the highest sequence number.
+fn read_record(f: &mut File, id: PoolId) -> Result<Record, EntropyError> {
     let mut buf = [0u8; 2 * SLOT_LEN];
     f.seek(SeekFrom::Start(0))?;
     f.read_exact(&mut buf)
         .map_err(|_| EntropyError::Corrupt("cursor file truncated"))?;
-    [&buf[..SLOT_LEN], &buf[SLOT_LEN..]]
+    let r = [&buf[..SLOT_LEN], &buf[SLOT_LEN..]]
         .into_iter()
-        .filter_map(|s| decode_slot(id, s))
-        .max_by_key(|&(seq, _)| seq)
-        .ok_or(EntropyError::Corrupt("no valid cursor slot"))
+        .filter_map(|s| decode_record(id, s))
+        .max_by_key(|r| r.seq)
+        .ok_or(EntropyError::Corrupt("no valid cursor slot"))?;
+    if r.cursor > r.committed {
+        return Err(EntropyError::Corrupt(
+            "cursor beyond the committed material",
+        ));
+    }
+    Ok(r)
 }
 
-fn write_cursor(f: &mut File, id: PoolId, seq: u64, cursor: u64) -> Result<(), EntropyError> {
+fn write_record(f: &mut File, id: PoolId, r: Record) -> Result<(), EntropyError> {
     // Alternate slots so a torn write damages only the slot that is not the current maximum.
-    let at = (seq % 2) * SLOT_LEN as u64;
+    let at = (r.seq % 2) * SLOT_LEN as u64;
     f.seek(SeekFrom::Start(at))?;
-    f.write_all(&encode_slot(id, seq, cursor))?;
+    f.write_all(&encode_record(id, r))?;
     f.sync_data()?;
     Ok(())
 }
@@ -496,23 +600,59 @@ fn check_witnessing(dir: &Path, witnessing: Witnessing<'_>) -> Result<(), Entrop
 
 /// Overwrite `[from, to)` of the pool's material with zeros (best-effort erasure).
 fn erase(pool: &mut File, from: u64, to: u64) -> Result<(), EntropyError> {
-    let zeros = [0u8; 4096];
+    fill(pool, from, to, 0)
+}
+
+/// Overwrite `[from, to)` of the pool's material with `byte`, and sync.
+fn fill(pool: &mut File, from: u64, to: u64, byte: u8) -> Result<(), EntropyError> {
+    let block = [byte; 4096];
     pool.seek(SeekFrom::Start(HEADER_LEN + from))?;
     let mut left = to - from;
     while left > 0 {
-        let n = left.min(zeros.len() as u64);
-        pool.write_all(&zeros[..n as usize])?;
+        let n = left.min(block.len() as u64);
+        pool.write_all(&block[..n as usize])?;
         left -= n;
     }
     pool.sync_data()?;
     Ok(())
 }
 
-fn capacity(pool: &File) -> Result<u64, EntropyError> {
-    pool.metadata()?
-        .len()
-        .checked_sub(HEADER_LEN)
-        .ok_or(EntropyError::Corrupt("pool file truncated"))
+fn file_len(pool: &File) -> Result<u64, EntropyError> {
+    Ok(pool.metadata()?.len())
+}
+
+/// True if the pool holds `expect` at material offset `from`. The whole range is read and
+/// compared; the copies read are zeroized.
+fn holds(pool: &mut File, from: u64, expect: &[u8]) -> Result<bool, EntropyError> {
+    pool.seek(SeekFrom::Start(HEADER_LEN + from))?;
+    let mut buf = Zeroizing::new(vec![0u8; CHUNK.min(expect.len())]);
+    let mut same = true;
+    for want in expect.chunks(CHUNK) {
+        let got = &mut buf[..want.len()];
+        pool.read_exact(got)?;
+        same &= *got == *want;
+    }
+    Ok(same)
+}
+
+/// True if `len` bytes of material from `from` contain [`MIN_RESERVATION`] zero bytes in a row,
+/// as every erased region does.
+fn has_zero_run(pool: &mut File, from: u64, len: u64) -> Result<bool, EntropyError> {
+    pool.seek(SeekFrom::Start(HEADER_LEN + from))?;
+    let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
+    let (mut left, mut run) = (len, 0usize);
+    while left > 0 {
+        let n = usize::try_from(left.min(CHUNK as u64)).unwrap_or(CHUNK);
+        pool.read_exact(&mut buf[..n])?;
+        for &b in &buf[..n] {
+            run = if b == 0 { run + 1 } else { 0 };
+            if run >= MIN_RESERVATION {
+                return Ok(true);
+            }
+        }
+        left -= n as u64;
+    }
+    Ok(false)
 }
 
 impl Pool {
@@ -571,7 +711,12 @@ impl Pool {
         pool.write_all(material)?;
         pool.sync_all()?;
         // Slot 1 (seq 1) stays all-zero, which decodes as invalid; slot 0 holds seq 0.
-        cursor.write_all(&encode_slot(id, 0, 0))?;
+        let first = Record {
+            seq: 0,
+            cursor: 0,
+            committed: material.len() as u64,
+        };
+        cursor.write_all(&encode_record(id, first))?;
         cursor.write_all(&[0u8; SLOT_LEN])?;
         cursor.sync_all()?;
         if let Ok(d) = File::open(dir) {
@@ -610,7 +755,7 @@ impl Pool {
             #[cfg(test)]
             crash_after_witness: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            tear_append: std::sync::atomic::AtomicBool::new(false),
+            crash: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -629,6 +774,9 @@ impl Pool {
         let mut head = [0u8; HEADER_LEN as usize];
         pool.read_exact(&mut head)
             .map_err(|_| EntropyError::Corrupt("pool header truncated"))?;
+        if OLD_MAGICS.iter().any(|m| head[..8] == m[..]) {
+            return Err(EntropyError::OldFormat);
+        }
         let witnessed = &head[..8] == MAGIC_WITNESSED;
         if !(witnessed || &head[..8] == MAGIC) || head[10..26] != id.0 {
             return Err(EntropyError::Corrupt("bad magic or pool id"));
@@ -645,12 +793,7 @@ impl Pool {
         let opened = Self::from_parts(id, purpose, provenance, pool, cursor);
         {
             let mut g = opened.lock()?;
-            let r = opened.cursor(&mut g.cursor).and_then(|(_, cur)| {
-                if cur > opened.capacity(&g.pool)? {
-                    return Err(EntropyError::Corrupt("cursor beyond pool"));
-                }
-                Ok(())
-            });
+            let r = opened.load(&mut g);
             let _ = g.cursor.unlock();
             r?;
         }
@@ -666,13 +809,14 @@ impl Pool {
         let mark = claim.mark();
         let mut g = self.lock()?;
         let r = (|| {
-            let (_, cur) = self.cursor(&mut g.cursor)?;
+            let rec = self.load(&mut g)?;
+            let cur = rec.cursor;
             if cur > mark.floor {
                 return Err(EntropyError::WitnessBehind);
             }
-            // The floor is capped at the pool's size when it is written and a pool only grows,
-            // so a floor beyond the end also shows an older copy.
-            let rolled_back = cur < mark.base || mark.floor > self.capacity(&g.pool)?;
+            // The floor is capped at the committed length when it is written, and that length
+            // moves only forward, at a commit; so a floor beyond it also shows an older copy.
+            let rolled_back = cur < mark.base || mark.floor > rec.committed;
             g.guard = Some(Guard {
                 claim,
                 lease,
@@ -697,7 +841,8 @@ impl Pool {
         let Some(guard) = guard else {
             return Ok(());
         };
-        let (seq, cur) = self.cursor(cursor)?;
+        let rec = self.state(pool, cursor)?;
+        let cur = rec.cursor;
         if cur > guard.claim.mark().floor {
             return Err(EntropyError::Corrupt(
                 "cursor passed the witness floor while the claim was held",
@@ -710,9 +855,12 @@ impl Pool {
             guard.restores += 1;
             guard.must_reach = guard.claim.mark().floor;
         }
-        let target = guard.seen.max(guard.must_reach.min(self.capacity(pool)?));
+        // Never past the committed end. A record rolled back under this handle can put that end
+        // below what the handle has seen; `must_reach` then holds the floor, and the rest is burned
+        // once the material is there again.
+        let target = guard.seen.max(guard.must_reach).min(rec.committed);
         if cur < target {
-            write_cursor(cursor, self.id, seq + 1, target)?;
+            write_record(cursor, self.id, rec.next(target, rec.committed)?)?;
             erase(pool, cur, target)?;
             // Record the burn, so that a rollback to before it is recognised later.
             let mark = guard.claim.mark();
@@ -734,7 +882,7 @@ impl Pool {
         let mut g = self.lock()?;
         let r = (|| {
             self.settle(&mut g)?;
-            let cap = self.capacity(&g.pool)?;
+            let cap = self.load(&mut g)?.committed;
             self.burn_locked(&mut g, cap)
         })();
         let _ = g.cursor.unlock();
@@ -757,7 +905,7 @@ impl Pool {
         let mut g = self.lock()?;
         let r = (|| {
             self.settle(&mut g)?;
-            if target > self.capacity(&g.pool)? {
+            if target > self.load(&mut g)?.committed {
                 return Err(EntropyError::OutOfRange);
             }
             self.burn_locked(&mut g, target)
@@ -769,11 +917,11 @@ impl Pool {
     /// Advance the cursor to `target` (witness first) and erase what was passed. The caller holds
     /// the lock, has settled, and keeps `target` within the pool.
     fn burn_locked(&self, g: &mut Files, target: u64) -> Result<(), EntropyError> {
-        let (seq, cur) = self.cursor(&mut g.cursor)?;
+        let rec = self.load(g)?;
+        let (cur, cap) = (rec.cursor, rec.committed);
         if cur >= target {
             return Ok(());
         }
-        let cap = self.capacity(&g.pool)?;
         if let Some(guard) = &mut g.guard {
             let mark = guard.claim.mark();
             guard.claim.raise(Mark {
@@ -788,7 +936,7 @@ impl Pool {
         {
             return Err(EntropyError::Injected);
         }
-        write_cursor(&mut g.cursor, self.id, seq + 1, target)?;
+        write_record(&mut g.cursor, self.id, rec.next(target, cap)?)?;
         if let Some(guard) = &mut g.guard {
             guard.seen = target;
         }
@@ -805,23 +953,34 @@ impl Pool {
         }
     }
 
-    /// Material usable in this pool: for a slotted pool only whole slots count.
-    fn capacity(&self, pool: &File) -> Result<u64, EntropyError> {
-        let c = capacity(pool)?;
-        Ok(if self.purpose == Purpose::SlottedAuthentication {
-            c - c % SLOT
-        } else {
-            c
-        })
+    /// The cursor record, refused if it does not fit the pool: a slotted pool's cursor or
+    /// committed length off a boundary, or a pool file shorter than the committed material.
+    fn state(&self, pool: &File, cursor: &mut File) -> Result<Record, EntropyError> {
+        let r = read_record(cursor, self.id)?;
+        if self.purpose == Purpose::SlottedAuthentication {
+            if !r.cursor.is_multiple_of(SLOT) {
+                return Err(EntropyError::Corrupt("cursor off a slot boundary"));
+            }
+            if !r.committed.is_multiple_of(SLOT) {
+                return Err(EntropyError::Corrupt(
+                    "committed length off a slot boundary",
+                ));
+            }
+        }
+        let end = HEADER_LEN
+            .checked_add(r.committed)
+            .ok_or(EntropyError::Corrupt("committed length out of range"))?;
+        if file_len(pool)? < end {
+            return Err(EntropyError::Corrupt(
+                "pool file shorter than its committed material",
+            ));
+        }
+        Ok(r)
     }
 
-    /// The cursor, refused if a slotted pool's is off a boundary.
-    fn cursor(&self, f: &mut File) -> Result<(u64, u64), EntropyError> {
-        let (seq, cur) = read_cursor(f, self.id)?;
-        if self.purpose == Purpose::SlottedAuthentication && !cur.is_multiple_of(SLOT) {
-            return Err(EntropyError::Corrupt("cursor off a slot boundary"));
-        }
-        Ok((seq, cur))
+    /// [`Pool::state`] of the locked files.
+    fn load(&self, g: &mut Files) -> Result<Record, EntropyError> {
+        self.state(&g.pool, &mut g.cursor)
     }
 
     /// True if this pool is guarded by a witness; then its lease in bytes.
@@ -884,12 +1043,11 @@ impl Pool {
         let mut g = self.lock()?;
         let r = (|| {
             self.settle(&mut g)?;
-            let (_, consumed) = self.cursor(&mut g.cursor)?;
-            let capacity = self.capacity(&g.pool)?;
+            let rec = self.load(&mut g)?;
             Ok(Stats {
-                capacity,
-                consumed,
-                remaining: capacity.saturating_sub(consumed),
+                capacity: rec.committed,
+                consumed: rec.cursor,
+                remaining: rec.committed.saturating_sub(rec.cursor),
             })
         })();
         let _ = g.cursor.unlock();
@@ -946,8 +1104,8 @@ impl Pool {
 
     fn reserve_locked(&self, g: &mut Files, len: usize) -> Result<Reservation, EntropyError> {
         self.settle(g)?;
-        let (seq, cur) = self.cursor(&mut g.cursor)?;
-        let cap = self.capacity(&g.pool)?;
+        let rec = self.load(g)?;
+        let (cur, cap) = (rec.cursor, rec.committed);
         let end =
             cur.checked_add(len as u64)
                 .filter(|&e| e <= cap)
@@ -974,7 +1132,7 @@ impl Pool {
             }
         }
         // 1. Write-ahead: the region is spent from here on, whatever happens next.
-        write_cursor(&mut g.cursor, self.id, seq + 1, end)?;
+        write_record(&mut g.cursor, self.id, rec.next(end, cap)?)?;
         if let Some(guard) = &mut g.guard {
             guard.seen = end;
         }
@@ -1053,11 +1211,11 @@ impl Pool {
         let mut g = self.lock()?;
         let r = (|| {
             self.settle(&mut g)?;
-            let (_, cursor) = self.cursor(&mut g.cursor)?;
+            let rec = self.load(&mut g)?;
+            let (cursor, cap) = (rec.cursor, rec.committed);
             if offset < cursor {
                 return Err(EntropyError::AlreadySpent { offset, cursor });
             }
-            let cap = self.capacity(&g.pool)?;
             offset
                 .checked_add(len as u64)
                 .filter(|&end| end <= cap)
@@ -1074,55 +1232,215 @@ impl Pool {
         r
     }
 
-    fn append(&self, pool: &mut File, material: &[u8]) -> Result<(), EntropyError> {
-        pool.seek(SeekFrom::End(0))?;
+    /// Append a batch of freshly provisioned material that starts at offset `at` of the pool.
+    ///
+    /// `at` belongs to the batch: both peers append the same batch at the same `at`, and a caller
+    /// that repeats the call after an error or a crash passes the `at` it had before the first
+    /// attempt, never a capacity read since. The batch is committed whole or not at all: it is
+    /// synced first, and only then is the committed length in the cursor record moved past it. A
+    /// batch that is already in the pool is recognised by what is left unspent of it, and nothing
+    /// is added ([`Replenished::AlreadyPresent`]).
+    ///
+    /// Bytes that an interrupted attempt left past the committed end of the pool file are kept
+    /// only if they are the start of this batch: a replenishment never overwrites anything already
+    /// in the pool file. Other bytes there are refused until [`Pool::discard_uncommitted`] removes
+    /// them. See `docs/trust-fabric/design-replenish.md`.
+    ///
+    /// # Errors
+    /// [`EntropyError::InvalidLength`] for an empty batch, an end beyond the largest offset, or
+    /// (slotted pool) a batch or `at` not in whole slots. [`EntropyError::CapacityMismatch`] if the
+    /// committed material does not end at `at` and the batch is not already in the pool,
+    /// [`EntropyError::NotThisBatch`] if other material lies where the batch would, and
+    /// [`EntropyError::UncommittedTail`]: in these cases nothing is written. Corrupt state, a
+    /// witness failure or an I/O error: the call may be repeated with the same arguments.
+    pub fn replenish(&self, at: u64, batch: &[u8]) -> Result<Replenished, EntropyError> {
+        let whole = self.purpose != Purpose::SlottedAuthentication
+            || (batch.len().is_multiple_of(AUTH_SLOT_LEN) && at.is_multiple_of(SLOT));
+        let end = at
+            .checked_add(batch.len() as u64)
+            .filter(|e| !batch.is_empty() && whole && e.checked_add(HEADER_LEN).is_some())
+            .ok_or(EntropyError::InvalidLength)?;
+        let mut g = self.lock()?;
+        let r = self.replenish_locked(&mut g, at, end, batch);
+        let _ = g.cursor.unlock();
+        r
+    }
+
+    fn replenish_locked(
+        &self,
+        g: &mut Files,
+        at: u64,
+        end: u64,
+        batch: &[u8],
+    ) -> Result<Replenished, EntropyError> {
+        self.settle(g)?;
+        let rec = self.load(g)?;
+        // Already in the pool: recognised by what is left unspent of it. Once all of it is
+        // spent, the offset is the only evidence left.
+        if end <= rec.committed {
+            let from = rec.cursor.clamp(at, end);
+            let unspent = &batch[usize::try_from(from - at).unwrap_or(batch.len())..];
+            if !unspent.is_empty() && !holds(&mut g.pool, from, unspent)? {
+                return Err(EntropyError::NotThisBatch);
+            }
+            // Written again so that a commit whose sync reported an error is on disk before it
+            // is reported as present.
+            write_record(&mut g.cursor, self.id, rec.next(rec.cursor, rec.committed)?)?;
+            return Ok(Replenished::AlreadyPresent);
+        }
+        if at != rec.committed {
+            return Err(EntropyError::CapacityMismatch {
+                at,
+                committed: rec.committed,
+            });
+        }
+        // Bytes past the committed end stay only if they are the start of this batch: anything
+        // else may be erased material behind a rolled-back record, and is never overwritten.
+        let before = file_len(&g.pool)?;
+        let tail = before - (HEADER_LEN + rec.committed);
+        let tail_len = usize::try_from(tail).unwrap_or(usize::MAX);
+        if tail_len > batch.len() || (tail > 0 && !holds(&mut g.pool, at, &batch[..tail_len])?) {
+            return Err(EntropyError::UncommittedTail { len: tail });
+        }
+        // The record that will commit the batch, made before anything is written.
+        let next = rec.next(rec.cursor, end)?;
+        // 1. The rest of the batch, synced. An error reported here takes back what this call
+        //    wrote, and only that.
+        let rest = &batch[tail_len..];
         #[cfg(test)]
-        if self
-            .tear_append
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            pool.write_all(&material[..material.len() / 2])?;
+        if self.crashes(Crash::InBatch) {
+            g.pool.seek(SeekFrom::End(0))?;
+            g.pool.write_all(&rest[..rest.len() / 2])?;
+            return Err(EntropyError::Injected); // a dead process cleans nothing up
+        }
+        if let Err(e) = self.append(&mut g.pool, rest) {
+            let _ = g.pool.set_len(before);
+            let _ = g.pool.sync_all();
+            return Err(e);
+        }
+        #[cfg(test)]
+        if self.crashes(Crash::AfterBatch) {
             return Err(EntropyError::Injected);
         }
-        pool.write_all(material)?;
+        // 2. The commit point. Nothing is cut back from here on: the record may have landed even
+        //    if its write reports an error, and a pool file shorter than its record is refused.
+        #[cfg(test)]
+        if self.crashes(Crash::InRecord) {
+            g.cursor
+                .seek(SeekFrom::Start((next.seq % 2) * SLOT_LEN as u64))?;
+            g.cursor
+                .write_all(&encode_record(self.id, next)[..SLOT_LEN / 2])?;
+            return Err(EntropyError::Injected);
+        }
+        write_record(&mut g.cursor, self.id, next)?;
+        #[cfg(test)]
+        if self.crashes(Crash::ErrorAfterRecord) || self.crashes(Crash::AfterRecord) {
+            return Err(EntropyError::Injected);
+        }
+        // 3. A witnessed pool burns at once up to a floor that the new material now reaches.
+        self.settle(g)?;
+        Ok(Replenished::Appended)
+    }
+
+    fn append(&self, pool: &mut File, bytes: &[u8]) -> Result<(), EntropyError> {
+        pool.seek(SeekFrom::End(0))?;
+        #[cfg(test)]
+        if self.crashes(Crash::ErrorInBatch) {
+            pool.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(EntropyError::Injected);
+        }
+        pool.write_all(bytes)?;
         pool.sync_all()?;
         Ok(())
     }
 
-    /// Append freshly provisioned material. Both peers must append identical bytes in the same
-    /// order; this crate does not check that.
+    /// Bytes past the committed end of the pool file, left there by an interrupted
+    /// replenishment. They are never counted or issued.
     ///
     /// # Errors
-    /// [`EntropyError::InvalidLength`] for empty material, or an I/O error.
-    pub fn replenish(&self, material: &[u8]) -> Result<(), EntropyError> {
-        if material.is_empty()
-            || (self.purpose == Purpose::SlottedAuthentication
-                && !material.len().is_multiple_of(AUTH_SLOT_LEN))
-        {
-            return Err(EntropyError::InvalidLength);
-        }
+    /// Corrupt state or an I/O error.
+    pub fn uncommitted_len(&self) -> Result<u64, EntropyError> {
+        let mut g = self.lock()?;
+        let r = self
+            .load(&mut g)
+            .and_then(|rec| Ok(file_len(&g.pool)? - (HEADER_LEN + rec.committed)));
+        let _ = g.cursor.unlock();
+        r
+    }
+
+    /// Remove the bytes past the committed end of the pool file (see
+    /// [`Pool::uncommitted_len`]), overwriting them with `0xff` first: never with zeros, so that a
+    /// discard cut short by a crash does not leave a tail that looks erased. Returns how many were
+    /// removed.
+    ///
+    /// An unwitnessed pool refuses ([`EntropyError::TailMayBeErased`]) when the tail, together
+    /// with the [`MIN_RESERVATION`]` - 1` bytes before it, contains [`MIN_RESERVATION`] zero bytes
+    /// in a row. That is what spent material looks like behind a cursor record that was rolled
+    /// back: everything below a cursor is erased, and a reservation that crossed the older end
+    /// erased bytes on both sides of it. Appending its batch again would bring the spent bytes
+    /// back. Nothing local tells such a tail from zeros a file system left after a crash, so
+    /// removing it is left to an operator, outside this crate. A witnessed pool removes it: its
+    /// floor burns whatever was issued, as far as the witness is independent of what was rolled
+    /// back.
+    ///
+    /// # Errors
+    /// [`EntropyError::TailMayBeErased`], corrupt state, a witness failure or an I/O error.
+    pub fn discard_uncommitted(&self) -> Result<u64, EntropyError> {
         let mut g = self.lock()?;
         let r = (|| {
-            // A slotted pool appends at the end of its last whole slot: part of a slot left by an
-            // earlier interrupted append is dropped, or every later slot would be shifted.
-            if self.purpose == Purpose::SlottedAuthentication {
-                let whole = HEADER_LEN + self.capacity(&g.pool)?;
-                g.pool.set_len(whole)?;
+            self.settle(&mut g)?;
+            let rec = self.load(&mut g)?;
+            let end = HEADER_LEN + rec.committed;
+            let tail = file_len(&g.pool)? - end;
+            if tail == 0 {
+                return Ok(0);
             }
-            let before = g.pool.metadata()?.len();
-            let appended = self.append(&mut g.pool, material);
-            if appended.is_err() {
-                // Take back what was written, so that a retry does not repeat or shift bytes.
-                let _ = g.pool.set_len(before);
-                let _ = g.pool.sync_all();
+            let from = rec.committed.saturating_sub(MIN_RESERVATION as u64 - 1);
+            let reach = rec.committed - from + tail;
+            if g.guard.is_none() && has_zero_run(&mut g.pool, from, reach)? {
+                return Err(EntropyError::TailMayBeErased);
             }
-            appended
+            fill(&mut g.pool, rec.committed, rec.committed + tail, 0xff)?;
+            #[cfg(test)]
+            if self.crashes(Crash::AfterDiscardFill) {
+                return Err(EntropyError::Injected);
+            }
+            g.pool.set_len(end)?;
+            g.pool.sync_all()?;
+            Ok(tail)
         })();
         let _ = g.cursor.unlock();
         r
     }
 }
 
+#[cfg(test)]
+impl Pool {
+    /// Stop the next replenishment that reaches `at` there.
+    pub(crate) fn crash_next(&self, at: Crash) {
+        self.crash
+            .store(at as u8, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Cancel a stop that was not reached.
+    pub(crate) fn crash_clear(&self) {
+        self.crash.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn crashes(&self, at: Crash) -> bool {
+        self.crash
+            .compare_exchange(
+                at as u8,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod replenish_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]

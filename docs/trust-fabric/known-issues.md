@@ -72,9 +72,12 @@ Operational rule until it is closed: **no backups of pool directories**, and tre
 or disk image rollback as a full compromise of the affected pools. A file witness does not change the
 second part: a disk image rollback restores it as well.
 
-A second way to repeat material: replenishment is not atomic, and a crash in the middle of one,
-followed by appending the same material again, leaves repeated bytes in the pool
-(`entropy-model.md`). Not fixed.
+A second way to repeat material was a crash in the middle of a replenishment followed by appending
+the same material again. A replenishment now commits its batch whole or not at all, and a batch is
+named by the offset at which it starts, so repeating the call adds it once
+(`design-replenish.md`; crash injection at every step, tested). This rests on the platform's sync,
+has not been tested against power loss and has had no outside review, and it does not change the
+status of this issue.
 
 ## 2. Synchronisation between peers
 
