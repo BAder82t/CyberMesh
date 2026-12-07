@@ -3,7 +3,9 @@
 //! A record that never arrived leaves the sender's cursor ahead of the receiver's copy of the
 //! same pool, and every later record would be read with the wrong pad. Resync fixes that by
 //! **burning forward**: for each of the four pools both parties move their copy to the larger of
-//! the two cursors. Cursors never move backwards.
+//! the two cursors. Cursors never move backwards. The next handshake also follows a hello that is
+//! ahead, within the endpoint's catch-up bounds; resync is needed at every start (below) and when
+//! the peer is further ahead than those bounds.
 //!
 //! # Authenticated and fresh
 //!
@@ -51,20 +53,19 @@
 //! * **Nonce uniqueness is assumed.** Restoring a whole virtual machine can also restore the random
 //!   number generator and a nonce already chosen.
 //! * **A forged request costs the responder 32 authentication bytes** and leaves the pair out of
-//!   step until a resync: a small denial of service, in line with the transport not protecting
-//!   availability.
+//!   step until the peer follows the responder's next hello, or a resync; a flood of them also
+//!   spends the peer's catch-up budget. A small denial of service, in line with the transport not
+//!   protecting availability.
 //! * Resync is a manual, quiescent step. A response is refused if it is more than `max_burn` bytes
 //!   ahead of the receiver in any pool, and when the genuine peer is further ahead than the policy
 //!   allows, nothing heals until the policy is raised.
 //! * When both parties are restored to the same moment nothing is detected.
 
-use cybermesh_entropy::{
-    AUTH_SLOT_LEN, EntropyError, MAX_RESERVATION, MIN_RESERVATION, Purpose, WORD_LEN,
-};
+use cybermesh_entropy::{AUTH_SLOT_LEN, EntropyError, MIN_RESERVATION, Purpose, WORD_LEN};
 use cybermesh_trust::mac::{ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, tag_one_time, verify_one_time};
 use zeroize::Zeroizing;
 
-use crate::session::{Endpoint, TransportError};
+use crate::session::{Endpoint, TransportError, burn_to};
 
 /// Length of the nonce in a sync request.
 pub const NONCE_LEN: usize = 16;
@@ -324,28 +325,12 @@ impl Endpoint {
 
         // 3. Spend and burn.
         let mut burned = [0u64; 4];
-        for (i, (_, pool)) in self.pools().into_iter().enumerate() {
-            let mut left = plan[i];
+        for (i, (name, pool)) in self.pools().into_iter().enumerate() {
+            // To the planned offset: a no-op for a cursor that has meanwhile passed it.
             if pool.purpose() == Purpose::SlottedAuthentication {
-                // To the planned offset: a no-op for a cursor that has meanwhile passed it.
                 pool.burn_slots_to(targets[i])?;
-                left = 0;
-            }
-            if (1..MIN_RESERVATION as u64).contains(&left) {
-                pool.discard_rest()?;
-                left = 0;
-            }
-            while left > 0 {
-                let mut chunk = left.min(MAX_RESERVATION as u64);
-                if (1..MIN_RESERVATION as u64).contains(&(left - chunk)) {
-                    chunk -= MIN_RESERVATION as u64;
-                }
-                // A region that is already erased still counts as burned (the cursor moves).
-                match pool.reserve(chunk as usize) {
-                    Ok(_) | Err(EntropyError::Burned) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                left -= chunk;
+            } else {
+                burn_to(pool, name, targets[i])?;
             }
             burned[i] = if i == AUTH {
                 plan[i].saturating_sub(ONE_TIME_MATERIAL_LEN as u64)

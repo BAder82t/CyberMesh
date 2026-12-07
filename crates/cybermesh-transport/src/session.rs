@@ -23,10 +23,15 @@
 //! Handshake (initiator I, responder R): `I -> R: Hello`, `R -> I: Hello`, `I -> R: Finished`.
 //! R's hello is tagged over R's header and I's complete hello, and I's finished is tagged over
 //! both complete hellos, so each side proves it saw the other's hello unchanged (transcript
-//! binding without a hash). `auth_start` and `enc_start` are the sender's pool cursors; the
-//! receiver refuses unless its own cursors for the same pools equal them (`OutOfStep`).
+//! binding without a hash). `auth_start` and `enc_start` are the sender's pool cursors. The
+//! receiver refuses cursors behind its own copies (`OutOfStep`); cursors ahead of them it follows,
+//! after the hello has verified and within the endpoint's [`CatchUp`] bounds, by burning its copies
+//! forward (`docs/trust-fabric/design-catch-up.md`).
 
-use cybermesh_entropy::{AUTH_SLOT_LEN, EntropyError, Pool, Purpose, Reservation, WORD_LEN};
+use cybermesh_entropy::{
+    AUTH_SLOT_LEN, EntropyError, MAX_RESERVATION, MIN_RESERVATION, Pool, Purpose, Reservation,
+    WORD_LEN,
+};
 use cybermesh_trust::mac::{
     MacError, MacKey, ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, Verifier, verify_one_time,
 };
@@ -119,6 +124,42 @@ pub enum TransportError {
         "cursors of the {pool} pool differ by {gap} bytes, which no sequence of records can cause"
     )]
     Misaligned { pool: &'static str, gap: u64 },
+    #[error(
+        "the peer is {gap} bytes ahead in the {pool} pool, more than the {max} a hello may be followed"
+    )]
+    CatchUpExceedsPolicy {
+        pool: &'static str,
+        gap: u64,
+        max: u64,
+    },
+    #[error(
+        "following the peer would burn {gap} bytes, more than the {left} left of the catch-up budget: resync"
+    )]
+    CatchUpBudget { gap: u64, left: u64 },
+}
+
+/// How far a receiver follows a peer whose hello is ahead of it
+/// (`docs/trust-fabric/design-catch-up.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatchUp {
+    /// Largest gap followed in one receive pool by one hello, in bytes.
+    pub max_step: u64,
+    /// Bytes catch-up may burn in the two receive pools together since the last sync response
+    /// this endpoint applied. Kept in memory only.
+    pub budget: u64,
+}
+
+impl CatchUp {
+    /// Follow nothing: a hello that is ahead is refused.
+    pub const NONE: CatchUp = CatchUp {
+        max_step: 0,
+        budget: 0,
+    };
+
+    /// Whether these bounds let any hello be followed.
+    fn follows(self) -> bool {
+        self.max_step > 0 && self.budget > 0
+    }
 }
 
 /// Which side of the handshake a party is.
@@ -142,6 +183,9 @@ pub struct Endpoint {
     synced: AtomicBool,
     /// How many restores the pools had counted when the last fresh response was applied.
     restores_at_sync: AtomicU64,
+    catch_up: CatchUp,
+    /// Bytes burned by catch-up since the last fresh response was applied.
+    caught_up: AtomicU64,
 }
 
 impl core::fmt::Debug for Endpoint {
@@ -155,7 +199,11 @@ impl core::fmt::Debug for Endpoint {
 impl Endpoint {
     /// Check and take the four pools: encryption pools must have purpose `Encryption`,
     /// authentication pools `SlottedAuthentication`, all must be shared-secret provenance (local
-    /// randomness is refused) and all four must be distinct.
+    /// randomness is refused) and all four must be distinct. `catch_up` bounds how far this side
+    /// follows a peer whose hello is ahead of it; [`CatchUp::NONE`] follows nothing. Following
+    /// needs all four pools witnessed: an unwitnessed receiver whose pools were rolled back under
+    /// it would take the loss of its own state for a peer that is ahead, follow it, and then spend
+    /// send material it has used before (`docs/trust-fabric/design-catch-up.md`, section 3).
     ///
     /// # Errors
     /// [`TransportError::BadEndpoint`].
@@ -166,6 +214,7 @@ impl Endpoint {
         send_auth: Pool,
         recv_enc: Pool,
         recv_auth: Pool,
+        catch_up: CatchUp,
     ) -> Result<Self, TransportError> {
         if profile != SecurityProfile::InformationTheoretic {
             return Err(TransportError::ProfileUnsupported(profile));
@@ -207,6 +256,11 @@ impl Endpoint {
                 "receive pools must use a witness lease of 1",
             ));
         }
+        if catch_up.follows() && all.iter().any(|p| p.witness_lease().is_none()) {
+            return Err(TransportError::BadEndpoint(
+                "following a peer that is ahead needs every pool witnessed",
+            ));
+        }
         Ok(Self {
             role,
             send_enc,
@@ -215,6 +269,8 @@ impl Endpoint {
             recv_auth,
             synced: AtomicBool::new(false),
             restores_at_sync: AtomicU64::new(0),
+            catch_up,
+            caught_up: AtomicU64::new(0),
         })
     }
 
@@ -225,9 +281,11 @@ impl Endpoint {
         self.synced.load(Ordering::Acquire)
     }
 
+    /// A fresh sync response was applied: the gate opens and the catch-up budget is whole again.
     pub(crate) fn mark_synced(&self) {
         self.restores_at_sync
             .store(self.restores_counted(), Ordering::Release);
+        self.caught_up.store(0, Ordering::Release);
         self.synced.store(true, Ordering::Release);
     }
 
@@ -249,6 +307,20 @@ impl Endpoint {
             p.stats()?;
         }
         Ok(self.restores_counted() > 0)
+    }
+
+    /// The endpoint a handshake that was given up hands back. Unwitnessed pools cannot tell a
+    /// rollback under a live endpoint, so such an endpoint goes back through the start-up rule, as
+    /// a reopened one would; a witnessed one keeps its state, and a rollback still closes the gate.
+    fn given_back(self) -> Self {
+        if self
+            .pools()
+            .iter()
+            .any(|(_, p)| p.witness_lease().is_none())
+        {
+            self.synced.store(false, Ordering::Release);
+        }
+        self
     }
 
     fn require_synced(&self) -> Result<(), TransportError> {
@@ -370,40 +442,158 @@ fn spent_what_was_checked(spent: u64, checked: u64) -> Result<(), TransportError
     }
 }
 
-fn check_in_step(ep: &Endpoint, h: &Hello) -> Result<(), TransportError> {
-    let (a, e) = (consumed(&ep.recv_auth)?, consumed(&ep.recv_enc)?);
-    if a != h.auth_start {
+const AUTH_POOL: &str = "authentication pool";
+const ENC_POOL: &str = "encryption pool";
+
+/// Receive the peer's hello and follow it if it is ahead of this side
+/// (`docs/trust-fabric/design-catch-up.md`, section 2). Nothing changes unless the hello verifies
+/// against the slot it names and the gap is within the endpoint's bounds. Returns the session hash
+/// key and the pad of the slot spent, as [`hello_slot`] does, and the bytes burned to get there,
+/// `(encryption, authentication)`. The caller verifies again with the pad it was issued.
+fn follow_hello(
+    ep: &Endpoint,
+    h: &Hello,
+    msg: &[u8],
+) -> Result<(MacKey, Reservation, (u64, u64)), TransportError> {
+    let (a, e) = (h.auth_start, h.enc_start);
+    // 1 to 3. Reads no material.
+    let (ra, re) = check_offsets(ep, a, e)?;
+    // 4. Verify against the slot the hello names, spending nothing.
+    check_hello_at(ep, a, msg, &h.tag)?;
+    // 5. The bounds, now that the hello is known to come from the peer.
+    let (ga, ge) = (a - ra, e - re);
+    charge_catch_up(ep, ga, ge)?;
+    // 6. Burn forward. A crash from here on leaves the receive cursors between where they were
+    //    and the hello's offsets, never past the peer.
+    ep.recv_auth.burn_slots_to(a)?;
+    #[cfg(test)]
+    catch_up_crash::hit(catch_up_crash::Step::AuthBurned)?;
+    burn_to(&ep.recv_enc, ENC_POOL, e)?;
+    #[cfg(test)]
+    catch_up_crash::hit(catch_up_crash::Step::Burned)?;
+    // A second user of the pool may have moved it past the hello: records would then be read
+    // with the wrong pad.
+    let now = consumed(&ep.recv_enc)?;
+    if now != e {
         return Err(TransportError::OutOfStep {
-            what: "authentication pool",
-            ours: a,
-            theirs: h.auth_start,
+            what: ENC_POOL,
+            ours: now,
+            theirs: e,
         });
     }
-    if e != h.enc_start {
-        return Err(TransportError::OutOfStep {
-            what: "encryption pool",
-            ours: e,
-            theirs: h.enc_start,
-        });
+    // 7. Spend the slot that was checked.
+    let (spent, key, pad) = hello_slot(&ep.recv_auth)?;
+    spent_what_was_checked(spent, a)?;
+    #[cfg(test)]
+    catch_up_crash::hit(catch_up_crash::Step::Spent)?;
+    Ok((key, pad, (ge, ga)))
+}
+
+/// Steps 1 to 3 of following a hello naming offsets `(a, e)`: on the boundaries an honest sender
+/// always uses, not behind this side, and within the material it holds. Reads no material. Returns
+/// this side's cursors `(authentication, encryption)`.
+fn check_offsets(ep: &Endpoint, a: u64, e: u64) -> Result<(u64, u64), TransportError> {
+    // 1. An offset inside a slot would give a byte another role.
+    if !a.is_multiple_of(AUTH_SLOT_LEN as u64) || !e.is_multiple_of(WORD_LEN as u64) {
+        return Err(TransportError::Malformed);
+    }
+    // 2. Behind: a replay, or a peer that was restored. That material is spent here already.
+    let (auth, enc) = (ep.recv_auth.stats()?, ep.recv_enc.stats()?);
+    let (ra, re) = (auth.consumed, enc.consumed);
+    for (what, ours, theirs) in [(AUTH_POOL, ra, a), (ENC_POOL, re, e)] {
+        if theirs < ours {
+            return Err(TransportError::OutOfStep { what, ours, theirs });
+        }
+    }
+    // 3. Beyond the material this side holds. In step with no slot left, it is plain exhaustion.
+    if a.checked_add(AUTH_SLOT_LEN as u64)
+        .is_none_or(|end| end > auth.capacity)
+    {
+        if a == ra {
+            return Err(EntropyError::Exhausted {
+                remaining: auth.remaining,
+                requested: AUTH_SLOT_LEN,
+            }
+            .into());
+        }
+        return Err(TransportError::ResyncExceedsPool { pool: AUTH_POOL });
+    }
+    if e > enc.capacity {
+        return Err(TransportError::ResyncExceedsPool { pool: ENC_POOL });
+    }
+    Ok((ra, re))
+}
+
+/// Step 5: refuse a gap over `max_step` in either pool, then charge both gaps to the budget, or
+/// refuse if they do not fit in what is left of it.
+fn charge_catch_up(ep: &Endpoint, ga: u64, ge: u64) -> Result<(), TransportError> {
+    let max = ep.catch_up.max_step;
+    for (pool, gap) in [(AUTH_POOL, ga), (ENC_POOL, ge)] {
+        if gap > max {
+            return Err(TransportError::CatchUpExceedsPolicy { pool, gap, max });
+        }
+    }
+    let gap = ga.saturating_add(ge);
+    if gap == 0 {
+        return Ok(());
+    }
+    let budget = ep.catch_up.budget;
+    ep.caught_up
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
+            spent.checked_add(gap).filter(|&total| total <= budget)
+        })
+        .map(|_| ())
+        .map_err(|spent| TransportError::CatchUpBudget {
+            gap,
+            left: budget.saturating_sub(spent),
+        })
+}
+
+/// Move an unslotted pool's cursor forward to `target`, spending what lies between without using
+/// it. A region already erased counts as burned. Does nothing if the cursor is there or past it.
+pub(crate) fn burn_to(pool: &Pool, name: &'static str, target: u64) -> Result<(), TransportError> {
+    let mut left = target.saturating_sub(consumed(pool)?);
+    // A gap too small to reserve can only be bridged at the end of a pool, where the rest is
+    // discarded. Anywhere else discarding would burn past the target.
+    if (1..MIN_RESERVATION as u64).contains(&left) {
+        if target != pool.stats()?.capacity {
+            return Err(TransportError::Misaligned {
+                pool: name,
+                gap: left,
+            });
+        }
+        pool.discard_rest()?;
+        return Ok(());
+    }
+    while left > 0 {
+        let mut chunk = left.min(MAX_RESERVATION as u64);
+        if (1..MIN_RESERVATION as u64).contains(&(left - chunk)) {
+            chunk -= MIN_RESERVATION as u64;
+        }
+        match pool.reserve(chunk as usize) {
+            Ok(_) | Err(EntropyError::Burned) => {}
+            Err(e) => return Err(e.into()),
+        }
+        left -= chunk;
     }
     Ok(())
 }
 
-/// Check a hello against the peer's slot **before** spending it, so a message that does not
-/// verify costs this side nothing and cannot move it past its peer. Returns the slot's offset; the
-/// caller then spends that slot and verifies again on what it was actually issued.
-fn check_hello_unspent(ep: &Endpoint, msg: &[u8], tag: &Tag) -> Result<u64, TransportError> {
-    let (at, bytes) = peek_next_slot(&ep.recv_auth)?;
+/// Check a hello against the slot at `at` **before** spending it, so a message that does not
+/// verify costs this side nothing and cannot move it past its peer. The caller then spends that
+/// slot and verifies again on what it was actually issued.
+fn check_hello_at(ep: &Endpoint, at: u64, msg: &[u8], tag: &Tag) -> Result<(), TransportError> {
+    let bytes = ep.recv_auth.peek_slot(at)?;
     let mut material = Zeroizing::new([0u8; ONE_TIME_MATERIAL_LEN]);
     material.copy_from_slice(&bytes);
     verify_one_time(&material, msg, tag).map_err(|_| TransportError::Authentication)?;
     #[cfg(test)]
     between_check_and_spend::run();
-    Ok(at)
+    Ok(())
 }
 
-/// As [`check_hello_unspent`], for a message under the session's hash key: only the pad half is
-/// used.
+/// As [`check_hello_at`], at this side's cursor, for a message under the session's hash key: only
+/// the pad half is used.
 fn check_unspent(
     ep: &Endpoint,
     recv: &mut Verifier,
@@ -449,6 +639,45 @@ pub(crate) mod between_check_and_spend {
         if let Some(f) = HOOK.with(|h| h.borrow_mut().take()) {
             f();
         }
+    }
+}
+
+/// Test hook: stops a catch-up at a chosen step, as a crash there would, by failing the call with
+/// [`TransportError::BadEndpoint`]`("injected crash")`. What was written to the pools stays.
+#[cfg(test)]
+pub(crate) mod catch_up_crash {
+    use std::cell::Cell;
+
+    use super::TransportError;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Step {
+        /// After the authentication pool was burned forward, before the encryption pool.
+        AuthBurned,
+        /// After both pools were burned forward, before the hello's slot is spent.
+        Burned,
+        /// After the hello's slot was spent, before the handshake goes on.
+        Spent,
+    }
+
+    thread_local! {
+        static AT: Cell<Option<Step>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(step: Step) {
+        AT.with(|a| a.set(Some(step)));
+    }
+
+    pub(crate) fn clear() {
+        AT.with(|a| a.set(None));
+    }
+
+    pub(super) fn hit(step: Step) -> Result<(), TransportError> {
+        if AT.with(|a| a.get()) == Some(step) {
+            AT.with(|a| a.set(None));
+            return Err(TransportError::BadEndpoint("injected crash"));
+        }
+        Ok(())
     }
 }
 
@@ -499,10 +728,23 @@ impl Initiator {
         ))
     }
 
-    /// Verify the responder's hello and produce the finished message and the session.
+    /// Give up waiting for the responder's hello and take the pools back. The hello already sent
+    /// stays spent; the responder follows past it at the next handshake. The session key is
+    /// dropped and zeroized. The endpoint stays synced only if all four pools are witnessed;
+    /// otherwise it must resync first, as a reopened one would.
+    #[must_use]
+    pub fn abandon(self) -> Endpoint {
+        self.ep.given_back()
+    }
+
+    /// Verify the responder's hello and produce the finished message and the session. A hello
+    /// that is ahead of this side's receive pools is followed within the endpoint's [`CatchUp`]
+    /// bounds, after it has verified.
     ///
     /// # Errors
-    /// Any authentication, downgrade, malformed or out-of-step condition ends the attempt.
+    /// [`TransportError::NotSynced`] if the pools were found rolled back since [`Initiator::start`].
+    /// Any authentication, downgrade, malformed, out-of-step or catch-up condition ends the
+    /// attempt.
     pub fn finish(self, responder_hello: &[u8]) -> Result<(Session, Vec<u8>), TransportError> {
         let Self {
             ep,
@@ -510,15 +752,14 @@ impl Initiator {
             send_key,
             hello,
         } = self;
+        // Pools found rolled back since `start` close the gate before anything more is spent.
+        ep.require_synced()?;
         let r = parse_hello(responder_hello, Role::Responder)?;
         if r.sid != sid {
             return Err(TransportError::WrongSession);
         }
-        check_in_step(&ep, &r)?;
         let msg = tagged(DOM_HELLO, &[&responder_hello[..HELLO_BODY], &hello]);
-        let checked = check_hello_unspent(&ep, &msg, &r.tag)?;
-        let (spent, recv_key, pad) = hello_slot(&ep.recv_auth)?;
-        spent_what_was_checked(spent, checked)?;
+        let (recv_key, pad, caught_up) = follow_hello(&ep, &r, &msg)?;
         let mut recv = Verifier::new(recv_key, 1);
         recv.verify(&msg, &r.tag, pad)
             .map_err(|_| TransportError::Authentication)?;
@@ -529,7 +770,7 @@ impl Initiator {
             pad_slot(&ep.send_auth)?,
         )?;
         fin.extend_from_slice(&t.to_bytes());
-        Ok((Session::new(ep, sid, send_key, recv), fin))
+        Ok((Session::new(ep, sid, send_key, recv, caught_up), fin))
     }
 }
 
@@ -541,6 +782,7 @@ pub struct Responder {
     recv: Verifier,
     hello_i: Vec<u8>,
     hello_r: Vec<u8>,
+    caught_up: (u64, u64),
 }
 
 impl core::fmt::Debug for Responder {
@@ -554,19 +796,17 @@ impl Responder {
     ///
     /// # Errors
     /// [`TransportError::NotSynced`] as for [`Initiator::start`]. Any authentication, downgrade,
-    /// malformed or out-of-step condition ends the attempt. Pool cursors are compared **before**
-    /// any material is consumed.
+    /// malformed, out-of-step or catch-up condition ends the attempt. Nothing is consumed unless
+    /// the hello verifies; a hello that is ahead of this side's receive pools is then followed
+    /// within the endpoint's [`CatchUp`] bounds.
     pub fn accept(ep: Endpoint, initiator_hello: &[u8]) -> Result<(Self, Vec<u8>), TransportError> {
         if ep.role != Role::Responder {
             return Err(TransportError::BadEndpoint("not a responder endpoint"));
         }
         ep.require_synced()?;
         let i = parse_hello(initiator_hello, Role::Initiator)?;
-        check_in_step(&ep, &i)?;
         let msg = tagged(DOM_HELLO, &[&initiator_hello[..HELLO_BODY]]);
-        let checked = check_hello_unspent(&ep, &msg, &i.tag)?;
-        let (spent, recv_key, pad) = hello_slot(&ep.recv_auth)?;
-        spent_what_was_checked(spent, checked)?;
+        let (recv_key, pad, caught_up) = follow_hello(&ep, &i, &msg)?;
         let mut recv = Verifier::new(recv_key, 1);
         recv.verify(&msg, &i.tag, pad)
             .map_err(|_| TransportError::Authentication)?;
@@ -584,9 +824,19 @@ impl Responder {
                 recv,
                 hello_i: initiator_hello.to_vec(),
                 hello_r: hello_r.clone(),
+                caught_up,
             },
             hello_r,
         ))
+    }
+
+    /// Give up waiting for the finished message and take the pools back. What was spent stays
+    /// spent; the initiator follows past this side's hello at the next handshake. The session keys
+    /// are dropped and zeroized. The endpoint stays synced only if all four pools are witnessed;
+    /// otherwise it must resync first, as a reopened one would.
+    #[must_use]
+    pub fn abandon(self) -> Endpoint {
+        self.ep.given_back()
     }
 
     /// Verify the initiator's finished message and open the session.
@@ -601,6 +851,7 @@ impl Responder {
             mut recv,
             hello_i,
             hello_r,
+            caught_up,
         } = self;
         if finished.len() != FINISHED_LEN || finished[0] != b'F' || finished[1] != VERSION {
             return Err(TransportError::Malformed);
@@ -617,7 +868,7 @@ impl Responder {
         spent_what_was_checked(pad.offset(), checked + TAG_LEN as u64)?;
         recv.verify(&msg, &tag, pad)
             .map_err(|_| TransportError::Authentication)?;
-        Ok(Session::new(ep, sid, send_key, recv))
+        Ok(Session::new(ep, sid, send_key, recv, caught_up))
     }
 }
 
@@ -647,6 +898,7 @@ pub struct Session {
     sent_close: bool,
     recv_closed: bool,
     state: State,
+    caught_up: (u64, u64),
 }
 
 impl core::fmt::Debug for Session {
@@ -663,7 +915,13 @@ impl core::fmt::Debug for Session {
 }
 
 impl Session {
-    fn new(ep: Endpoint, sid: [u8; 16], send_key: MacKey, recv: Verifier) -> Self {
+    fn new(
+        ep: Endpoint,
+        sid: [u8; 16],
+        send_key: MacKey,
+        recv: Verifier,
+        caught_up: (u64, u64),
+    ) -> Self {
         Self {
             ep,
             sid,
@@ -674,7 +932,15 @@ impl Session {
             sent_close: false,
             recv_closed: false,
             state: State::Open,
+            caught_up,
         }
+    }
+
+    /// Bytes this side burned to follow the peer's hello when the session was set up:
+    /// `(encryption, authentication)`. Anything but zero means messages were lost before.
+    #[must_use]
+    pub fn caught_up(&self) -> (u64, u64) {
+        self.caught_up
     }
 
     /// Give the pools back (for [`Endpoint::resync`] or a new session). The session's keys are
@@ -880,6 +1146,8 @@ fn frame_contents(frame: &[u8]) -> Result<(u8, usize), TransportError> {
     Ok((kind, len))
 }
 
+#[cfg(test)]
+mod catch_up_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]

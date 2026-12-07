@@ -73,12 +73,13 @@ fn a_lost_record_is_healed_by_burning_the_receiver_forward() {
     drop((a, b));
     let (ci, cr) = all_cursors(&rig);
     assert!(!in_step(ci, cr));
+    // A responder that follows nothing refuses the hello that is ahead.
     assert!(matches!(
         Responder::accept(
             rig.ep(Role::Responder),
             &Initiator::start(rig.ep(Role::Initiator)).unwrap().1
         ),
-        Err(TransportError::OutOfStep { .. })
+        Err(TransportError::CatchUpExceedsPolicy { .. })
     ));
     // Resync: the leader burns nothing in its send pool, the lagging receiver burns what it never read.
     let (ei, er) = (rig.ep(Role::Initiator), rig.ep(Role::Responder));

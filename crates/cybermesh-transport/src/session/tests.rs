@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use cybermesh_entropy::{PoolId, Provenance};
+use cybermesh_entropy::{FileWitness, PoolId, Provenance, Witnessing};
 use proptest::prelude::*;
 use std::path::Path;
 
@@ -25,11 +25,25 @@ pub(crate) const IR_AUTH: u8 = 2;
 pub(crate) const RI_ENC: u8 = 3;
 pub(crate) const RI_AUTH: u8 = 4;
 
-fn make(dir: &Path, tag: u8, enc: usize, auth: usize, prov: Provenance) -> Pool {
+fn make(
+    dir: &Path,
+    witness: Option<&Path>,
+    tag: u8,
+    (enc, auth): (usize, usize),
+    prov: Provenance,
+) -> Pool {
     let (purpose, n) = if tag == IR_ENC || tag == RI_ENC {
         (Purpose::Encryption, enc)
     } else {
         (Purpose::SlottedAuthentication, auth)
+    };
+    let w = witness.map(|w| FileWitness::open(w).unwrap());
+    let witnessing = match &w {
+        Some(w) => Witnessing::Witnessed {
+            witness: w,
+            lease: 1,
+        },
+        None => Witnessing::Unwitnessed,
     };
     Pool::create(
         dir,
@@ -37,35 +51,72 @@ fn make(dir: &Path, tag: u8, enc: usize, auth: usize, prov: Provenance) -> Pool 
         purpose,
         prov,
         &fixture(tag, n),
-        cybermesh_entropy::Witnessing::Unwitnessed,
+        witnessing,
     )
     .unwrap()
 }
 
 pub(crate) fn open(dir: &Path, tag: u8) -> Pool {
-    Pool::open(
-        dir,
-        PoolId([tag; 16]),
-        cybermesh_entropy::Witnessing::Unwitnessed,
-    )
-    .unwrap()
+    open_in(dir, None, tag)
 }
 
-/// Two parties, each with its own directory holding identical copies of the four pools.
+/// Open a pool, through its witness if it has one (with a lease of 1).
+pub(crate) fn open_in(dir: &Path, witness: Option<&Path>, tag: u8) -> Pool {
+    let w = witness.map(|w| FileWitness::open(w).unwrap());
+    let witnessing = match &w {
+        Some(w) => Witnessing::Witnessed {
+            witness: w,
+            lease: 1,
+        },
+        None => Witnessing::Unwitnessed,
+    };
+    Pool::open(dir, PoolId([tag; 16]), witnessing).unwrap()
+}
+
+/// Two parties, each with its own directory holding identical copies of the four pools, and for
+/// witnessed pools a witness directory each.
 pub(crate) struct Rig {
     pub(crate) di: tempfile::TempDir,
     pub(crate) dr: tempfile::TempDir,
+    pub(crate) wi: Option<tempfile::TempDir>,
+    pub(crate) wr: Option<tempfile::TempDir>,
 }
 
 impl Rig {
     pub(crate) fn new(enc: usize, auth: usize) -> Self {
-        let (di, dr) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for d in [&di, &dr] {
+        Self::build(enc, auth, false)
+    }
+    /// The same with every pool witnessed, with a lease of 1.
+    pub(crate) fn witnessed(enc: usize, auth: usize) -> Self {
+        Self::build(enc, auth, true)
+    }
+    fn build(enc: usize, auth: usize, witnessed: bool) -> Self {
+        let dir = || tempfile::tempdir().unwrap();
+        let rig = Self {
+            di: dir(),
+            dr: dir(),
+            wi: witnessed.then(dir),
+            wr: witnessed.then(dir),
+        };
+        for side in [Role::Initiator, Role::Responder] {
+            let (d, w) = rig.dirs(side);
             for t in [IR_ENC, IR_AUTH, RI_ENC, RI_AUTH] {
-                make(d.path(), t, enc, auth, Provenance::ProvisionedShared);
+                make(d, w, t, (enc, auth), Provenance::ProvisionedShared);
             }
         }
-        Self { di, dr }
+        rig
+    }
+    /// One side's pool directory and witness directory.
+    pub(crate) fn dirs(&self, side: Role) -> (&Path, Option<&Path>) {
+        match side {
+            Role::Initiator => (self.di.path(), self.wi.as_ref().map(|w| w.path())),
+            Role::Responder => (self.dr.path(), self.wr.as_ref().map(|w| w.path())),
+        }
+    }
+    /// One side's copy of a pool, opened as that side opens it.
+    pub(crate) fn pool(&self, side: Role, tag: u8) -> Pool {
+        let (d, w) = self.dirs(side);
+        open_in(d, w, tag)
     }
     /// An endpoint as if its owner had already applied a fresh sync response: the gate on
     /// handshakes is open. Most tests are about what happens after that.
@@ -76,19 +127,30 @@ impl Rig {
     }
     /// An endpoint exactly as opening the pools gives it: unsynced.
     pub(crate) fn cold(&self, role: Role) -> Endpoint {
-        let (d, se, sa, re, ra) = match role {
-            Role::Initiator => (&self.di, IR_ENC, IR_AUTH, RI_ENC, RI_AUTH),
-            Role::Responder => (&self.dr, RI_ENC, RI_AUTH, IR_ENC, IR_AUTH),
+        self.cold_with(role, CatchUp::NONE)
+    }
+    /// As [`Rig::ep`], following a peer that is ahead within `catch_up`.
+    pub(crate) fn ep_with(&self, role: Role, catch_up: CatchUp) -> Endpoint {
+        let ep = self.cold_with(role, catch_up);
+        ep.mark_synced();
+        ep
+    }
+    /// As [`Rig::cold`], following a peer that is ahead within `catch_up`.
+    pub(crate) fn cold_with(&self, role: Role, catch_up: CatchUp) -> Endpoint {
+        self.endpoint(role, catch_up).unwrap()
+    }
+    /// As [`Rig::cold_with`], returning what `Endpoint::new` returned.
+    pub(crate) fn endpoint(
+        &self,
+        role: Role,
+        catch_up: CatchUp,
+    ) -> Result<Endpoint, TransportError> {
+        let (se, sa, re, ra) = match role {
+            Role::Initiator => (IR_ENC, IR_AUTH, RI_ENC, RI_AUTH),
+            Role::Responder => (RI_ENC, RI_AUTH, IR_ENC, IR_AUTH),
         };
-        Endpoint::new(
-            IT,
-            role,
-            open(d.path(), se),
-            open(d.path(), sa),
-            open(d.path(), re),
-            open(d.path(), ra),
-        )
-        .unwrap()
+        let p = |t| self.pool(role, t);
+        Endpoint::new(IT, role, p(se), p(sa), p(re), p(ra), catch_up)
     }
     pub(crate) fn connect(&self) -> (Session, Session) {
         let (ini, hello) = Initiator::start(self.ep(Role::Initiator)).unwrap();
@@ -373,7 +435,8 @@ fn the_handshake_refuses_downgrades_forgeries_and_out_of_step_pools() {
         match (name, e) {
             ("tag", TransportError::Authentication)
             | ("session id", TransportError::WrongSession)
-            | ("cursor", TransportError::OutOfStep { .. }) => {}
+            // A cursor beyond the pool is refused before any material is read.
+            | ("cursor", TransportError::ResyncExceedsPool { .. }) => {}
             (n, e) => panic!("{n}: {e}"),
         }
     }
@@ -448,27 +511,27 @@ fn only_the_information_theoretic_profile_and_suitable_pools_are_accepted() {
     for p in [SecurityProfile::Standard, SecurityProfile::PostQuantum] {
         let (a, b, c, d) = pools(Role::Initiator);
         assert!(
-            matches!(Endpoint::new(p, Role::Initiator, a, b, c, d), Err(TransportError::ProfileUnsupported(q)) if q == p)
+            matches!(Endpoint::new(p, Role::Initiator, a, b, c, d, CatchUp::NONE), Err(TransportError::ProfileUnsupported(q)) if q == p)
         );
     }
     // Swapped purposes.
     let (se, sa, re, ra) = pools(Role::Initiator);
     assert!(matches!(
-        Endpoint::new(IT, Role::Initiator, sa, se, re, ra),
+        Endpoint::new(IT, Role::Initiator, sa, se, re, ra, CatchUp::NONE),
         Err(TransportError::BadEndpoint(_))
     ));
     // The same pool twice.
     let (se, sa, _re, ra) = pools(Role::Initiator);
     let dup = open(rig.di.path(), IR_ENC);
     assert!(matches!(
-        Endpoint::new(IT, Role::Initiator, se, sa, dup, ra),
+        Endpoint::new(IT, Role::Initiator, se, sa, dup, ra, CatchUp::NONE),
         Err(TransportError::BadEndpoint(_))
     ));
     // Local randomness is not shared secret material.
     let d = tempfile::tempdir().unwrap();
     let local: Vec<Pool> = [IR_ENC, IR_AUTH, RI_ENC, RI_AUTH]
         .iter()
-        .map(|&t| make(d.path(), t, 64, 64, Provenance::LocalSecret))
+        .map(|&t| make(d.path(), None, t, (64, 64), Provenance::LocalSecret))
         .collect();
     let mut it = local.into_iter();
     let (a, b, c, e) = (
@@ -478,7 +541,7 @@ fn only_the_information_theoretic_profile_and_suitable_pools_are_accepted() {
         it.next().unwrap(),
     );
     assert!(matches!(
-        Endpoint::new(IT, Role::Initiator, a, b, c, e),
+        Endpoint::new(IT, Role::Initiator, a, b, c, e, CatchUp::NONE),
         Err(TransportError::BadEndpoint(_))
     ));
     // Roles are checked.

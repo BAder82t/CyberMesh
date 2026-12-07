@@ -76,6 +76,7 @@ fn an_authentication_pool_without_slots_is_refused() {
         plain().unwrap(),
         open(rig.di.path(), super::tests::RI_ENC),
         open(rig.di.path(), RI_AUTH),
+        CatchUp::NONE,
     );
     assert!(matches!(r, Err(TransportError::BadEndpoint(_))), "{r:?}");
 }

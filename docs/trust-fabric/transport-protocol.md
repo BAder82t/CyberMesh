@@ -45,12 +45,15 @@ used. The encryption stream is one pad per record, as long as its frame. Tags ar
 Initiator: start -> [send Hello] -> finish(Responder Hello) -> [send Finished] -> Session
 Responder: accept(Initiator Hello) -> [send Hello] -> finish(Finished) -> Session
 Session:   Open -- any failure --> Terminated        close() / peer close: per direction
+Initiator, Responder: abandon() -> Endpoint          no answer came: the pools back, still synced
 ```
 
 1. `I -> R: Hello`, tagged over its header. `auth_start` and `enc_start` are I's pool cursors.
-2. R compares those cursors with its own copies **before consuming anything** (`OutOfStep` on
-   mismatch), verifies the tag, then `R -> I: Hello`, tagged over R's header **and I's complete
-   hello**.
+2. R checks those cursors against its own copies **before reading any material**: cursors behind
+   its own (`OutOfStep`: a replay, or a restored peer), off a slot or word boundary (`Malformed`) or
+   beyond its material (`ResyncExceedsPool`) are refused. It verifies the tag against the slot I's
+   cursor names, without spending it, and if I is ahead it follows I within its catch-up bounds
+   (next sections). Then `R -> I: Hello`, tagged over R's header **and I's complete hello**.
 3. I checks R's cursors the same way, verifies R's hello, then `I -> R: Finished`, tagged over
    **both complete hellos**. R verifies it.
 
@@ -92,13 +95,52 @@ before anything is spent. The record and handshake version is 3.
   `design-replenish.md`) and continue. If a pool fails between the two reservations, the session
   ends because the pair would be desynchronised.
 * **Crash.** Session state (sequence numbers, keys in memory) is lost. The pools survive and
-  are never reissued. A new handshake works only if both sides' cursors still agree.
+  are never reissued. A restarted endpoint resyncs before its next handshake (the start-up rule).
+
+## Catching up from the hello
+
+A lost record, a lost handshake message, or a sync response the peer never applied leaves the
+**sender** ahead of the receiver's copy of its pools, never behind (verify before consuming). The
+sender's hello names its cursors inside authenticated bytes, so the receiver follows it
+(`design-catch-up.md`): once the hello has verified against the slot it names, the receiver burns its
+copies of the sender's two pools forward to those cursors and spends the hello's slot. Both hellos are
+followed, so one handshake heals both directions. Records are not: a lost record still ends the
+session.
+
+Following needs all four pools **witnessed**; `Endpoint::new` refuses bounds that can follow anything
+otherwise. A receiver cannot tell a loss on the wire from a rollback of its own pools: an unwitnessed
+one rolled back under a live endpoint would follow the next hello and answer with send material it has
+already used. A witnessed pool notices such a rollback and closes the gate first (`NotSynced`), also at
+the initiator's `finish`. Unwitnessed endpoints follow nothing and resync after every loss.
+
+Two bounds, given to `Endpoint::new` as `CatchUp { max_step, budget }`, limit what hellos can make a
+party burn: `max_step` per pool and per hello (`CatchUpExceedsPolicy`), and `budget` in total over
+both receive pools since the last applied sync response (`CatchUpBudget`). `CatchUp::NONE` follows
+nothing. Both refusals come after verification, so they report where the genuine peer is. A refusal
+fails the handshake, and the endpoint is then reopened and resynced. `Session::caught_up` reports
+what a handshake burned.
+
+`Initiator::abandon` and `Responder::abandon` give the pools back when no answer comes, still synced
+if all four pools are witnessed, so that a lost hello or finished message is followed at the next
+attempt instead of costing a reopen and a resync. An unwitnessed endpoint comes back unsynced and
+resyncs first, as a reopened one would. A handshake that **fails** still drops the endpoint.
+
+A hello that was never delivered can be delivered late, or replayed, once: the responder follows it
+onto material the initiator has already spent and spends one slot on its own hello, which the
+initiator follows next time. No session opens without the finished message. A hello that was
+delivered is behind and refused before anything is read. No message format or version changes.
+
+Tested (`session/catch_up_tests.rs`): each kind of loss in each direction, forged hellos aimed ahead
+of the receiver at many offsets, replays of hellos delivered and never delivered, both bounds and the
+budget made whole by a sync response, the boundary and range checks, a crash at each step of a
+catch-up, a second user of the pool between check and spend, giving up a handshake, rollbacks under a
+live endpoint, and a randomised run over a channel that loses and forges handshake messages and
+records and replays hellos.
 
 ## Resynchronisation
 
-A lost record, or a crash with undelivered records in flight, leaves one party's cursor ahead of
-the other's copy of the same pool; the next handshake reports `OutOfStep` and consumes nothing.
-Resynchronisation is a **request and a response**. The party that wants to resync calls
+Resynchronisation is needed at every start (the start-up rule, below) and when a peer is further
+ahead than the catch-up bounds allow. It is a **request and a response**. The party that wants to resync calls
 `Endpoint::sync_request` (a fresh random nonce, no pool material spent) and sends the request; the
 peer answers with `Endpoint::sync_response`; the requester passes the response and its `SyncRequest`
 to `Endpoint::resync`, which, for each of the four pools, **burns forward to the larger of the two
@@ -107,8 +149,8 @@ a new handshake works. A session, even a terminated one, returns its pools with
 `Session::into_endpoint`.
 
 ```text
-Request   'Q' ver 4 role nonce[16]                                       (19 bytes)
-Response  'S' ver 4 role nonce[16] cursors[4 x 8] tag[16]                (67 bytes)
+Request   'Q' ver 5 role nonce[16]                                       (19 bytes)
+Response  'S' ver 5 role nonce[16] cursors[4 x 8] tag[16]                (67 bytes)
 ```
 
 **The response is authenticated.** One whose authentication cursors are not slot boundaries, or whose
@@ -151,7 +193,9 @@ answering reuses at most an authentication slot the in-step peer has already spe
 therefore runs one request and response before the first hello, in both directions. The flag is in
 memory only (a restart or restore clears it), the endpoint a `Session` hands back stays synced, and
 the code was tested against the rule, not re-modelled. An endpoint kept in memory across a rollback of
-its disk keeps its flag, and nothing stops a caller using the pools without an `Endpoint`.
+its disk keeps its flag if its pools are unwitnessed (witnessed pools notice the rollback and close
+the gate), which is why only witnessed endpoints follow hellos and stay synced when a handshake is
+given up. Nothing stops a caller using the pools without an `Endpoint`.
 
 **What it does not fix** (with unwitnessed pools). A message of the restored party's that was lost or in flight at the restore:
 its slot was used and seen on the wire, but the peer never accepted it, so the restored party reuses
@@ -166,8 +210,9 @@ witness was not rolled back too. Receive pools must use a lease of 1. After a re
 `max_burn` has to allow about one lease. No message format changes.
 
 **A forged request costs the responder 32 authentication bytes** and leaves the pair
-out of step until a resync; this is pinned by a test as a known cost and is in line with availability not
-being protected.
+out of step until the peer follows the responder's next hello, or a resync; a flood of them also
+spends the peer's catch-up budget. This is pinned by a test as a known cost and is in line with
+availability not being protected.
 
 Tested: a lost record, losses in both directions and a crash with records in flight, a session
 terminated by tampering, an in-step exchange that burns nothing, replays and stale responses,
@@ -185,9 +230,10 @@ the request-role check, or the marking of a used request each fail a test.
   future traffic until they are replaced.
 * **Availability is not protected.** An active attacker can end any session by injecting or
   altering one record.
-* **Resynchronisation is manual and burns material** (previous section). It is authenticated
-  but not automatic; it needs a quiescent pair, and after a restore the order of the two
-  messages matters.
+* **Recovery burns material.** Following a hello is automatic within the catch-up bounds;
+  resynchronisation, needed at every start and beyond the bounds, is manual, needs a quiescent pair,
+  and after a restore the order of the two messages matters. Two users of one pool set still
+  desynchronise each other (`design-peer-sync.md`, section 5).
 * **Cost.** One secret byte per plaintext byte plus 5, rounded up to a multiple of 8 (at least 8 per
   record), plus a 32-byte authentication slot per record, and 64 / 32 authentication bytes per handshake. Throughput is bounded by
   provisioning.

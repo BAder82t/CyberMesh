@@ -38,8 +38,10 @@
 //! # What it does not do
 //!
 //! Fail-closed means availability is not protected: an active network attacker can end any
-//! session. Sessions are strictly in-order over a reliable byte transport; a lost record
-//! desynchronises the pools; [`Endpoint::resync`] brings them back by burning forward. The
+//! session. Sessions are strictly in-order over a reliable byte transport; a lost record ends the
+//! session and leaves the sender ahead, and the next handshake follows the sender's hello within
+//! the bounds given in [`CatchUp`]. [`Endpoint::resync`] burns forward at every start and beyond
+//! those bounds. The
 //! number of bytes sent is limited by the pool size: confidentiality costs as many secret bytes
 //! as plaintext bytes, plus a 32-byte authentication slot per record.
 
@@ -52,5 +54,5 @@ mod session;
 pub use profile::SecurityProfile;
 pub use resync::{Cursors, NONCE_LEN, REQUEST_LEN, ResyncReport, SYNC_LEN, SyncRequest};
 pub use session::{
-    Endpoint, Initiator, MAX_RECORD_DATA, Opened, Responder, Role, Session, TransportError,
+    CatchUp, Endpoint, Initiator, MAX_RECORD_DATA, Opened, Responder, Role, Session, TransportError,
 };
