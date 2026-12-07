@@ -38,9 +38,13 @@ construction: for any two different messages of up to 3 blocks and **every** dif
 4 of 256 keys produce it. Removing the length block makes that test and the padding-ambiguity test
 fail. The step from an almost-XOR-universal hash masked by a fresh one-time pad to an
 unconditionally secure MAC, with the hash key **reused** across messages, is credited to Wegman and
-Carter (1981), **whose text could not be read** for this review; Stinson's Theorem 3.2 covers the
-different, strongly-universal case. The argument above is ours and has had no independent
-review.
+Carter (1981), **whose text could not be read** for this review. Portmann (2014, Theorem 6 and
+Corollary 7, read in full text) proves it in a composable framework: `n` messages tagged under one hash
+key from an `ε`-almost-XOR-universal family, each tag masked by a fresh pad, are `nε`-secure, in a
+completely asynchronous network when the key is destroyed afterwards, with each message checked once
+against its own pad (`security-statement.md`). Stinson's Theorem 3.2 covers the different,
+strongly-universal case. The argument above, that this hash is almost-XOR-universal, was written for
+this repository and has had no independent review.
 
 **Several attempts against one unspent pad.** Checking before spending lets more than one forgery
 attempt meet the same key and pad. The bound does not change: until some attempt is accepted every
@@ -49,7 +53,8 @@ and the union bound over `q` of them is again `q (n+1) / 2^128`, **where each po
 role**. `q` counts every failed check over the life of the material. The transport does not cap or
 total it: a failure ends the handshake attempt or the session, but a forged sync response can be
 retried against one request. The claim rests on `q (n+1) / 2^128` staying negligible for any number
-of attempts that can be delivered. This argument has had no independent review.
+of attempts that can be delivered. This is the case Portmann's theorem does not cover, because there
+each pad meets one check (`security-statement.md`, P4). This argument has had no independent review.
 
 **One role for every position.** A receiver that checks before spending, and one that has fallen
 behind or is told an offset by a message it has not yet verified, reads material it did not choose.
