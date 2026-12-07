@@ -41,8 +41,8 @@ Tested (`cybermesh-transport`, `resync/tests.rs`):
   **But the restored party's first handshake attempt, made before it knew, already used the same
   authentication key and pad as the first handshake** (the hello's authentication offset is
   identical, pinned in that test). An observer who recorded both hello tags can solve for that
-  key and then forge a message for that one slot; by the structure of the MAC (a fresh pad per
-  slot) I expect later slots to be unaffected, but that is reasoning, not a tested result. An
+  key and then forge a message for that one slot. By the structure of the MAC (a fresh pad per
+  slot) later slots are expected to be unaffected, but that is reasoning, not a tested result. An
   earlier version of this register said "healed without reuse"; that was true of the encryption
   pad (which the test then checked) and not of the authentication pool.
 * **A restored side that sends its sync message first** is refused by the peer as stale and
@@ -59,7 +59,7 @@ Tested (`cybermesh-transport`, `resync/tests.rs`):
   response is refused (`SyncNotRequested`;
   `a_stale_genuine_response_is_refused_by_a_restored_side_which_then_heals_properly`). **Still
   open:** a message of the restored party's that was lost or in flight when it was restored is
-  reused and no exchange can tell it (needs durable local state); the "ask first" rule is now **enforced at the handshake**: an endpoint just opened refuses `Initiator::start` and `Responder::accept` (`NotSynced`) until it has applied a fresh response to its own request, so a restored party cannot make a hello from reused material before it has been burned forward. Answering is allowed while unsynced (the model shows a rule that lets nobody answer deadlocks, and that answering reuses at most an authentication slot the in-step peer has already spent; `formal-model.md`). The flag is in memory, the code was tested rather than re-modelled, and an endpoint kept alive across a disk rollback keeps it; nonce uniqueness is assumed.
+  reused and no exchange can tell it (needs durable local state); the "ask first" rule is now **enforced at the handshake**: an endpoint just opened refuses `Initiator::start` and `Responder::accept` (`NotSynced`) until it has applied a fresh response to its own request, so a restored party cannot make a hello from reused material before it has been burned forward. Answering is allowed while unsynced (the model shows a rule that lets nobody answer deadlocks, and that answering reuses at most an authentication slot the in-step peer has already spent; `formal-model.md`). The flag is in memory, the code was tested rather than re-modelled, and an endpoint kept alive across a disk rollback keeps it if its pools are unwitnessed (a witnessed pool notices the rollback and the gate closes, `design-catch-up.md`); nonce uniqueness is assumed.
 * **Both parties restored to the same moment: not detected.** Their cursors agree, the
   handshake succeeds, and the same plaintext meets the same pad, giving the same ciphertext
   (`restoring_both_parties_is_not_detected_and_reuses_the_pad`). With two different plaintexts
@@ -81,8 +81,9 @@ status of this issue.
 
 ## 2. Synchronisation between peers
 
-Partially mitigated, not resolved. Built: the handshake compares pool cursors before consuming
-anything (`OutOfStep`); `resync` burns both sides forward to the larger cursor (it cannot move
+Partially mitigated, not resolved. Built: the handshake checks pool cursors before consuming
+anything, refusing a peer that is behind (`OutOfStep`) and, on witnessed pools, following one that is
+ahead; `resync` burns both sides forward to the larger cursor (it cannot move
 backwards), bounded by pool size and a caller policy. A hello, finished message or record that does
 not verify spends nothing on the receiver, so a forged message no longer moves it past its peer
 (`cybermesh-transport`, `session/verify_first_tests.rs`). A receiver follows a hello that is ahead
@@ -105,8 +106,11 @@ so unwitnessed endpoints follow nothing. Not built or open:
 * **Resync is manual and needs a quiescent pair.** It is needed at every start and when a peer is
   further ahead than the catch-up bounds; there is no detection of when to run it, and the order of
   the two messages matters after a restore.
-* **No multiplexing.** Concurrent sessions over the same pools are not supported; an
-  ordering-aware allocation across sessions is not designed.
+* **No multiplexing within a set of pools.** Concurrent sessions run on separate **lanes**, each a
+  set of four pools, and an endpoint claims its pools so that a second endpoint over any of them
+  fails before anything is spent (`design-lanes.md`). Material cannot move between lanes, one lane
+  carries one session at a time, and an ordering-aware allocation of one pool across sessions is not
+  designed. A claim stops a second endpoint, not a second plain `Pool` handle.
 * **No agreement on what was lost.** A crash that loses sent-but-undelivered records is healed
   by burning, so material is spent without carrying data.
 * A peer that is wrong or malicious about its cursor is not distinguished from one that merely
@@ -129,7 +133,9 @@ them has had no outside review either.
 * **4. Provenance.** A pool created with `ProvisionedShared` is only as good as the operator's
   claim about how the bytes were made and delivered. The crate refuses `Pseudorandom` and
   `Public` declarations; it cannot tell a good source from a bad one.
-* **5. Erasure.** `Pool` overwrites consumed regions and syncs. Journaling file systems,
+* **5. Erasure.** `Pool` overwrites what it issues and what it burns, and syncs. A reservation
+  refused as `Burned` (its region already holds an erased word) leaves that region as it is: material
+  that was never issued, below the cursor. Journaling file systems,
   snapshots, flash wear levelling and backups can keep old copies. Pools are not encrypted at
   rest.
 * **6. Identity.** Approvals and shares are authenticated with pairwise MACs; there is no group
@@ -161,5 +167,5 @@ Swanson and Stinson. For #7, Kocher 1996 and Bernstein 2005.
 This is the list the review raised. The limits of each crate are in `limitations.md`,
 `authentication.md`, `transport-protocol.md`, `trust-policy.md`, `secure-routing.md` and
 `private-computation.md`. A first verified literature review is in `literature-review.md` (73 records; read its section 1 for what
-the verification levels do and do not show). The formal models and the paper have not been written, and no
+the verification levels do and do not show). A bounded TLA+ model of pool cursors and resynchronisation exists (`formal-model.md`); no model of the handshake and no paper have been written, and no
 benchmarks of the real protocol code exist yet (`simulation.md` covers the routing and budget model only).

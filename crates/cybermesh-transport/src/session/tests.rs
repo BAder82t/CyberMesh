@@ -113,6 +113,25 @@ impl Rig {
             Role::Responder => (self.dr.path(), self.wr.as_ref().map(|w| w.path())),
         }
     }
+    /// An endpoint's four recorded cursors, read without opening the pools, so that an endpoint
+    /// that holds them can stay open.
+    pub(crate) fn cursors(&self, role: Role) -> crate::Cursors {
+        let (se, sa, re, ra) = match role {
+            Role::Initiator => (IR_ENC, IR_AUTH, RI_ENC, RI_AUTH),
+            Role::Responder => (RI_ENC, RI_AUTH, IR_ENC, IR_AUTH),
+        };
+        let c = |t: u8| {
+            Pool::recorded_stats(self.dirs(role).0, PoolId([t; 16]))
+                .unwrap()
+                .consumed
+        };
+        crate::Cursors {
+            send_enc: c(se),
+            send_auth: c(sa),
+            recv_enc: c(re),
+            recv_auth: c(ra),
+        }
+    }
     /// One side's copy of a pool, opened as that side opens it.
     pub(crate) fn pool(&self, side: Role, tag: u8) -> Pool {
         let (d, w) = self.dirs(side);
@@ -338,16 +357,12 @@ fn a_record_whose_frame_is_not_whole_words_is_refused_before_anything_is_spent()
         bad[26..30].copy_from_slice(&frame.to_be_bytes());
         bad.extend_from_slice(&vec![0u8; frame as usize]);
         bad.extend_from_slice(&[0u8; TAG_LEN]);
-        let before = rig.ep(Role::Responder).cursors().unwrap();
+        let before = rig.cursors(Role::Responder);
         assert!(
             matches!(b.open(&bad), Err(TransportError::Malformed)),
             "frame {frame}"
         );
-        assert_eq!(
-            rig.ep(Role::Responder).cursors().unwrap(),
-            before,
-            "frame {frame}"
-        );
+        assert_eq!(rig.cursors(Role::Responder), before, "frame {frame}");
     }
 }
 

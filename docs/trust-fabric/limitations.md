@@ -20,8 +20,9 @@ handshake) are in [known-issues.md](known-issues.md).
   is computational randomness, fine for local generation, but it is not shared secret
   randomness between parties and not information-theoretic entropy. Treat sharing generated
   with it as perfectly secret only relative to the assumption that the OS source is uniform.
-* No authentication of shares or of the label (set id, epoch). An active attacker can alter
-  them; authentication needs a separate information-theoretic MAC layer (not built).
+* `cybermesh-sharing` alone authenticates neither shares nor their label (set id, epoch), so an
+  active attacker can alter them. `cybermesh-trust::shares` tags both for shares a dealer issued,
+  with an information-theoretic MAC; refreshed shares carry no tag.
 * Field arithmetic avoids secret-dependent branches, but the crate has had no timing review
   and the final comparisons are not constant time.
 * Zeroization on drop is best effort: the compiler, swap and core dumps are outside its reach.
@@ -29,9 +30,9 @@ handshake) are in [known-issues.md](known-issues.md).
   (CRYPTO 1995, Section 3.3). **Their full scheme is computational** (broadcast, signatures and
   encryption, Feldman or Pedersen VSS, erasure, `k < n/2` per period); only this step is
   information-theoretic, and only with perfectly secret delivery of the sub-shares. None of their
-  detection of wrong shares or recovery protocol is implemented (`literature-review.md`).
-* Proactive refresh (`zero_sharing`, `refresh_share`) re-randomises shares of the same secret and
-  steps the epoch; shares of different epochs never combine. It assumes **honest dealers**:
+  detection of wrong shares or recovery protocol is implemented (`literature-review.md`). It
+  re-randomises shares of the same secret and steps the epoch; shares of different epochs never
+  combine. It assumes **honest dealers**:
   a dealer that shares a non-zero polynomial silently changes the secret and every check still
   passes (a test demonstrates it). Catching that needs verifiable secret sharing, not built.
 * Refresh also assumes private authenticated channels for the deltas, that all holders add

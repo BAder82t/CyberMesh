@@ -29,10 +29,7 @@ fn exchange(a: &Endpoint, b: &Endpoint) -> (ResyncReport, ResyncReport) {
 }
 
 fn all_cursors(rig: &Rig) -> (Cursors, Cursors) {
-    (
-        rig.ep(Role::Initiator).cursors().unwrap(),
-        rig.ep(Role::Responder).cursors().unwrap(),
-    )
+    (rig.cursors(Role::Initiator), rig.cursors(Role::Responder))
 }
 
 /// Initiator and responder cursors describe the same four pools when the pair is in step.
@@ -453,11 +450,11 @@ fn malformed_sync_messages_are_refused() {
 #[test]
 fn burned_bytes_are_erased_on_disk_and_never_issued() {
     let rig = big();
-    let (mut a, _b) = connect_fresh(&rig).unwrap();
+    let (mut a, b) = connect_fresh(&rig).unwrap();
     for _ in 0..3 {
         let _ = a.seal(&[5u8; 100]).unwrap();
     }
-    drop(a);
+    drop((a, b));
     let (ei, er) = (rig.ep(Role::Initiator), rig.ep(Role::Responder));
     let from = er.cursors().unwrap().recv_enc;
     let to = ei.cursors().unwrap().send_enc;
@@ -465,8 +462,9 @@ fn burned_bytes_are_erased_on_disk_and_never_issued() {
     let pool = open(rig.dr.path(), IR_ENC);
     assert_eq!(pool.stats().unwrap().consumed, to);
     let path = rig.dr.path().join(format!("{}.pool", hex_id(IR_ENC)));
-    let raw = std::fs::read(path).unwrap();
-    let base = 26usize;
+    let raw = std::fs::read(&path).unwrap();
+    // The header is what the file holds beyond the pool's material.
+    let base = raw.len() - (1usize << 18);
     assert!(
         raw[base + from as usize..base + to as usize]
             .iter()
@@ -554,20 +552,16 @@ fn restoring_one_party_is_healed_when_the_restored_side_asks_first() {
     let first = a.seal(b"message sent before the restore").unwrap();
     b.open(&first).unwrap();
     drop((a, b));
-    let ahead = rig.ep(Role::Responder).cursors().unwrap();
+    let ahead = rig.cursors(Role::Responder);
 
     // The initiator's directory is restored from the earlier backup.
     copy_files(snap.path(), rig.di.path());
-    assert_eq!(
-        rig.ep(Role::Initiator).cursors().unwrap().send_enc,
-        0,
-        "rolled back"
-    );
+    assert_eq!(rig.cursors(Role::Initiator).send_enc, 0, "rolled back");
 
     // The restored side does not know it was restored, and tries a new handshake. The hello is
     // refused; but its tag is made from the **same authentication key and pad** as the first
     // hello (the same offset): the restore has already reused authentication material.
-    let (_i, hello2) = Initiator::start(rig.ep(Role::Initiator)).unwrap();
+    let (i2, hello2) = Initiator::start(rig.ep(Role::Initiator)).unwrap();
     assert_eq!(
         hello1[20..28],
         hello2[20..28],
@@ -579,7 +573,8 @@ fn restoring_one_party_is_healed_when_the_restored_side_asks_first() {
     ));
 
     // The restored side asks first; the responder's pools are ahead, so its answer uses fresh
-    // material.
+    // material. Its refused attempt is given up first, and its claim with it.
+    drop(i2);
     let (ei, er) = (rig.ep(Role::Initiator), rig.ep(Role::Responder));
     let report = ask(&ei, &er);
     assert!(!report.was_in_step());
@@ -660,7 +655,7 @@ fn a_stale_genuine_response_is_refused_by_a_restored_side_which_then_heals_prope
     b.open(&a.seal(b"sent before the restore").unwrap())
         .unwrap();
     drop((a, b));
-    let ahead = rig.ep(Role::Initiator).cursors().unwrap();
+    let ahead = rig.cursors(Role::Initiator);
     assert!(ahead.send_enc > 0 && ahead.send_auth > 0);
 
     // The initiator is restored (a new process: the old request is gone) and asks again.
@@ -733,17 +728,17 @@ fn a_cold_endpoint_cannot_start_or_accept_a_handshake_until_it_has_synced() {
     ));
     // A hello from a synced initiator is still refused by a cold responder, with nothing consumed.
     let (_i, hello) = Initiator::start(rig.ep(Role::Initiator)).unwrap();
-    let after_hello = rig.ep(Role::Initiator).cursors().unwrap();
+    let after_hello = rig.cursors(Role::Initiator);
     assert!(
         after_hello.send_auth > before.0.send_auth,
         "the hello spent its tag"
     );
-    let responder_before = rig.ep(Role::Responder).cursors().unwrap();
+    let responder_before = rig.cursors(Role::Responder);
     assert!(matches!(
         Responder::accept(rig.cold(Role::Responder), &hello),
         Err(TransportError::NotSynced)
     ));
-    assert_eq!(rig.ep(Role::Responder).cursors().unwrap(), responder_before);
+    assert_eq!(rig.cursors(Role::Responder), responder_before);
 }
 
 #[test]
@@ -800,9 +795,10 @@ fn a_restart_clears_the_gate_and_a_session_keeps_it() {
     // An endpoint handed back by a session is still synced (it opened the session after a sync).
     b.open(&a.seal(b"x").unwrap()).unwrap();
     assert!(a.into_endpoint().is_synced());
-    // Reopening the pools (a restart, a restore) gives an unsynced endpoint again.
-    assert!(!rig.cold(Role::Responder).is_synced());
+    // Reopening the pools (a restart, a restore) gives an unsynced endpoint again. The process
+    // that held them is gone first: a live endpoint keeps its claim on them.
     drop(b);
+    assert!(!rig.cold(Role::Responder).is_synced());
 }
 
 #[test]
@@ -816,7 +812,7 @@ fn a_restored_party_cannot_make_the_first_attempt_that_reused_material() {
     b.open(&a.seal(b"before").unwrap()).unwrap();
     drop((a, b));
     copy_files(snap.path(), rig.di.path());
-    let ahead = rig.ep(Role::Responder).cursors().unwrap();
+    let ahead = rig.cursors(Role::Responder);
     assert!(matches!(
         Initiator::start(rig.cold(Role::Initiator)),
         Err(TransportError::NotSynced)

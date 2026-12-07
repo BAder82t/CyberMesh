@@ -1,6 +1,6 @@
 # Design: agreement on pool offsets between peers (known issue #2)
 
-Status: **sections 2 and 3 are implemented; the rest is proposed.** Sections 2 and 3 are checked in the bounded TLA+ model
+Status: **sections 2, 3 and 5 are implemented, and section 4 describes what they do.** Sections 2 and 3 are checked in the bounded TLA+ model
 (`formal-model.md`); the catch-up bounds and lanes are not modelled. Experimental, unaudited. Nothing
 here changes the status of known issue #2.
 
@@ -91,6 +91,9 @@ such a limit.
 
 ## 5. Concurrent sessions: separate lanes
 
+Implemented as `design-lanes.md` specifies: the claim is held by the endpoint and stops a second
+endpoint, not a plain `Pool` handle, and endpoints can replenish their own pools.
+
 Allocation of one pool between concurrent sessions needs both sides to agree on an order, and records
 read at arbitrary offsets, which forward-only erasure forbids. The proposal avoids it:
 
@@ -117,7 +120,7 @@ The price is that material cannot move between lanes: one can run out while anot
 2. Done: verify before consuming, with the security statement extended.
 3. Done: authentication slots (`design-auth-slots.md`).
 4. Done: catch-up from the hello, with the burn budget (`design-catch-up.md`).
-5. Exclusive claims and lanes.
+5. Done: exclusive claims and lanes (`design-lanes.md`).
 
 ## 8. Design choices
 
