@@ -81,7 +81,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -148,6 +148,10 @@ pub enum EntropyError {
     WitnessRequired,
     #[error("this pool was created without a witness")]
     NotWitnessed,
+    #[error("the pool is claimed by another holder")]
+    Claimed,
+    #[error("the pool's claim file is missing: it is made with the pool and must not be removed")]
+    ClaimMissing,
     #[error("the witness is stored inside the pool directory, so a restore would restore it too")]
     WitnessInsidePool,
     #[error("the witness is behind the pool: it was rolled back or replaced")]
@@ -473,6 +477,7 @@ fn next_floor(end: u64, lease: u64, cap: u64) -> u64 {
 /// A pool of one-time secret material on disk.
 pub struct Pool {
     id: PoolId,
+    dir: PathBuf,
     purpose: Purpose,
     provenance: Provenance,
     files: Mutex<Files>,
@@ -500,6 +505,30 @@ fn paths(dir: &Path, id: PoolId) -> (PathBuf, PathBuf) {
         dir.join(format!("{h}.pool")),
         dir.join(format!("{h}.cursor")),
     )
+}
+
+/// A held claim on a pool ([`Pool::claim`]). Dropping it releases the claim.
+#[derive(Debug)]
+#[must_use = "the claim is released when this is dropped"]
+pub struct Claim {
+    _file: File,
+}
+
+fn claim_path(dir: &Path, id: PoolId) -> PathBuf {
+    dir.join(format!("{}.claim", hex::encode(id.0)))
+}
+
+/// Make the claim file of a new pool, private to its owner. It holds no data. One left by an
+/// earlier pool of the same id is kept.
+fn make_claim_file(path: &Path) -> std::io::Result<()> {
+    let mut o = OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.sync_all()
 }
 
 fn open_rw(path: &Path, create_new: bool) -> std::io::Result<File> {
@@ -748,7 +777,7 @@ impl Pool {
         if let Ok(d) = File::open(dir) {
             let _ = d.sync_all();
         }
-        let created = Self::from_parts(id, purpose, provenance, pool, cursor);
+        let created = Self::from_parts(id, &dir.canonicalize()?, purpose, provenance, pool, cursor);
         if let Witnessing::Witnessed { witness, lease } = witnessing {
             if let Err(e) = witness.enroll(id) {
                 let _ = std::fs::remove_file(&pp);
@@ -757,11 +786,14 @@ impl Pool {
             }
             created.attach(witness, lease)?;
         }
+        // The claim file is made with the pool, and only then: a claim never makes it again.
+        make_claim_file(&claim_path(dir, id))?;
         Ok(created)
     }
 
     fn from_parts(
         id: PoolId,
+        dir: &Path,
         purpose: Purpose,
         provenance: Provenance,
         pool: File,
@@ -769,6 +801,7 @@ impl Pool {
     ) -> Self {
         Self {
             id,
+            dir: dir.to_path_buf(),
             purpose,
             provenance,
             files: Mutex::new(Files {
@@ -819,7 +852,7 @@ impl Pool {
             .filter(|p| p.is_secret())
             .ok_or(EntropyError::Corrupt("bad provenance"))?;
         let purpose = Purpose::from_u8(head[9]).ok_or(EntropyError::Corrupt("bad purpose"))?;
-        let opened = Self::from_parts(id, purpose, provenance, pool, cursor);
+        let opened = Self::from_parts(id, &dir.canonicalize()?, purpose, provenance, pool, cursor);
         {
             let mut g = opened.lock()?;
             let r = opened.load(&mut g);
@@ -1096,6 +1129,51 @@ impl Pool {
         })();
         let _ = g.cursor.unlock();
         r
+    }
+
+    /// Claim this pool for as long as the returned [`Claim`] lives: an exclusive lock on the claim
+    /// file made with the pool. It stops a second claim, from this process or another, and is
+    /// released when the `Claim` is dropped or the process ends. It does not stop operations
+    /// through other handles: a claim is for the one user of a pool, such as a transport endpoint,
+    /// to say so (`docs/trust-fabric/design-lanes.md`). The claim file is never made again here, so
+    /// one removed under a live holder makes later claims fail instead of succeeding beside it.
+    ///
+    /// # Errors
+    /// [`EntropyError::Claimed`] if another holder has the claim; [`EntropyError::ClaimMissing`] if
+    /// the claim file is gone; [`EntropyError::Permissions`] if others can read it;
+    /// [`EntropyError::Corrupt`] if it is not a regular file; I/O errors.
+    pub fn claim(&self) -> Result<Claim, EntropyError> {
+        let path = claim_path(&self.dir, self.id);
+        let seen = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EntropyError::ClaimMissing);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !seen.file_type().is_file() {
+            return Err(EntropyError::Corrupt(
+                "the claim file is not a regular file",
+            ));
+        }
+        // Read-only: locking needs no more, and a directory that cannot be written still works.
+        let file = File::open(&path)?;
+        check_private(&file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata()?;
+            if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+                return Err(EntropyError::Corrupt(
+                    "the claim file changed while it was opened",
+                ));
+            }
+        }
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => EntropyError::Claimed,
+            TryLockError::Error(e) => e.into(),
+        })?;
+        Ok(Claim { _file: file })
     }
 
     /// The accounting that pool `id` in `dir` has recorded, read without opening the pool: no lock
@@ -1506,6 +1584,8 @@ impl Pool {
     }
 }
 
+#[cfg(test)]
+mod claim_tests;
 #[cfg(test)]
 mod replenish_tests;
 #[cfg(test)]

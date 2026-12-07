@@ -91,8 +91,9 @@ before anything is spent. The record and handshake version is 3.
   session; later calls return `Terminated`. Nothing falls back to another profile.
 * **Exhaustion** (`KeyExhausted`) is checked on both pools before anything is spent, so it
   leaves the session and the pools untouched. Both parties append the same new batch at
-  the same offset (`Pool::replenish`, the receiving side of a direction first;
-  `design-replenish.md`) and continue. If a pool fails between the two reservations, the session
+  the same offset through the session (`Session::replenish`, which calls `Pool::replenish` on the
+  pool the endpoint holds; the receiving side of a direction first; `design-replenish.md`) and
+  continue. This works with witnessed pools too, whose only handle the session holds. If a pool fails between the two reservations, the session
   ends because the pair would be desynchronised.
 * **Crash.** Session state (sequence numbers, keys in memory) is lost. The pools survive and
   are never reissued. A restarted endpoint resyncs before its next handshake (the start-up rule).
@@ -136,6 +137,24 @@ budget made whole by a sync response, the boundary and range checks, a crash at 
 catch-up, a second user of the pool between check and spend, giving up a handshake, rollbacks under a
 live endpoint, and a randomised run over a channel that loses and forges handshake messages and
 records and replays hellos.
+
+## Claims and lanes
+
+An `Endpoint` claims its four pools for as long as it lives (`Pool::claim`: an operating-system lock
+on the claim file made with each pool, released when the endpoint is dropped or its process ends; a
+claim file that has been removed makes the claim fail, and it is never made again). A
+second endpoint over any of them fails at `Endpoint::new` with `PoolInUse`, before anything is read
+or spent. Witnessed pools already admit one handle at a time; the claim gives unwitnessed pools the
+same rule for endpoints. A plain `Pool` handle is not stopped, so inspection (`Pool::recorded_stats`)
+and replenishment from another process stay possible (`design-lanes.md`).
+
+Concurrent sessions run on separate **lanes**, each a complete set of four distinct pools; `n`
+sessions at once need `n` lanes. The lane a connection uses is chosen by the application and is
+public. A busy lane fails at `Endpoint::new` (`PoolInUse`), or, over witnessed pools, already when
+its pools are opened (`WitnessError::Busy`). A wrong one fails at the first hello, nothing spent:
+`Authentication`, or `OutOfStep` or `ResyncExceedsPool` when the hello's offsets do not fit the lane.
+A record carried to a session on another lane fails with `WrongSession`. Each lane has its own cursors, start-up rule, catch-up and resync.
+`Endpoint::pool_ids` names the lane an endpoint holds. Material cannot move between lanes.
 
 ## Resynchronisation
 
@@ -232,8 +251,9 @@ the request-role check, or the marking of a used request each fail a test.
   altering one record.
 * **Recovery burns material.** Following a hello is automatic within the catch-up bounds;
   resynchronisation, needed at every start and beyond the bounds, is manual, needs a quiescent pair,
-  and after a restore the order of the two messages matters. Two users of one pool set still
-  desynchronise each other (`design-peer-sync.md`, section 5).
+  and after a restore the order of the two messages matters. A second endpoint over the same pools
+  is refused (`PoolInUse`), but a plain `Pool` handle is not, and can still desynchronise an
+  unwitnessed pair (`design-lanes.md`).
 * **Cost.** One secret byte per plaintext byte plus 5, rounded up to a multiple of 8 (at least 8 per
   record), plus a 32-byte authentication slot per record, and 64 / 32 authentication bytes per handshake. Throughput is bounded by
   provisioning.

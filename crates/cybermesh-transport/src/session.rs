@@ -29,8 +29,8 @@
 //! forward (`docs/trust-fabric/design-catch-up.md`).
 
 use cybermesh_entropy::{
-    AUTH_SLOT_LEN, EntropyError, MAX_RESERVATION, MIN_RESERVATION, Pool, Purpose, Reservation,
-    WORD_LEN,
+    AUTH_SLOT_LEN, Claim, EntropyError, MAX_RESERVATION, MIN_RESERVATION, Pool, PoolId, Purpose,
+    Replenished, Reservation, WORD_LEN,
 };
 use cybermesh_trust::mac::{
     MacError, MacKey, ONE_TIME_MATERIAL_LEN, TAG_LEN, Tag, Verifier, verify_one_time,
@@ -136,6 +136,30 @@ pub enum TransportError {
         "following the peer would burn {gap} bytes, more than the {left} left of the catch-up budget: resync"
     )]
     CatchUpBudget { gap: u64, left: u64 },
+    #[error("the {pool} pool is claimed by another holder, such as another endpoint")]
+    PoolInUse { pool: &'static str },
+}
+
+/// The names of an endpoint's four pools, in the order of [`Endpoint::pool_ids`].
+const POOL_NAMES: [&str; 4] = [
+    "send encryption",
+    "send authentication",
+    "receive encryption",
+    "receive authentication",
+];
+
+/// One of an endpoint's four pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolRole {
+    /// The pad of the records this side sends.
+    SendEncryption,
+    /// The authentication slots of the hellos, finished message, sync responses and records this
+    /// side sends.
+    SendAuthentication,
+    /// This side's copy of the peer's send encryption pool.
+    ReceiveEncryption,
+    /// This side's copy of the peer's send authentication pool.
+    ReceiveAuthentication,
 }
 
 /// How far a receiver follows a peer whose hello is ahead of it
@@ -186,6 +210,8 @@ pub struct Endpoint {
     catch_up: CatchUp,
     /// Bytes burned by catch-up since the last fresh response was applied.
     caught_up: AtomicU64,
+    /// The claims on the four pools, held as long as the endpoint lives.
+    _claims: Vec<Claim>,
 }
 
 impl core::fmt::Debug for Endpoint {
@@ -206,7 +232,9 @@ impl Endpoint {
     /// send material it has used before (`docs/trust-fabric/design-catch-up.md`, section 3).
     ///
     /// # Errors
-    /// [`TransportError::BadEndpoint`].
+    /// [`TransportError::BadEndpoint`]; [`TransportError::PoolInUse`] if another holder has claimed
+    /// one of the pools (`docs/trust-fabric/design-lanes.md`); entropy errors from claiming them, such
+    /// as a missing or unsafe claim file.
     pub fn new(
         profile: SecurityProfile,
         role: Role,
@@ -261,6 +289,15 @@ impl Endpoint {
                 "following a peer that is ahead needs every pool witnessed",
             ));
         }
+        // One endpoint per pool: a second one fails here, before anything is read or spent
+        // (`docs/trust-fabric/design-lanes.md`).
+        let mut claims = Vec::with_capacity(all.len());
+        for (pool, p) in POOL_NAMES.into_iter().zip(all) {
+            claims.push(p.claim().map_err(|e| match e {
+                EntropyError::Claimed => TransportError::PoolInUse { pool },
+                other => other.into(),
+            })?);
+        }
         Ok(Self {
             role,
             send_enc,
@@ -271,6 +308,7 @@ impl Endpoint {
             restores_at_sync: AtomicU64::new(0),
             catch_up,
             caught_up: AtomicU64::new(0),
+            _claims: claims,
         })
     }
 
@@ -344,12 +382,41 @@ impl Endpoint {
         self.role
     }
 
+    /// The ids of the four pools, in the order send encryption, send authentication, receive
+    /// encryption, receive authentication: which lane this endpoint holds
+    /// (`docs/trust-fabric/design-lanes.md`).
+    #[must_use]
+    pub fn pool_ids(&self) -> [PoolId; 4] {
+        self.pools().map(|(_, p)| p.id())
+    }
+
+    /// Append a batch to one of this endpoint's pools, as [`Pool::replenish`] does, through the
+    /// handle the endpoint holds (`docs/trust-fabric/design-replenish.md`).
+    ///
+    /// # Errors
+    /// The errors of [`Pool::replenish`], unchanged.
+    pub fn replenish(
+        &self,
+        pool: PoolRole,
+        at: u64,
+        batch: &[u8],
+    ) -> Result<Replenished, TransportError> {
+        let p = match pool {
+            PoolRole::SendEncryption => &self.send_enc,
+            PoolRole::SendAuthentication => &self.send_auth,
+            PoolRole::ReceiveEncryption => &self.recv_enc,
+            PoolRole::ReceiveAuthentication => &self.recv_auth,
+        };
+        Ok(p.replenish(at, batch)?)
+    }
+
     pub(crate) fn pools(&self) -> [(&'static str, &Pool); 4] {
+        let [se, sa, re, ra] = POOL_NAMES;
         [
-            ("send encryption", &self.send_enc),
-            ("send authentication", &self.send_auth),
-            ("receive encryption", &self.recv_enc),
-            ("receive authentication", &self.recv_auth),
+            (se, &self.send_enc),
+            (sa, &self.send_auth),
+            (re, &self.recv_enc),
+            (ra, &self.recv_auth),
         ]
     }
 }
@@ -957,6 +1024,21 @@ impl Session {
         self.sid
     }
 
+    /// Append a batch to one of the session's pools: [`Endpoint::replenish`] on the endpoint it
+    /// holds. After [`TransportError::KeyExhausted`], both parties append the same batch, the
+    /// receiving side of a direction first, and the session continues.
+    ///
+    /// # Errors
+    /// As [`Endpoint::replenish`].
+    pub fn replenish(
+        &self,
+        pool: PoolRole,
+        at: u64,
+        batch: &[u8],
+    ) -> Result<Replenished, TransportError> {
+        self.ep.replenish(pool, at, batch)
+    }
+
     /// Secret bytes left for sending: `(encryption, authentication)`.
     ///
     /// # Errors
@@ -1148,6 +1230,8 @@ fn frame_contents(frame: &[u8]) -> Result<(u8, usize), TransportError> {
 
 #[cfg(test)]
 mod catch_up_tests;
+#[cfg(test)]
+mod lane_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
