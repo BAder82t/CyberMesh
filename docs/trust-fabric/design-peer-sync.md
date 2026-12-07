@@ -1,7 +1,7 @@
 # Design: agreement on pool offsets between peers (known issue #2)
 
-Status: **section 2 is implemented; the rest is proposed.** Sections 2 and 3 are checked in the bounded TLA+ model
-(`formal-model.md`); the burn budget and lanes are not modelled. Experimental, unaudited. Nothing
+Status: **sections 2 and 3 are implemented; the rest is proposed.** Sections 2 and 3 are checked in the bounded TLA+ model
+(`formal-model.md`); the catch-up bounds and lanes are not modelled. Experimental, unaudited. Nothing
 here changes the status of known issue #2.
 
 ## 1. The gap this addresses
@@ -11,7 +11,7 @@ recovery when parties disagree. Authenticated and fresh resynchronisation exists
 (`transport-protocol.md`). What is missing:
 
 1. **Recovery is manual.** Any lost message leaves the pair `OutOfStep` until the application runs a
-   request and a response.
+   request and a response (closed for lost messages by section 3).
 2. **A receiver spent material before it knew a message was genuine** (closed by section 2).
    `Responder::accept`, `Initiator::finish`, `Responder::finish` and `Session::open` reserved the
    authentication pad (and for a hello, the hash key) and then verified. A forged message therefore
@@ -43,6 +43,12 @@ key was never a pad (`design-auth-slots.md`).
 
 ## 3. Catching up from the hello
 
+Implemented as `design-catch-up.md` specifies, which adds the bounds, giving up a handshake, the
+checks made before any material is read, and verification **before** the bounds. Following needs all
+four pools witnessed: an unwitnessed receiver rolled back under a live endpoint would take the loss of
+its own state for a peer that is ahead and then reuse its own send material (`design-catch-up.md`,
+section 3). The sketch below is the proposal as it was made.
+
 With that invariant, every loss leaves the **sender** ahead, and the sender's hello already names its
 offsets. So the receiver can follow without a separate exchange:
 
@@ -71,14 +77,15 @@ on a hello with offsets (a, e), for the receive pools with cursors (ra, re):
 
 | What a party sees | Possible causes | Action |
 |---|---|---|
-| Peer's send offset ahead, within `max_burn`, authentic | lost or in-flight messages, a crash, forged sync requests | catch up, continue |
-| Ahead, over `max_burn`, authentic | long outage, a lease larger than the policy, a faulty peer | refuse, report; an operator raises the limit or replaces the pools |
+| Peer's send offset ahead, within the catch-up bounds, authentic | lost or in-flight messages, a crash, forged sync requests | catch up, continue (witnessed pools only) |
+| Ahead, over the bounds, authentic | long outage, a lease larger than the policy, a faulty peer | refuse, report; resync with a larger `max_burn`, raise the bounds, or replace the pools |
 | Behind | replay, or the peer was restored | refuse, change nothing; a genuine restored peer heals through its own `resync` |
-| Does not verify | forgery, different material, corruption | refuse, change nothing, count it |
-| Repeated failures or catch-ups past a budget | attack, or a faulty peer | stop using the pool set and report |
+| Does not verify | forgery, different material, corruption | refuse, change nothing |
+| Catch-ups past a budget | attack, or a faulty peer | refuse; a resync is needed. Failed checks are not counted (`design-catch-up.md`, section 7) |
 
 A peer holds the shared material and can always waste it. A **burn budget** per pool set, on top of
-the per-step `max_burn`, limits how much a faulty one can waste before a person looks. An
+the per-step limit, bounds how much a faulty one can make the other burn between two applied sync
+responses; it does not wait for a person, since any applied response makes it whole again. An
 `OutOfStep` report is unauthenticated, so nothing that spends material may be triggered by it without
 such a limit.
 
@@ -109,14 +116,14 @@ The price is that material cannot move between lanes: one can run out while anot
    and message loss, and checks the invariant of section 2 and reuse (`formal-model.md`).
 2. Done: verify before consuming, with the security statement extended.
 3. Done: authentication slots (`design-auth-slots.md`).
-4. Catch-up from the hello, with the burn budget.
+4. Done: catch-up from the hello, with the burn budget (`design-catch-up.md`).
 5. Exclusive claims and lanes.
 
 ## 8. Design choices
 
 | Choice | Taken |
 |---|---|
-| Catch-up on by default | yes, bounded by `max_burn` given when the endpoint is built |
+| Catch-up | on whenever the endpoint's bounds allow it; the bounds are a required argument of `Endpoint::new`, with no default |
 | Catch-up inside a session (skip lost records) | no: strict order stays |
 | Concurrency | static lanes |
-| Budget | per pool set, kept in memory; a restart goes through the start-up rule anyway |
+| Budget | per pool set, kept in memory, whole again when a sync response is applied; a restart goes through the start-up rule anyway |

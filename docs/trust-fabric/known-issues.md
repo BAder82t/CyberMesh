@@ -85,8 +85,12 @@ Partially mitigated, not resolved. Built: the handshake compares pool cursors be
 anything (`OutOfStep`); `resync` burns both sides forward to the larger cursor (it cannot move
 backwards), bounded by pool size and a caller policy. A hello, finished message or record that does
 not verify spends nothing on the receiver, so a forged message no longer moves it past its peer
-(`cybermesh-transport`, `session/verify_first_tests.rs`). Following a peer that is ahead is still
-manual (`design-peer-sync.md`). Not built or open:
+(`cybermesh-transport`, `session/verify_first_tests.rs`). A receiver follows a hello that is ahead
+of it, once the hello has verified and within bounds given when the endpoint is built, so the next
+handshake heals a lost message; a handshake that gets no answer can be given up without losing the
+endpoint (`design-catch-up.md`, `session/catch_up_tests.rs`). This needs all four pools witnessed: an
+unwitnessed receiver rolled back under a live endpoint would follow and reuse its own send material,
+so unwitnessed endpoints follow nothing. Not built or open:
 
 * **The sync response is authenticated and fresh.** It carries a one-time MAC made from 32 fresh
   bytes the responder spends from its send authentication pool, covering the nonce of the request it
@@ -98,14 +102,16 @@ manual (`design-peer-sync.md`). Not built or open:
   caller's `max_burn` is refused until the policy is raised.
 * **The authentication material of a restored party is reused** by its own first message (see
   #1): authenticated resync does not fix that, it only stops a forger from exploiting resync.
-* **Resync is manual and needs a quiescent pair.** No automatic recovery, no detection of when
-  to run it, and the order of the two messages matters after a restore.
+* **Resync is manual and needs a quiescent pair.** It is needed at every start and when a peer is
+  further ahead than the catch-up bounds; there is no detection of when to run it, and the order of
+  the two messages matters after a restore.
 * **No multiplexing.** Concurrent sessions over the same pools are not supported; an
   ordering-aware allocation across sessions is not designed.
 * **No agreement on what was lost.** A crash that loses sent-but-undelivered records is healed
   by burning, so material is spent without carrying data.
 * A peer that is wrong or malicious about its cursor is not distinguished from one that merely
-  crashed.
+  crashed. The catch-up budget bounds what it can make the other side burn between resyncs; failed
+  checks are not counted.
 
 ## 3. The handshake
 

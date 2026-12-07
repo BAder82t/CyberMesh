@@ -160,7 +160,8 @@ fn an_exhausted_receive_pool_is_reported_as_exhaustion() {
     let rig = Rig::new(1 << 10, 64);
     let ep = rig.ep(Role::Responder);
     open(rig.dr.path(), IR_AUTH).burn_slots_to(64).unwrap();
-    let r = check_hello_unspent(&ep, b"m", &Tag::from_bytes([0; TAG_LEN]));
+    // The finished message and records read the next slot this way.
+    let r = peek_next_slot(&ep.recv_auth).map(|_| ());
     assert!(
         matches!(
             r,

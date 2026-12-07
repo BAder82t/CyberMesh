@@ -70,7 +70,15 @@ impl Party {
             Role::Initiator => (IR_ENC, IR_AUTH, RI_ENC, RI_AUTH),
             Role::Responder => (RI_ENC, RI_AUTH, IR_ENC, IR_AUTH),
         };
-        Endpoint::new(IT, self.role, open(se), open(sa), open(re), open(ra))
+        Endpoint::new(
+            IT,
+            self.role,
+            open(se),
+            open(sa),
+            open(re),
+            open(ra),
+            crate::CatchUp::NONE,
+        )
     }
 
     fn endpoint(&self) -> Endpoint {
@@ -224,6 +232,28 @@ fn a_rollback_under_a_live_endpoint_closes_the_gate_until_it_syncs_again() {
     sync_both(&ei, &er);
     let (mut a, mut b) = connect(ei, er);
     talk(&mut a, &mut b, b"after the live rollback");
+}
+
+#[test]
+fn a_handshake_given_up_after_a_rollback_still_closes_the_gate() {
+    let (i, r) = pair();
+    let (ei, er) = (i.endpoint(), r.endpoint());
+    sync_both(&ei, &er);
+    let (saved_i, saved_r) = (i.backup(), r.backup());
+    let (ini, hello) = Initiator::start(ei).unwrap();
+    let (res, _reply) = Responder::accept(er, &hello).unwrap();
+    let (ei, er) = (ini.abandon(), res.abandon());
+    assert!(ei.is_synced() && er.is_synced());
+    restore(&saved_i);
+    restore(&saved_r);
+    assert!(matches!(
+        Initiator::start(ei),
+        Err(TransportError::NotSynced)
+    ));
+    assert!(matches!(
+        Responder::accept(er, &hello),
+        Err(TransportError::NotSynced)
+    ));
 }
 
 /// A restart near the end of a pool leaves the restarted cursor at the end, a word past the peer:

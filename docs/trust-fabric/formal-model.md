@@ -204,8 +204,8 @@ two nonces).
 
 ## Verify before consuming, and catching up from a hello (`design-peer-sync.md`)
 
-The code implements verify-before-consuming; catching up from a hello is **proposed** and not
-implemented. The code was checked by its tests, not derived from the model. Three switches were
+The code implements verify-before-consuming and catching up from a hello (`design-catch-up.md`). The
+code was checked by its tests, not derived from the model. Three switches were
 added: `VerifyFirst` (a receiver spends nothing on a message that does not verify), `Junk` (the adversary
 delivers messages with the right offsets and a bad tag) and `CatchUp` (a receiver that is not quarantined
 accepts an authentic hello that is ahead of it and moves its copies up to it).
@@ -226,7 +226,7 @@ accepts an authentic hello that is ahead of it and moves its copies up to it).
 changes nothing; the content of the check is that no other step, catch-up included, breaks it. The model
 does not distinguish a finished message from a hello, so it lets a finished message carry a catch-up that
 the design does not. The MAC is ideal: repeated forgery attempts against one unspent key, which
-verify-first allows, add to the forgery bound and are not modelled. `max_burn`, the burn budget and lanes
+verify-first allows, add to the forgery bound and are not modelled. `max_burn`, the catch-up bounds and lanes
 are not modelled. "Reachable" shows that healing can happen, not that it always does.
 
 ## What this does not show

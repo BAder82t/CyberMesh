@@ -233,6 +233,22 @@ fn only_one_handle_may_hold_a_witnessed_pool() {
 }
 
 #[test]
+fn the_recorded_accounting_can_be_read_while_a_handle_holds_the_pool() {
+    let r = Rig::new(4096, 1);
+    let held = r.open(1);
+    held.reserve(64).unwrap();
+    let seen = Pool::recorded_stats(r.pool.path(), ID).unwrap();
+    assert_eq!(seen, held.stats().unwrap());
+    assert_eq!((seen.consumed, seen.capacity), (64, 4096));
+    // Nothing was locked or moved by reading.
+    held.reserve(8).unwrap();
+    assert_eq!(
+        Pool::recorded_stats(r.pool.path(), ID).unwrap().consumed,
+        72
+    );
+}
+
+#[test]
 fn a_witness_inside_the_pool_directory_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let inner = d.path().join("w");

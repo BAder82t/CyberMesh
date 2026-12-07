@@ -1098,6 +1098,23 @@ impl Pool {
         r
     }
 
+    /// The accounting that pool `id` in `dir` has recorded, read without opening the pool: no lock
+    /// is taken, no witness is consulted and no material is read, so it works while another handle
+    /// holds the pool. For monitoring and tests. After a rollback of a witnessed pool's files the
+    /// pool stands further on than this record says until it is opened and settles.
+    ///
+    /// # Errors
+    /// Corrupt state or an I/O error.
+    pub fn recorded_stats(dir: &Path, id: PoolId) -> Result<Stats, EntropyError> {
+        let (_, cursor) = paths(dir, id);
+        let rec = read_record(&mut File::open(cursor)?, id)?;
+        Ok(Stats {
+            capacity: rec.committed,
+            consumed: rec.cursor,
+            remaining: rec.committed - rec.cursor,
+        })
+    }
+
     /// True when fewer than `low_water` bytes remain: time to replenish.
     ///
     /// # Errors
