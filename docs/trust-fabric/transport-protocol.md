@@ -85,6 +85,9 @@ before anything is spent. The record and handshake version is 3.
 | No pad reuse | pools advance durably before bytes are used; `Reservation` is consumed by use; a crash burns material |
 | Past traffic after later state compromise | spent pad bytes are erased (relies on the erasure holding) |
 
+The statement these rows rest on, its assumptions and a proof sketch that builds on published
+theorems where it can are in `security-statement.md`; parts of the sketch are new and unreviewed.
+
 ## Failure behaviour
 
 * **Fail closed.** Any authentication, order, session, malformed or entropy failure ends the
@@ -264,4 +267,4 @@ the request-role check, or the marking of a used request each fail a test.
   implemented**. Other information-theoretic key establishment was not evaluated
   (`literature-review.md`).
 * Variable-time record handling on secret data is not claimed constant time; no timing review.
-* Wire formats are versioned (`ver = 2`; sync messages `ver = 4`) but not frozen.
+* Wire formats are versioned (`ver = 3`; sync messages `ver = 5`) but not frozen.

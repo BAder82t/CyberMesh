@@ -9,7 +9,7 @@ other columns say what the repository does today and what would close the item.
 |---|---|---|---|---|---|
 | 1 | Complete entropy-pool backup restoration can resurrect consumed secrets | Critical | Partly mitigated for witnessed pools | See below | An external monotonic counter or witness that survives the pool being restored, or a policy and tooling that make restores impossible |
 | 2 | Secret-resource synchronisation between peers | Critical | Unresolved | See below | Authenticated, multiplexed agreement on pool offsets, with a defined recovery when parties disagree |
-| 3 | Information-theoretic authenticated handshake | Critical | Not demonstrated | A MAC-based handshake with transcript binding (`transport-protocol.md`) | A composable security statement and proof for the whole protocol, and a machine-checked model |
+| 3 | Information-theoretic authenticated handshake | Critical | Not demonstrated | A MAC-based handshake with transcript binding (`transport-protocol.md`); a written security statement with a proof sketch, unreviewed and not machine-checked (`security-statement.md`) | A composable security statement and proof for the whole protocol, and a machine-checked model |
 | 4 | Independent verification of entropy provenance | High | Operator-declared | `Provenance` is a label the operator sets; pools refuse pseudorandom and public declarations | Nothing in software can verify it: needs an out-of-band provisioning ceremony and attestation |
 | 5 | Secure erasure on SSDs and snapshot-based storage | High | Best effort | Consumed regions are overwritten with zeros and synced | Storage that guarantees erasure (or encrypted-at-rest pools with key destruction) and snapshot discipline |
 | 6 | Distributed identity and authentication | High | Pairwise MAC only | Pairwise MACs; an in-memory registry and policy (`trust-policy.md`) | A way to bind identities to pairwise material across many parties and agree on membership |
@@ -122,9 +122,22 @@ so unwitnessed endpoints follow nothing. Not built or open:
 The protocol (hello, hello, finished, with the MAC covering both hellos) has unit,
 mutation and property tests, and its limits are written down. A bounded TLA+ model covers pool
 cursors and resynchronisation only (`formal-model.md`). It has **no formal model of the handshake
-itself, no composable security proof, no analysis of the whole protocol against an active adversary,
-and no independent review**. Until it does, "information-theoretically secure handshake" is a design
-intention, not a result. A gap found earlier, in which a receiver could be made to read the sender's
+itself, no checked composable security proof, no analysis of the whole protocol against an active
+adversary, and no independent review**. Until it does, "information-theoretically secure handshake" is
+a design intention, not a result.
+
+A written statement with a proof sketch exists (`security-statement.md`). It rests one session's
+authentication on Portmann's composable theorem for Wegman-Carter tags under one hash key (read in full
+text), and confidentiality on the one-time pad. That theorem lets each pad meet one check within one
+session; the steps it does not cover are arguments written for this repository, unreviewed and not
+machine-checked: one bound over all checks of a lane (needed because a receiver can check against pads
+the sender spends later in another session), several checks against one unspent pad, checks against a
+slot the sender used for something else, ending and abandoning, the one-time pad over a channel that can
+be cut, the agreement the handshake gives, and the encoding of tagged messages (its section 6). The
+pools refuse all-zero 8-byte words, the marker of erased material, so the material used is not exactly
+uniform: the bound gains about `2^-51` per largest record, which dominates it and is a real, small leak. `design-handshake-proof.md`
+plans Lean proofs, a Tamarin model and checks on the Rust encoders for them. None of this changes the
+status of this issue. A gap found earlier, in which a receiver could be made to read the sender's
 pads as keys, is addressed by fixed authentication slots (`design-auth-slots.md`); the argument for
 them has had no outside review either.
 
@@ -166,6 +179,6 @@ Swanson and Stinson. For #7, Kocher 1996 and Bernstein 2005.
 
 This is the list the review raised. The limits of each crate are in `limitations.md`,
 `authentication.md`, `transport-protocol.md`, `trust-policy.md`, `secure-routing.md` and
-`private-computation.md`. A first verified literature review is in `literature-review.md` (73 records; read its section 1 for what
+`private-computation.md`. A first verified literature review is in `literature-review.md` (74 records; read its section 1 for what
 the verification levels do and do not show). A bounded TLA+ model of pool cursors and resynchronisation exists (`formal-model.md`); no model of the handshake and no paper have been written, and no
 benchmarks of the real protocol code exist yet (`simulation.md` covers the routing and budget model only).

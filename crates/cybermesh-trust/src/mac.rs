@@ -30,8 +30,10 @@
 //! * The hash key and every pad come from [`cybermesh_entropy`] pools of purpose
 //!   `Authentication` and a shared-secret provenance. Pad reuse is prevented by construction (a
 //!   [`Reservation`] is consumed by use), not by trust.
-//! * Failed verifications are counted. [`Verifier`] refuses to verify once the budget is spent,
-//!   so the bound above stays small; replace the key then.
+//! * Failed verifications through a [`Verifier`] are counted: it refuses to verify once the budget
+//!   is spent, so the bound above stays small; replace the key then. [`verify_one_time`] keeps no
+//!   count, and the transport checks hellos and sync responses with it, so there the bound is the
+//!   sum over every check made (`docs/trust-fabric/security-statement.md`).
 //! * The two parties must use the same pad offset for the same message. Binding the session,
 //!   direction and sequence number into the authenticated bytes (and therefore replay
 //!   protection) is the transport's job; this module authenticates the bytes it is given.

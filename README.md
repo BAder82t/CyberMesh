@@ -147,8 +147,9 @@ not a proof. The [literature review](docs/trust-fabric/literature-review.md) rec
 say and what could not be read.
 
 Start with [docs/trust-fabric/known-issues.md](docs/trust-fabric/known-issues.md), then
-[limitations](docs/trust-fabric/limitations.md), [security profiles](docs/trust-fabric/security-profiles.md)
-and the [formal model](docs/trust-fabric/formal-model.md).
+[limitations](docs/trust-fabric/limitations.md), [security profiles](docs/trust-fabric/security-profiles.md),
+the [formal model](docs/trust-fabric/formal-model.md) and the transport's
+[security statement](docs/trust-fabric/security-statement.md) (a proof sketch, unreviewed).
 
 ## Quick start
 
