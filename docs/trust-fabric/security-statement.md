@@ -3,8 +3,10 @@
 Status: **a statement with a proof sketch. Experimental, unaudited.** Nobody outside the project has
 reviewed any part of it. The bound of P4 step 2, with P1 and the per-case bounds of P3, is
 machine-checked in Lean for a model of the checks of one direction (`proofs-lean.md`). Combining the
-two directions, and whether that model matches the code and the protocol, are not, and the rest is
-not machine-checked (`design-handshake-proof.md`, steps 3 and 4). It does not close known issue #3.
+two directions, and whether that model matches the code and the protocol, are not. The protocol
+logic (agreement on the handshake, records in order, no position used twice or in two roles) is
+machine-checked for a symbolic model in Tamarin, with perfect tags (`proofs-tamarin.md`); the rest is
+not machine-checked (`design-handshake-proof.md`, step 4). It does not close known issue #3.
 The parts taken from published theorems are marked as such; every other step is an argument written
 for this repository and may be wrong.
 
@@ -48,7 +50,7 @@ or write a party's pools, memory or witness.
 |---|---|---|
 | A1 | No pool is restored to an earlier state | known issue #1 |
 | A2 | Pool bytes, as provisioned, are uniform, secret, known only to the two parties, and independent across pools and across replenished batches. The pools refuse any region holding an all-zero 8-byte word, the marker of erased material, so the material actually used is uniform only given that it has no such word; section 1 pays for that with `W / 2^64` | known issue #4 (provenance) |
-| A3 | **Position discipline:** the sender uses each position of its send pools at most once and in one role: an encryption pad byte, the key half of an authentication slot, or the pad half of one | built into the pools and cursors (`design-auth-slots.md`, `design-peer-sync.md`). A bounded TLA+ model checks that no position is used twice; it has no notion of roles or byte offsets (`formal-model.md`). The Tamarin model of step 3 is to check both with an unbounded number of sessions |
+| A3 | **Position discipline:** the sender uses each position of its send pools at most once and in one role: an encryption pad byte, the key half of an authentication slot, or the pad half of one | built into the pools and cursors (`design-auth-slots.md`, `design-peer-sync.md`). A bounded TLA+ model checks that no position is used twice; it has no notion of roles or byte offsets (`formal-model.md`). A symbolic Tamarin model checks both, in positions rather than bytes, with an unbounded number of sessions and no restore (`proofs-tamarin.md`, `no_auth_reuse`, `no_enc_reuse`, `recv_matches_send`) |
 | A4 | The field `GF(2^128)` with `x^128 + x^7 + x^2 + x + 1` is a field (the polynomial is irreducible) and the code multiplies in it | the GCM polynomial; the code is checked by tests only |
 | A5 | Timing, power and other side channels are absent | known issue #7 |
 
@@ -183,7 +185,9 @@ string decodes to one message (D4; Kani is to check this on the encoders, step 4
 initiator accepts the responder's hello only if the responder sent it in answer to exactly the
 initiator's hello, and a responder accepts the finished message only if the initiator received its hello
 unchanged. Session id, profile, role and both parties' cursors are inside those bytes. In the real system
-this holds up to `ε_total`. **Argument written here, not reviewed; a Tamarin lemma is planned (step 3).**
+this holds up to `ε_total`. **Argument written here, not reviewed.** The agreement itself is
+machine-checked for a symbolic model with perfect tags (`proofs-tamarin.md`, `init_agreement`,
+`resp_agreement`); the step from perfect tags to `ε_total` is this argument.
 
 **P8. Sync responses.** A sync response is tagged with a whole slot of its own (a fresh hash key and a
 fresh pad, `tag_one_time`) over a body that includes the request's nonce: standard Wegman-Carter

@@ -235,8 +235,9 @@ are not modelled. "Reachable" shows that healing can happen, not that it always 
 * Bounded: 3 slots, 4 messages, one restore. Larger bounds were not run.
 * The handshake's transcript binding, the encryption of records, and cryptographic security of the MAC
   are not modelled here. The MAC's forgery bound over all checks of one direction is proved separately
-  in Lean, for a model of its own (`proofs-lean.md`). The sync check against a **role** (reflection)
-  is not modelled either.
+  in Lean, for a model of its own (`proofs-lean.md`), and the handshake and records are modelled
+  symbolically in Tamarin (`proofs-tamarin.md`). The sync check against a **role** (reflection) is not
+  modelled here either.
 * Adversary-injected records and hellos are modelled only as messages with a bad tag (the `junk_*` and
   `*catchup*` configurations); forgeries that verify are modelled only for sync messages.
 * Properties checked are safety properties. No liveness property (that resync terminates, or that the

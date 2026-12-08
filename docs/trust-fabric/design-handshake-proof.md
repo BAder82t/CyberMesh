@@ -1,7 +1,7 @@
 # Design: a security statement, proofs and a machine-checked model for the transport (known issue #3)
 
-Status: **accepted as proposed; steps 1 and 2 are done** (`security-statement.md`,
-`proofs-lean.md`), steps 3 to 6 are not started. Experimental, unaudited. Known issue #3 asks for "a
+Status: **accepted as proposed; steps 1 to 3 are done** (`security-statement.md`,
+`proofs-lean.md`, `proofs-tamarin.md`), steps 4 to 6 are not started. Experimental, unaudited. Known issue #3 asks for "a
 composable security statement and proof for the whole protocol, and a machine-checked model". This
 design produces the statement, machine-checked proofs of its mathematical core and a machine-checked
 model of the protocol. It **does not close #3**: closing needs an independent review of all three,
@@ -98,6 +98,16 @@ channels, and secrecy of past traffic beyond what erasure gives (issue #5).
    the restored party's first hello reusing a slot), and mutations (no transcript binding, no
    direction, no sequence number, consume before verify) must each produce an attack. A model that
    finds none of these is not trusted.
+   **Done (`proofs-tamarin.md`)**, for a symbolic model with perfect tags, positions rather than
+   bytes, and no catch-up bounds. The lemmas listed above are proved. Of the two restore attacks,
+   the lost hello is found; both parties restored is not (Tamarin ran out of memory on its long
+   trace). Of the mutations, removing the binding of the responder's hello or checking after
+   spending gives an attack, and so does a record tag that does not cover the ciphertext (added as a
+   control). Removing the direction gives none: each direction has its own key and pool, so the
+   direction byte is a second protection. Removing the sequence number or the transcript binding gives
+   no attack found, but is inconclusive: Tamarin did not finish the record agreement, or the two
+   handshake agreement lemmas, within its memory and time. The expectation that every mutation
+   produces an attack was wrong for the direction; for the other two it is open.
 4. **Kani** on the Rust code: T5, the hello, finished and record encoders are injective and their
    domain strings differ; offset and alignment arithmetic in `check_offsets` and `burn_to` cannot
    overflow or leave a slot boundary for any `u64` input. In CI.

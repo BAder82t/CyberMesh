@@ -1,0 +1,1746 @@
+theory Transport
+begin
+
+/*
+ * Symbolic model of the transport of crates/cybermesh-transport (session.rs, resync.rs), for
+ * docs/trust-fabric/proofs-tamarin.md. Experimental, unaudited.
+ *
+ * A lane is two parties, the initiator 'I' and the responder 'R', and four pools. Each direction has
+ * a secret seed, and a party is named by the seed of the direction it sends on. Slot n of the
+ * authentication pool of direction d is a key half kh(d, n) and a pad half ph(d, n); the encryption
+ * pool is cut into one segment per record, eh(d, n). Only the two parties know the seeds, and the
+ * same position always gives the same material: a party that uses a position twice reuses it. The
+ * lane id the code uses is public and appears in no message, so it is left out.
+ *
+ * Each party has exactly one state fact St(me, peer, role, sa, se, ra, re, mode) at a time: me and
+ * peer are the seeds of its send and receive directions, sa and se its send authentication and
+ * send encryption cursors, ra and re its copies of the peer's. The mode is one of
+ *   <'ep', epoch, synced>                                         an Endpoint
+ *   <'rs1', epoch, pse, pre, pra> ... <'rs3', ...>                 an Endpoint inside resync
+ *   <'iw', epoch, sid, kI, hI>                                    an Initiator waiting for the hello
+ *   <'rw', epoch, sid, kR, kI, hI, hR>                            a Responder waiting for finished
+ *   <'ss', epoch, sid, kSend, kRecv, ss, rs, sc, rc, se0, re0>   a Session
+ * where ss and rs are the next sequence numbers, sc and rc whether each direction has closed, and
+ * se0 and re0 the encryption cursors the session started with (ghost fields, not in the code, used
+ * only to state invariants). Every cursor only moves forward, syntactically (it stays, or gains a
+ * term), so Tamarin treats the four cursor positions of St as monotonic.
+ *
+ * ITok(sid) and RTok(party, sid) are bookkeeping, not protocol state: made with a waiting state
+ * and consumed with it, so they remove no behaviour; they let Tamarin see that a party finishes a
+ * given session id at most once.
+ *
+ * Tags are symbolic: mac(k, p, m) can be made only by someone who knows k and p. Verification is an
+ * exact match. Encryption is otp(m, e), decrypted with dec(c, e); a receiver decrypts with the pad at
+ * its own cursor, so a cursor that does not match the sender's gives a frame that is not the one sent.
+ *
+ * Fields a party echoes from the network (the sync nonce, the session id, the peer's role) are
+ * fixed-length atomic fields on the wire, so they are typed as names (~ fresh, $ public).
+ *
+ * Switches (tamarin-prover -D=NAME): RESTORE adds backup and restore of unwitnessed pools; MUT_*
+ * are mutations of the protocol and TRIM_* remove rules a given existence lemma does not need, each
+ * described where it acts. Reuse of a position is visible as a second use of it; no rule gives the
+ * adversary what a reused key or pad would leak.
+ */
+
+heuristic: O "Transport.oracle"
+
+builtins: natural-numbers
+
+functions: kh/2 [private], ph/2 [private], eh/2 [private], mac/3, otp/2, dec/2
+equations: dec(otp(m, e), e) = m
+
+restriction peer:
+  "All a b #i. IsPeer(a, b)@i ==> ((a = 'I' & b = 'R') | (a = 'R' & b = 'I'))"
+
+/* ---------------------------------------------------------------- lanes */
+
+// Provisioning: both parties hold identical copies of the four pools, all cursors at the start.
+// The code opens an endpoint unsynced and requires one request and response before the first
+// handshake. Here both start synced: that first exchange is one of the resyncs the model allows at
+// any time, so every trace of the code is still a trace here. Without a restore nothing else
+// depends on the flag.
+rule NewLane:
+  [ Fr(~dI), Fr(~dR), Fr(~epI), Fr(~epR) ]
+  --[ Lane(~dI, ~dR) ]->
+  [ St(~dI, ~dR, 'I', %1, %1, %1, %1, <'ep', ~epI, 'yes'>),
+    St(~dR, ~dI, 'R', %1, %1, %1, %1, <'ep', ~epR, 'yes'>),
+    !Epoch(~dI, 'I', ~epI), !Epoch(~dR, 'R', ~epR),
+    CSA(~dI, %1), CSE(~dI, %1), CRA(~dI, %1), CRE(~dI, %1),
+    CSA(~dR, %1), CSE(~dR, %1), CRA(~dR, %1), CRE(~dR, %1) ]
+
+/* ---------------------------------------------------------------- resynchronisation */
+
+// Endpoint::sync_request: a fresh public nonce, held by the caller. A request belongs to one
+// opening of the endpoint (an epoch); resync accepts it only in that epoch, so a restart forgets it.
+// It reads the epoch from a persistent fact instead of the party's state, which it does not change.
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW
+#else
+rule SyncRequest:
+  [ !Epoch(~me, $r, ~ep), Fr(~nc) ]
+  --[ SyncRequested(~me, ~nc) ]->
+  [ Req(~me, ~ep, ~nc), Out(<'Q', $r, ~nc>) ]
+#endif
+
+// Endpoint::sync_response, allowed while unsynced: spend one slot as one-time material (both
+// halves), report the four cursors after spending it.
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW
+#else
+rule SyncAnswer:
+  let body = <'S', $r, ~nc, %se, %sa %+ %1, %re, %ra>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), In(<'Q', $q, ~nc>),
+    CSA(~me, %sa) ]
+  --[ SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      IsPeer($r, $q), UseAuth(~me, %sa, 'sync'), Answered(~me) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se, %ra, %re, <'ep', ~ep, syn>),
+    Out(<body, mac(kh(~me, %sa), ph(~me, %sa), <'sync', body>)>),
+    CSA(~me, %sa %+ %1) ]
+#endif
+
+// Endpoint::resync: the response must echo the nonce of a request of this endpoint and name a slot
+// not below this side's copy (not stale: at it, or ahead of it by a gap d); it is verified against
+// that slot before anything changes. Then that slot is spent and every cursor burns forward to the
+// larger of the two, one pool at a time (Burn_SE, Burn_SA, Burn_RE), as the code does after it has
+// checked all four targets.
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW
+#else
+rule Resync:
+  let body = <'S', $q, ~nc, %pse, %ra %+ %1, %pre, %pra>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), Req(~me, ~ep, ~nc),
+    In(<body, mac(kh(~peer, %ra), ph(~peer, %ra), <'sync', body>)>),
+    CRA(~me, %ra) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      IsPeer($r, $q), RecvUse(~peer, %ra, 'sync'), ResyncStarted(~me, ~nc) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re, <'rs1', ~ep, %pse, %pre, %pra>),
+    CRA(~me, %ra %+ %1) ]
+#endif
+
+// A response whose slot is ahead of this side's copy: verified, then the copy burns forward to that
+// slot, and Resync above spends it.
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Resync_Follow:
+  let body = <'S', $q, ~nc, %pse, %ra %+ %d %+ %1, %pre, %pra>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), Req(~me, ~ep, ~nc),
+    In(<body, mac(kh(~peer, %ra %+ %d), ph(~peer, %ra %+ %d), <'sync', body>)>),
+    CRA(~me, %ra) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %d), RE(~me, %re, %re),
+      IsPeer($r, $q), Followed(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %d, %re, <'ep', ~ep, syn>), Req(~me, ~ep, ~nc),
+    CRA(~me, %ra %+ %d) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW
+#else
+rule Burn_SE_Eq:
+  [ St(~me, ~peer, $r, %sa, %x, %ra, %re, <'rs1', ~ep, %pse, %x, %pra>) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %x, %x),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Burned(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %x, %ra, %re, <'rs2', ~ep, %pse, %pra>) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Burn_SE_Behind:
+  [ St(~me, ~peer, $r, %sa, %x %+ %g, %ra, %re, <'rs1', ~ep, %pse, %x, %pra>) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %x %+ %g, %x %+ %g),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Burned(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %x %+ %g, %ra, %re, <'rs2', ~ep, %pse, %pra>) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Burn_SE_Ahead:
+  [ St(~me, ~peer, $r, %sa, %x, %ra, %re, <'rs1', ~ep, %pse, %x %+ %g, %pra>),
+    CSE(~me, %x) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %x, %x %+ %g),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Burned(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %x %+ %g, %ra, %re, <'rs2', ~ep, %pse, %pra>),
+    CSE(~me, %x %+ %g) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW
+#else
+rule Burn_SA_Eq:
+  [ St(~me, ~peer, $r, %x, %se, %ra, %re, <'rs2', ~ep, %pse, %x>) ]
+  --[ SA(~me, %x, %x), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Burned(~me) ]->
+  [ St(~me, ~peer, $r, %x, %se, %ra, %re, <'rs3', ~ep, %pse>) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Burn_SA_Behind:
+  [ St(~me, ~peer, $r, %x %+ %g, %se, %ra, %re, <'rs2', ~ep, %pse, %x>) ]
+  --[ SA(~me, %x %+ %g, %x %+ %g), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Burned(~me) ]->
+  [ St(~me, ~peer, $r, %x %+ %g, %se, %ra, %re, <'rs3', ~ep, %pse>) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Burn_SA_Ahead:
+  [ St(~me, ~peer, $r, %x, %se, %ra, %re, <'rs2', ~ep, %pse, %x %+ %g>),
+    CSA(~me, %x) ]
+  --[ SA(~me, %x, %x %+ %g), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Burned(~me) ]->
+  [ St(~me, ~peer, $r, %x %+ %g, %se, %ra, %re, <'rs3', ~ep, %pse>),
+    CSA(~me, %x %+ %g) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC
+#else
+rule Burn_RE_Eq:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %x, <'rs3', ~ep, %x>) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %x, %x),
+      Burned(~me), Resynced(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %x, <'ep', ~ep, 'yes'>) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Burn_RE_Behind:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %x %+ %g, <'rs3', ~ep, %x>) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %x %+ %g, %x %+ %g),
+      Burned(~me), Resynced(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %x %+ %g, <'ep', ~ep, 'yes'>) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Burn_RE_Ahead:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %x, <'rs3', ~ep, %x %+ %g>),
+    CRE(~me, %x) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %x, %x %+ %g),
+      Burned(~me), Resynced(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %x %+ %g, <'ep', ~ep, 'yes'>),
+    CRE(~me, %x %+ %g) ]
+#endif
+
+/* ---------------------------------------------------------------- handshake */
+
+// Initiator::start: needs a synced endpoint; spends the next slot on the hello (the session hash
+// key and the hello's pad) and names both send cursors.
+rule IStart:
+  let body = <'H', 'IT', 'I', ~sid, %sa, %se>
+      hI = <body, mac(kh(~me, %sa), ph(~me, %sa), <'hello', body>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>), Fr(~sid),
+    CSA(~me, %sa) ]
+  --[ SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'hello'), IStarted(~me, ~peer, ~sid, hI), SidCreated(~sid) ]->
+  [ St(~me, ~peer, 'I', %sa %+ %1, %se, %ra, %re, <'iw', ~ep, ~sid, kh(~me, %sa), hI>),
+    ITok(~sid), Out(hI),
+    CSA(~me, %sa %+ %1) ]
+
+// Responder::accept. A hello whose cursors are ahead of this side's copies is verified against the
+// slot it names, without spending, and then followed: the copies burn forward to the hello's
+// cursors (RFollow, one rule per case: authentication ahead by a gap, encryption ahead, both). The
+// catch-up bounds only refuse more, so any gap is allowed. Cursors behind this side's copies match
+// no rule (refused). A hello at this side's copies (RAccept) is verified, its slot spent, and the
+// next send slot spent on the responder's own hello, tagged over its header and the initiator's
+// complete hello. The code burns and then spends in one call; a crash between the two leaves the
+// state RFollow produces.
+#ifdef RESTORE
+// RESTORE: unwitnessed pools follow nothing; catch-up needs every pool witnessed.
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef RESTORE | TRIM_RECORDS | TRIM_IFOLLOW | TRIM_RESYNC
+#else
+rule RFollow_A1E0:
+  let bodyI = <'H', 'IT', 'I', ~sid, %ra %+ %da, %re>
+      hI = <bodyI, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyI>)>
+  in
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>), In(hI),
+    CRA(~me, %ra) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re),
+      Followed(~me) ]->
+  [ St(~me, ~peer, 'R', %sa, %se, %ra %+ %da, %re, <'ep', ~ep, 'yes'>),
+    CRA(~me, %ra %+ %da) ]
+#endif
+
+#ifdef RESTORE
+// RESTORE: unwitnessed pools follow nothing; catch-up needs every pool witnessed.
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef RESTORE | TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC
+#else
+rule RFollow_A0E1:
+  let bodyI = <'H', 'IT', 'I', ~sid, %ra, %re %+ %de>
+      hI = <bodyI, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyI>)>
+  in
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>), In(hI),
+    CRE(~me, %re) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re %+ %de),
+      Followed(~me) ]->
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re %+ %de, <'ep', ~ep, 'yes'>),
+    CRE(~me, %re %+ %de) ]
+#endif
+
+#ifdef RESTORE
+// RESTORE: unwitnessed pools follow nothing; catch-up needs every pool witnessed.
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef RESTORE | TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC
+#else
+rule RFollow_A1E1:
+  let bodyI = <'H', 'IT', 'I', ~sid, %ra %+ %da, %re %+ %de>
+      hI = <bodyI, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyI>)>
+  in
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>), In(hI),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re %+ %de),
+      Followed(~me) ]->
+  [ St(~me, ~peer, 'R', %sa, %se, %ra %+ %da, %re %+ %de, <'ep', ~ep, 'yes'>),
+    CRA(~me, %ra %+ %da), CRE(~me, %re %+ %de) ]
+#endif
+
+#ifdef MUT_NO_BINDING & not TRIM_LOST_HELLO
+// MUT_NO_BINDING: the responder's hello is not bound to the initiator's (neither its bytes nor its session id).
+rule RAccept:
+  let bodyI = <'H', 'IT', 'I', ~sid, %ra, %re>
+      hI = <bodyI, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyI>)>
+      bodyR = <'H', 'IT', 'R', ~sid, %sa, %se>
+      hR = <bodyR, mac(kh(~me, %sa), ph(~me, %sa), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>), In(hI),
+    CSA(~me, %sa), CRA(~me, %ra) ]
+  --[ SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'hello'), UseAuth(~me, %sa, 'hello'), RAccepted(~peer, ~me, ~sid, hI, hR) ]->
+  [ St(~me, ~peer, 'R', %sa %+ %1, %se, %ra %+ %1, %re,
+       <'rw', ~ep, ~sid, kh(~me, %sa), kh(~peer, %ra), hI, hR>),
+    RTok(~me, ~sid), Out(hR),
+    CSA(~me, %sa %+ %1), CRA(~me, %ra %+ %1) ]
+#endif
+#ifdef MUT_NO_TRANSCRIPT & not TRIM_LOST_HELLO
+// MUT_NO_TRANSCRIPT: no transcript binding; the session id is still checked.
+rule RAccept:
+  let bodyI = <'H', 'IT', 'I', ~sid, %ra, %re>
+      hI = <bodyI, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyI>)>
+      bodyR = <'H', 'IT', 'R', ~sid, %sa, %se>
+      hR = <bodyR, mac(kh(~me, %sa), ph(~me, %sa), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>), In(hI),
+    CSA(~me, %sa), CRA(~me, %ra) ]
+  --[ SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'hello'), UseAuth(~me, %sa, 'hello'), RAccepted(~peer, ~me, ~sid, hI, hR) ]->
+  [ St(~me, ~peer, 'R', %sa %+ %1, %se, %ra %+ %1, %re,
+       <'rw', ~ep, ~sid, kh(~me, %sa), kh(~peer, %ra), hI, hR>),
+    RTok(~me, ~sid), Out(hR),
+    CSA(~me, %sa %+ %1), CRA(~me, %ra %+ %1) ]
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_BINDING | MUT_NO_TRANSCRIPT | TRIM_LOST_HELLO
+#else
+rule RAccept:
+  let bodyI = <'H', 'IT', 'I', ~sid, %ra, %re>
+      hI = <bodyI, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyI>)>
+      bodyR = <'H', 'IT', 'R', ~sid, %sa, %se>
+      hR = <bodyR, mac(kh(~me, %sa), ph(~me, %sa), <'hello', bodyR, hI>)>
+  in
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>), In(hI),
+    CSA(~me, %sa), CRA(~me, %ra) ]
+  --[ SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'hello'), UseAuth(~me, %sa, 'hello'), RAccepted(~peer, ~me, ~sid, hI, hR) ]->
+  [ St(~me, ~peer, 'R', %sa %+ %1, %se, %ra %+ %1, %re,
+       <'rw', ~ep, ~sid, kh(~me, %sa), kh(~peer, %ra), hI, hR>),
+    RTok(~me, ~sid), Out(hR),
+    CSA(~me, %sa %+ %1), CRA(~me, %ra %+ %1) ]
+#endif
+
+// Initiator::finish: the responder's hello must carry this session's id; checked, followed
+// (IFollow) and spent as above; then the finished message under the session key with the next send
+// slot's pad, tagged over both complete hellos.
+#ifdef MUT_NO_BINDING & not RESTORE & not TRIM_RECORDS & not TRIM_CATCH_UP & not TRIM_RESYNC
+// MUT_NO_BINDING: the responder's hello is not bound to the initiator's (neither its bytes nor its session id).
+rule IFollow_A1E0:
+  let bodyR = <'H', 'IT', 'R', ~sid2, %ra %+ %da, %re>
+      hR = <bodyR, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra %+ %da, %re, <'iw', ~ep, ~sid, kI, hI>),
+    CRA(~me, %ra %+ %da) ]
+#endif
+#ifdef MUT_NO_TRANSCRIPT & not RESTORE & not TRIM_RECORDS & not TRIM_CATCH_UP & not TRIM_RESYNC
+// MUT_NO_TRANSCRIPT: no transcript binding; the session id is still checked.
+rule IFollow_A1E0:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra %+ %da, %re>
+      hR = <bodyR, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra %+ %da, %re, <'iw', ~ep, ~sid, kI, hI>),
+    CRA(~me, %ra %+ %da) ]
+#endif
+#ifdef RESTORE
+// RESTORE: unwitnessed pools follow nothing; catch-up needs every pool witnessed.
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_BINDING | MUT_NO_TRANSCRIPT | RESTORE | TRIM_RECORDS | TRIM_CATCH_UP | TRIM_RESYNC
+#else
+rule IFollow_A1E0:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra %+ %da, %re>
+      hR = <bodyR, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyR, hI>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra %+ %da, %re, <'iw', ~ep, ~sid, kI, hI>),
+    CRA(~me, %ra %+ %da) ]
+#endif
+
+#ifdef MUT_NO_BINDING & not RESTORE & not TRIM_RECORDS & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC
+// MUT_NO_BINDING: the responder's hello is not bound to the initiator's (neither its bytes nor its session id).
+rule IFollow_A0E1:
+  let bodyR = <'H', 'IT', 'R', ~sid2, %ra, %re %+ %de>
+      hR = <bodyR, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re %+ %de),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re %+ %de, <'iw', ~ep, ~sid, kI, hI>),
+    CRE(~me, %re %+ %de) ]
+#endif
+#ifdef MUT_NO_TRANSCRIPT & not RESTORE & not TRIM_RECORDS & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC
+// MUT_NO_TRANSCRIPT: no transcript binding; the session id is still checked.
+rule IFollow_A0E1:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra, %re %+ %de>
+      hR = <bodyR, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re %+ %de),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re %+ %de, <'iw', ~ep, ~sid, kI, hI>),
+    CRE(~me, %re %+ %de) ]
+#endif
+#ifdef RESTORE
+// RESTORE: unwitnessed pools follow nothing; catch-up needs every pool witnessed.
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_BINDING | MUT_NO_TRANSCRIPT | RESTORE | TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC
+#else
+rule IFollow_A0E1:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra, %re %+ %de>
+      hR = <bodyR, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyR, hI>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re %+ %de),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re %+ %de, <'iw', ~ep, ~sid, kI, hI>),
+    CRE(~me, %re %+ %de) ]
+#endif
+
+#ifdef MUT_NO_BINDING & not RESTORE & not TRIM_RECORDS & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC
+// MUT_NO_BINDING: the responder's hello is not bound to the initiator's (neither its bytes nor its session id).
+rule IFollow_A1E1:
+  let bodyR = <'H', 'IT', 'R', ~sid2, %ra %+ %da, %re %+ %de>
+      hR = <bodyR, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re %+ %de),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra %+ %da, %re %+ %de, <'iw', ~ep, ~sid, kI, hI>),
+    CRA(~me, %ra %+ %da), CRE(~me, %re %+ %de) ]
+#endif
+#ifdef MUT_NO_TRANSCRIPT & not RESTORE & not TRIM_RECORDS & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC
+// MUT_NO_TRANSCRIPT: no transcript binding; the session id is still checked.
+rule IFollow_A1E1:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra %+ %da, %re %+ %de>
+      hR = <bodyR, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re %+ %de),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra %+ %da, %re %+ %de, <'iw', ~ep, ~sid, kI, hI>),
+    CRA(~me, %ra %+ %da), CRE(~me, %re %+ %de) ]
+#endif
+#ifdef RESTORE
+// RESTORE: unwitnessed pools follow nothing; catch-up needs every pool witnessed.
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_BINDING | MUT_NO_TRANSCRIPT | RESTORE | TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC
+#else
+rule IFollow_A1E1:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra %+ %da, %re %+ %de>
+      hR = <bodyR, mac(kh(~peer, %ra %+ %da), ph(~peer, %ra %+ %da), <'hello', bodyR, hI>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %da), RE(~me, %re, %re %+ %de),
+      Followed(~me), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra %+ %da, %re %+ %de, <'iw', ~ep, ~sid, kI, hI>),
+    CRA(~me, %ra %+ %da), CRE(~me, %re %+ %de) ]
+#endif
+
+#ifdef MUT_NO_BINDING & not TRIM_LOST_HELLO
+// MUT_NO_BINDING: the responder's hello is not bound to the initiator's (neither its bytes nor its session id).
+rule IFinish:
+  let bodyR = <'H', 'IT', 'R', ~sid2, %ra, %re>
+      hR = <bodyR, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyR>)>
+      fin = <'F', ~sid, mac(kI, ph(~me, %sa), <'fin', hI, hR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR), ITok(~sid),
+    CSA(~me, %sa), CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'hello'), UseAuth(~me, %sa, 'pad'), IWaitSt(~me, %se, hI),
+      IFinished(~me, ~peer, ~sid, hI, hR), SessBase(~me, ~sid, %se, %re, hI, hR) ]->
+  [ St(~me, ~peer, 'I', %sa %+ %1, %se, %ra %+ %1, %re,
+       <'ss', ~ep, ~sid, kI, kh(~peer, %ra), %1, %1, 'open', 'open', %se, %re>),
+    Out(fin),
+    CSA(~me, %sa %+ %1), CRA(~me, %ra %+ %1) ]
+#endif
+#ifdef MUT_NO_TRANSCRIPT & not TRIM_LOST_HELLO
+// MUT_NO_TRANSCRIPT: no transcript binding; the session id is still checked.
+rule IFinish:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra, %re>
+      hR = <bodyR, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyR>)>
+      fin = <'F', ~sid, mac(kI, ph(~me, %sa), <'fin', ~sid>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR), ITok(~sid),
+    CSA(~me, %sa), CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'hello'), UseAuth(~me, %sa, 'pad'), IWaitSt(~me, %se, hI),
+      IFinished(~me, ~peer, ~sid, hI, hR), SessBase(~me, ~sid, %se, %re, hI, hR) ]->
+  [ St(~me, ~peer, 'I', %sa %+ %1, %se, %ra %+ %1, %re,
+       <'ss', ~ep, ~sid, kI, kh(~peer, %ra), %1, %1, 'open', 'open', %se, %re>),
+    Out(fin),
+    CSA(~me, %sa %+ %1), CRA(~me, %ra %+ %1) ]
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_BINDING | MUT_NO_TRANSCRIPT | TRIM_LOST_HELLO
+#else
+rule IFinish:
+  let bodyR = <'H', 'IT', 'R', ~sid, %ra, %re>
+      hR = <bodyR, mac(kh(~peer, %ra), ph(~peer, %ra), <'hello', bodyR, hI>)>
+      fin = <'F', ~sid, mac(kI, ph(~me, %sa), <'fin', hI, hR>)>
+  in
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), In(hR), ITok(~sid),
+    CSA(~me, %sa), CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'hello'), UseAuth(~me, %sa, 'pad'), IWaitSt(~me, %se, hI),
+      IFinished(~me, ~peer, ~sid, hI, hR), SessBase(~me, ~sid, %se, %re, hI, hR) ]->
+  [ St(~me, ~peer, 'I', %sa %+ %1, %se, %ra %+ %1, %re,
+       <'ss', ~ep, ~sid, kI, kh(~peer, %ra), %1, %1, 'open', 'open', %se, %re>),
+    Out(fin),
+    CSA(~me, %sa %+ %1), CRA(~me, %ra %+ %1) ]
+#endif
+
+// Responder::finish: checked against the pad at this side's cursor, without spending, then spent.
+#ifdef MUT_NO_TRANSCRIPT & not TRIM_IFOLLOW & not TRIM_LOST_HELLO
+// MUT_NO_TRANSCRIPT: no transcript binding; the session id is still checked.
+rule RFinish:
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'rw', ~ep, ~sid, kR, kI, hI, hR>),
+    In(<'F', ~sid, mac(kI, ph(~peer, %ra), <'fin', ~sid>)>), RTok(~me, ~sid),
+    CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'pad'), RFinished(~peer, ~me, ~sid, hI, hR), SessBase(~me, ~sid, %se, %re, hI, hR) ]->
+  [ St(~me, ~peer, 'R', %sa, %se, %ra %+ %1, %re,
+       <'ss', ~ep, ~sid, kR, kI, %1, %1, 'open', 'open', %se, %re>),
+    CRA(~me, %ra %+ %1) ]
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_TRANSCRIPT | TRIM_IFOLLOW | TRIM_LOST_HELLO
+#else
+rule RFinish:
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'rw', ~ep, ~sid, kR, kI, hI, hR>),
+    In(<'F', ~sid, mac(kI, ph(~peer, %ra), <'fin', hI, hR>)>), RTok(~me, ~sid),
+    CRA(~me, %ra) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re),
+      RecvUse(~peer, %ra, 'pad'), RFinished(~peer, ~me, ~sid, hI, hR), SessBase(~me, ~sid, %se, %re, hI, hR) ]->
+  [ St(~me, ~peer, 'R', %sa, %se, %ra %+ %1, %re,
+       <'ss', ~ep, ~sid, kR, kI, %1, %1, 'open', 'open', %se, %re>),
+    CRA(~me, %ra %+ %1) ]
+#endif
+
+// abandon and into_endpoint give the pools back. With witnessed pools the endpoint stays synced;
+// without a restore, an unwitnessed endpoint's behaviours (it follows nothing and resyncs first)
+// are a subset of these.
+#ifdef RESTORE & not TRIM_RECORDS & not TRIM_RESYNC & not TRIM_BOTH_RESTORED
+// RESTORE: an unwitnessed endpoint given back by abandon must resync first.
+rule IAbandon:
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), ITok(~sid) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Abandoned(~me, ~sid), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'ep', ~ep, 'no'>) ]
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef RESTORE | TRIM_RECORDS | TRIM_RESYNC | TRIM_BOTH_RESTORED
+#else
+rule IAbandon:
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'iw', ~ep, ~sid, kI, hI>), ITok(~sid) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Abandoned(~me, ~sid), IWaitSt(~me, %se, hI) ]->
+  [ St(~me, ~peer, 'I', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>) ]
+#endif
+
+#ifdef RESTORE & not TRIM_RECORDS & not TRIM_CATCH_UP & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// RESTORE: an unwitnessed endpoint given back by abandon must resync first.
+rule RAbandon:
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'rw', ~ep, ~sid, kR, kI, hI, hR>), RTok(~me, ~sid) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Abandoned(~me, ~sid) ]->
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'no'>) ]
+#endif
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef RESTORE | TRIM_RECORDS | TRIM_CATCH_UP | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule RAbandon:
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'rw', ~ep, ~sid, kR, kI, hI, hR>), RTok(~me, ~sid) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Abandoned(~me, ~sid) ]->
+  [ St(~me, ~peer, 'R', %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>) ]
+#endif
+
+// A restart, or a handshake that failed and dropped the endpoint: the party is reopened from any
+// mode, unsynced, in a new epoch (its requests and session keys are gone). The pools keep their
+// cursors.
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Reopen:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, mode), Fr(~ep2) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Reopened(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep2, 'no'>), !Epoch(~me, $r, ~ep2) ]
+#endif
+
+// Any cursor of an endpoint may move forward without being used: a witnessed pool reopens at its
+// witness floor, and a failure part way through a seal, a finish, a catch-up or a resync leaves some
+// cursors spent and others not, with the endpoint reopened, or given back by into_endpoint, or kept
+// (a failed resync), synced or not. One rule per cursor; the gap is any number.
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Waste_SA:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), In(%g),
+    CSA(~me, %sa) ]
+  --[ SA(~me, %sa, %sa %+ %g), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Wasted(~me) ]->
+  [ St(~me, ~peer, $r, %sa %+ %g, %se, %ra, %re, <'ep', ~ep, syn>),
+    CSA(~me, %sa %+ %g) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Waste_SE:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), In(%g),
+    CSE(~me, %se) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se %+ %g),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Wasted(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se %+ %g, %ra, %re, <'ep', ~ep, syn>),
+    CSE(~me, %se %+ %g) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Waste_RA:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), In(%g),
+    CRA(~me, %ra) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %g), RE(~me, %re, %re),
+      Wasted(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %g, %re, <'ep', ~ep, syn>),
+    CRA(~me, %ra %+ %g) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Waste_RE:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), In(%g),
+    CRE(~me, %re) ]
+  --[ SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re %+ %g),
+      Wasted(~me) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re %+ %g, <'ep', ~ep, syn>),
+    CRE(~me, %re %+ %g) ]
+#endif
+
+#ifdef TRIM_RECORDS
+// TRIM_RECORDS: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RECORDS | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_LOST_HELLO
+#else
+rule IntoEndpoint:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, rc, %se0, %re0>) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      Ended(~me, ~sid) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, 'yes'>) ]
+#endif
+
+/* ---------------------------------------------------------------- records */
+
+// Session::seal: a fresh frame encrypted with the next encryption segment; the tag, under the
+// session key with the next slot's pad, covers the header and the ciphertext.
+#ifdef MUT_NO_DIR & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_LOST_HELLO
+// MUT_NO_DIR: records carry no direction and the receiver checks none.
+rule Seal:
+  let hdr = <'rec', ~sid, %ss, otp(<'data', ~m>, eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>), Fr(~m),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, <'data', ~m>, %se), SentData(~m) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'open', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), hdr)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+#ifdef MUT_NO_SEQ & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_LOST_HELLO
+// MUT_NO_SEQ: records carry no sequence number and the receiver checks none.
+rule Seal:
+  let hdr = <'rec', ~sid, $r, otp(<'data', ~m>, eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>), Fr(~m),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, <'data', ~m>, %se), SentData(~m) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'open', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), hdr)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+#ifdef MUT_CT_UNTAGGED & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_LOST_HELLO
+// MUT_CT_UNTAGGED: the record tag does not cover the ciphertext.
+rule Seal:
+  let hdr = <'rec', ~sid, $r, %ss, otp(<'data', ~m>, eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>), Fr(~m),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, <'data', ~m>, %se), SentData(~m) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'open', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), <'rec', ~sid, $r, %ss>)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_DIR | MUT_NO_SEQ | MUT_CT_UNTAGGED | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_LOST_HELLO
+#else
+rule Seal:
+  let hdr = <'rec', ~sid, $r, %ss, otp(<'data', ~m>, eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>), Fr(~m),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, <'data', ~m>, %se), SentData(~m) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'open', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), hdr)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+
+// Session::close: the authenticated close record; nothing more is sent in this direction.
+#ifdef MUT_NO_DIR & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_NO_DIR: records carry no direction and the receiver checks none.
+rule Close:
+  let hdr = <'rec', ~sid, %ss, otp('close', eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, 'close', %se) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'closed', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), hdr)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+#ifdef MUT_NO_SEQ & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_NO_SEQ: records carry no sequence number and the receiver checks none.
+rule Close:
+  let hdr = <'rec', ~sid, $r, otp('close', eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, 'close', %se) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'closed', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), hdr)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+#ifdef MUT_CT_UNTAGGED & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_CT_UNTAGGED: the record tag does not cover the ciphertext.
+rule Close:
+  let hdr = <'rec', ~sid, $r, %ss, otp('close', eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, 'close', %se) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'closed', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), <'rec', ~sid, $r, %ss>)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_DIR | MUT_NO_SEQ | MUT_CT_UNTAGGED | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Close:
+  let hdr = <'rec', ~sid, $r, %ss, otp('close', eh(~me, %se))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, 'open', rc, %se0, %re0>),
+    CSA(~me, %sa), CSE(~me, %se) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa %+ %1), SE(~me, %se, %se %+ %1),
+      RA(~me, %ra, %ra), RE(~me, %re, %re),
+      UseAuth(~me, %sa, 'pad'), UseEnc(~me, %se),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Sent(~me, ~sid, %ss, 'close', %se) ]->
+  [ St(~me, ~peer, $r, %sa %+ %1, %se %+ %1, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss %+ %1, %rs, 'closed', rc, %se0, %re0>),
+    Out(<hdr, mac(ks, ph(~me, %sa), hdr)>),
+    CSA(~me, %sa %+ %1), CSE(~me, %se %+ %1) ]
+#endif
+
+// Session::open: session id, direction and sequence number must be this session's next; the tag is
+// checked against the pad at this side's cursor, without spending; then both pads are spent and the
+// frame decrypted with the segment at this side's encryption cursor. Whatever that gives is
+// received. A record that decrypts to the close frame also ends the peer's direction (OpenClose).
+#ifdef MUT_NO_DIR & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_NO_DIR: records carry no direction and the receiver checks none.
+rule Open:
+  let hdr = <'rec', ~sid, %rs, ct>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), hdr)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      RecvUse(~peer, %ra, 'pad'),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, dec(ct, eh(~peer, %re)), %re) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'open', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+#ifdef MUT_NO_SEQ & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_NO_SEQ: records carry no sequence number and the receiver checks none.
+rule Open:
+  let hdr = <'rec', ~sid, $q, ct>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), hdr)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      IsPeer($r, $q), RecvUse(~peer, %ra, 'pad'),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, dec(ct, eh(~peer, %re)), %re) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'open', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+#ifdef MUT_CT_UNTAGGED & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_CT_UNTAGGED: the record tag does not cover the ciphertext.
+rule Open:
+  let hdr = <'rec', ~sid, $q, %rs, ct>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), <'rec', ~sid, $q, %rs>)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      IsPeer($r, $q), RecvUse(~peer, %ra, 'pad'), OpenedCt(~peer, ~sid, %rs, ct),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, dec(ct, eh(~peer, %re)), %re) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'open', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_DIR | MUT_NO_SEQ | MUT_CT_UNTAGGED | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule Open:
+  let hdr = <'rec', ~sid, $q, %rs, ct>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), hdr)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      IsPeer($r, $q), RecvUse(~peer, %ra, 'pad'),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, dec(ct, eh(~peer, %re)), %re) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'open', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+
+#ifdef MUT_NO_DIR & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_NO_DIR: records carry no direction and the receiver checks none.
+rule OpenClose:
+  let hdr = <'rec', ~sid, %rs, otp('close', eh(~peer, %re))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), hdr)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      RecvUse(~peer, %ra, 'pad'),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, 'close', %re), ClosedBy(~peer, ~sid, %rs) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'closed', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+#ifdef MUT_NO_SEQ & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_NO_SEQ: records carry no sequence number and the receiver checks none.
+rule OpenClose:
+  let hdr = <'rec', ~sid, $q, otp('close', eh(~peer, %re))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), hdr)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      IsPeer($r, $q), RecvUse(~peer, %ra, 'pad'),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, 'close', %re), ClosedBy(~peer, ~sid, %rs) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'closed', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+#ifdef MUT_CT_UNTAGGED & not TRIM_CATCH_UP & not TRIM_IFOLLOW & not TRIM_RESYNC & not TRIM_LOST_HELLO & not TRIM_BOTH_RESTORED
+// MUT_CT_UNTAGGED: the record tag does not cover the ciphertext.
+rule OpenClose:
+  let hdr = <'rec', ~sid, $q, %rs, otp('close', eh(~peer, %re))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), <'rec', ~sid, $q, %rs>)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      IsPeer($r, $q), RecvUse(~peer, %ra, 'pad'),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, 'close', %re), ClosedBy(~peer, ~sid, %rs) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'closed', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+#ifdef TRIM_CATCH_UP
+// TRIM_CATCH_UP: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_IFOLLOW
+// TRIM_IFOLLOW: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_RESYNC
+// TRIM_RESYNC: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_LOST_HELLO
+// TRIM_LOST_HELLO: not used by the trace its existence lemma asks for.
+#endif
+#ifdef TRIM_BOTH_RESTORED
+// TRIM_BOTH_RESTORED: not used by the trace its existence lemma asks for.
+#endif
+#ifdef MUT_NO_DIR | MUT_NO_SEQ | MUT_CT_UNTAGGED | TRIM_CATCH_UP | TRIM_IFOLLOW | TRIM_RESYNC | TRIM_LOST_HELLO | TRIM_BOTH_RESTORED
+#else
+rule OpenClose:
+  let hdr = <'rec', ~sid, $q, %rs, otp('close', eh(~peer, %re))>
+  in
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<hdr, mac(kr, ph(~peer, %ra), hdr)>),
+    CRA(~me, %ra), CRE(~me, %re) ]
+  --[ InSession(~sid), SA(~me, %sa, %sa), SE(~me, %se, %se),
+      RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1),
+      IsPeer($r, $q), RecvUse(~peer, %ra, 'pad'),
+      SessSt(~me, ~sid, %ss, %rs, %se, %re, %se0, %re0),
+      Received(~peer, ~me, ~sid, %rs, 'close', %re), ClosedBy(~peer, ~sid, %rs) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs %+ %1, sc, 'closed', %se0, %re0>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+
+#ifdef MUT_CONSUME_FIRST
+// MUT_CONSUME_FIRST: the receiver spends the slot and the segment before it checks the tag; a record
+// that then fails ends the session and gives the pools back.
+rule OpenSpendFirst:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re,
+       <'ss', ~ep, ~sid, ks, kr, %ss, %rs, sc, 'open', %se0, %re0>),
+    In(<<'rec', ~sid, $q, %rs, ct>, tag>), CRA(~me, %ra), CRE(~me, %re) ]
+  --[ IsPeer($r, $q), RecvUse(~peer, %ra, 'pad'), SpentFirst(~peer, ct, tag),
+      SA(~me, %sa, %sa), SE(~me, %se, %se), RA(~me, %ra, %ra %+ %1), RE(~me, %re, %re %+ %1) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra %+ %1, %re %+ %1, <'ep', ~ep, 'yes'>),
+    CRA(~me, %ra %+ %1), CRE(~me, %re %+ %1) ]
+#endif
+
+#ifdef RESTORE
+// A backup of a party's pools, taken while it is an endpoint: its four cursors.
+rule Backup:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>) ]
+  --[ BackedUp(~me),
+      SA(~me, %sa, %sa), SE(~me, %se, %se), RA(~me, %ra, %ra), RE(~me, %re, %re) ]->
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), !Bk(~me, %sa, %se, %ra, %re) ]
+
+// Restoring it (known issue #1): the pools go back to the backup's cursors, whatever was spent
+// since, and the endpoint is reopened: unsynced, in a new epoch, so requests made before are gone.
+rule Restore:
+  [ St(~me, ~peer, $r, %sa, %se, %ra, %re, <'ep', ~ep, syn>), !Bk(~me, %a, %b, %c, %d), Fr(~ep2),
+    CSA(~me, %sa), CSE(~me, %se), CRA(~me, %ra), CRE(~me, %re) ]
+  --[ Restored(~me), RestoredTo(~me, %a, %b, %c, %d),
+      SA(~me, %sa, %a), SE(~me, %se, %b), RA(~me, %ra, %c), RE(~me, %re, %d) ]->
+  [ St(~me, ~peer, $r, %a, %b, %c, %d, <'ep', ~ep2, 'no'>), !Epoch(~me, $r, ~ep2),
+    CSA(~me, %a), CSE(~me, %b), CRA(~me, %c), CRE(~me, %d) ]
+#endif
+
+/* ---------------------------------------------------------------- lemmas */
+
+#ifdef TRIM_RECORDS
+// Run with -D=TRIM_RECORDS (rules this trace does not use removed).
+// A record each way, each decrypted to what was sent.
+lemma reach_records:
+  exists-trace
+  "Ex dI dR sid f g #a #b #c #d. Sent(dI, sid, %1, f, %1)@a & Received(dI, dR, sid, %1, f, %1)@b
+   & Sent(dR, sid, %1, g, %1)@c & Received(dR, dI, sid, %1, g, %1)@d
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & (All x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x ==> x3 = %1)
+   & not (Ex x1 x2 #x. Abandoned(x1, x2)@x)
+   & not (Ex x1 x2 #x. Ended(x1, x2)@x)
+   & not (Ex x1 x2 #x. ResyncStarted(x1, x2)@x)
+   & not (Ex x1 #x. Answered(x1)@x)
+   & not (Ex x1 #x. Followed(x1)@x)"
+#endif
+
+#ifdef TRIM_CATCH_UP
+// Run with -D=TRIM_CATCH_UP.
+// A hello that was never answered is followed at the next attempt: the initiator gives up after its
+// hello at slot 1, the responder burns forward past that slot to the second hello and the handshake
+// completes.
+lemma reach_catch_up:
+  exists-trace
+  "Ex dI dR sid1 sid2 t u #a #c #b. Abandoned(dI, sid1)@a & Followed(dR)@c & #a < #c & #c < #b
+   & RFinished(dI, dR, sid2, <<'H', 'IT', 'I', sid2, %1 %+ %1, %1>, t>, <<'H', 'IT', 'R', sid2, %1, %1>, u>)@b
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & not (Ex x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x)
+   & not (Ex x1 x6 x2 x3 x4 x5 #x. Received(x1, x6, x2, x3, x4, x5)@x)
+   & not (Ex x1 x2 #x. Ended(x1, x2)@x)
+   & not (Ex x1 x2 #x. ResyncStarted(x1, x2)@x)
+   & not (Ex x1 #x. Answered(x1)@x)"
+#endif
+
+#ifdef TRIM_RECORDS
+// A close record is received: the peer's direction ends cleanly.
+lemma reach_close:
+  exists-trace
+  "Ex dI dR sid t u #c #f. ClosedBy(dI, sid, %1)@c
+   & IFinished(dI, dR, sid, <<'H', 'IT', 'I', sid, %1, %1>, t>, <<'H', 'IT', 'R', sid, %1, %1>, u>)@f
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & (All x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x ==> x3 = %1)"
+#endif
+
+#ifdef TRIM_IFOLLOW
+// Run with -D=TRIM_IFOLLOW. The responder's first hello is lost and both give up; the initiator
+// follows the responder's next hello, which is one slot ahead of its copy.
+lemma reach_initiator_follows:
+  exists-trace
+  "Ex dI dR s2 t u #c #f. Followed(dI)@c & #c < #f
+   & IFinished(dI, dR, s2, <<'H', 'IT', 'I', s2, %1 %+ %1, %1>, t>,
+               <<'H', 'IT', 'R', s2, %1 %+ %1, %1>, u>)@f
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)"
+#endif
+
+#ifdef TRIM_RESYNC
+// Run with -D=TRIM_RESYNC. The initiator's first record is lost and both sessions end; the
+// responder asks for a resync, burns forward to the initiator's response slot and encryption
+// cursor, and the next handshake completes.
+lemma reach_resync_heals:
+  exists-trace
+  "Ex dI dR s2 t u #c #f. Followed(dR)@c & #c < #f
+   & RFinished(dI, dR, s2, <<'H', 'IT', 'I', s2, %1 %+ %1 %+ %1 %+ %1 %+ %1, %1 %+ %1>, t>,
+               <<'H', 'IT', 'R', s2, %1 %+ %1, %1>, u>)@f
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & (All x1 #x #y. Answered(x1)@x & Answered(x1)@y ==> #x = #y)
+   & (All x1 x2 x3 #x #y. ResyncStarted(x1, x2)@x & ResyncStarted(x1, x3)@y ==> #x = #y)
+   & (All x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x ==> x3 = %1)"
+#endif
+
+// Mutations that should break a property: each is checked by finding the attack as a trace, in a
+// trimmed configuration, before any reuse lemma is in force.
+#ifdef MUT_NO_BINDING
+// Run with -D=MUT_NO_BINDING -D=TRIM_CATCH_UP. The initiator gives up its first hello; the responder's
+// hello for that first session then completes the second.
+lemma mut_no_binding_attack:
+  exists-trace
+  "Ex dI dR s1 s2 t1 t2 u #a #b. not (s1 = s2)
+   & RAccepted(dI, dR, s1, <<'H', 'IT', 'I', s1, %1, %1>, t1>, <<'H', 'IT', 'R', s1, %1, %1>, u>)@a
+   & IFinished(dI, dR, s2, <<'H', 'IT', 'I', s2, %1 %+ %1, %1>, t2>, <<'H', 'IT', 'R', s1, %1, %1>, u>)@b
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)"
+#endif
+
+#ifdef MUT_CONSUME_FIRST
+// Run with -D=MUT_CONSUME_FIRST -D=TRIM_RECORDS. The responder spends the slot after the finished
+// message on a record its peer never sent.
+lemma mut_consume_first_attack:
+  exists-trace
+  "Ex d #i. RecvUse(d, %1 %+ %1 %+ %1, 'pad')@i & SpentFirst(d, 'junk', 'junk')@i
+   & not (Ex x #j. UseAuth(d, %1 %+ %1 %+ %1, x)@j)
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & not (Ex x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x)"
+#endif
+
+#ifdef MUT_CT_UNTAGGED
+// Run with -D=MUT_CT_UNTAGGED -D=TRIM_RECORDS. The first record is accepted with the adversary's
+// ciphertext under the sender's tag, so it decrypts to something the sender never sent.
+lemma mut_ct_untagged_attack:
+  exists-trace
+  "Ex dI dR sid g t u #i #j #f. Sent(dI, sid, %1, g, %1)@j & OpenedCt(dI, sid, %1, 'junk')@i
+   & IFinished(dI, dR, sid, <<'H', 'IT', 'I', sid, %1, %1>, t>, <<'H', 'IT', 'R', sid, %1, %1>, u>)@f
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & (All x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x ==> x3 = %1)"
+#endif
+
+
+#ifdef RESTORE
+// RESTORE: the lemmas below do not hold once pools can be restored, and are left out.
+#else
+
+// Sanity first, so that no reuse lemma slows the search for a trace. Each pins the positions of
+// the trace it asks for and rules out steps that trace does not need, which keeps the search short.
+lemma reach_handshake:
+  exists-trace
+  "Ex dI dR sid t u #a #b.
+     RFinished(dI, dR, sid, <<'H', 'IT', 'I', sid, %1, %1>, t>, <<'H', 'IT', 'R', sid, %1, %1>, u>)@a
+   & IFinished(dI, dR, sid, <<'H', 'IT', 'I', sid, %1, %1>, t>, <<'H', 'IT', 'R', sid, %1, %1>, u>)@b
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & not (Ex x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x)
+   & not (Ex x1 x6 x2 x3 x4 x5 #x. Received(x1, x6, x2, x3, x4, x5)@x)
+   & not (Ex x1 x2 #x. Abandoned(x1, x2)@x)
+   & not (Ex x1 x2 #x. Ended(x1, x2)@x)
+   & not (Ex x1 x2 #x. ResyncStarted(x1, x2)@x)
+   & not (Ex x1 #x. Answered(x1)@x)
+   & not (Ex x1 #x. Followed(x1)@x)"
+
+// Helper lemmas come before the lemmas that use them: a lemma can use only those above it.
+
+// A3, position discipline: a sender uses each slot of its authentication pool once, in one role,
+// and each encryption segment once.
+lemma no_auth_reuse [reuse]:
+  "All d n x y #i #j. UseAuth(d, n, x)@i & UseAuth(d, n, y)@j ==> #i = #j"
+
+lemma no_enc_reuse [reuse]:
+  "All d n #i #j. UseEnc(d, n)@i & UseEnc(d, n)@j ==> #i = #j"
+
+// Every session id a party holds was chosen by an initiator's start.
+lemma sid_origin [use_induction, reuse]:
+  "All sid #i. InSession(sid)@i ==> Ex #j. SidCreated(sid)@j & #j < #i"
+
+// While the initiator waits, it holds the hello it started with, and its send encryption cursor is
+// the one that hello named.
+lemma iw_inv [use_induction, reuse]:
+  "All d se hI #i. IWaitSt(d, se, hI)@i
+   ==> Ex dR sid a t #k. IStarted(d, dR, sid, hI)@k & #k < #i & hI = <<'H', 'IT', 'I', sid, a, se>, t>"
+
+// A session started with a SessBase.
+lemma sess_base [use_induction, reuse]:
+  "All d sid %ss %rs %se %re %se0 %re0 #i. SessSt(d, sid, %ss, %rs, %se, %re, %se0, %re0)@i
+   ==> Ex hI hR #j. SessBase(d, sid, %se0, %re0, hI, hR)@j & #j < #i"
+
+// Until a session sends, its send encryption cursor is where it started; after it sent record n,
+// the cursor is one past the segment record n used. The same for receiving. Stated one record at a
+// time, so that no proof has to solve a sum of two unknowns, and with the case split explicit, so
+// that the lemma applies to any sequence number.
+lemma sess_send [use_induction, reuse]:
+  "All d sid %ss %rs %se %re %se0 %re0 #i. SessSt(d, sid, %ss, %rs, %se, %re, %se0, %re0)@i
+   ==> (%ss = %1 & %se = %se0)
+     | (Ex %n g %y #j. %ss = %n %+ %1 & Sent(d, sid, %n, g, %y)@j & #j < #i & %se = %y %+ %1)"
+
+lemma sess_recv [use_induction, reuse]:
+  "All d sid %ss %rs %se %re %se0 %re0 #i. SessSt(d, sid, %ss, %rs, %se, %re, %se0, %re0)@i
+   ==> (%rs = %1 & %re = %re0)
+     | (Ex dS f %n %x #j. %rs = %n %+ %1 & Received(dS, d, sid, %n, f, %x)@j & #j < #i
+        & %re = %x %+ %1)"
+
+// A receiver uses a slot only in the role its sender used it for (hello, pad, sync).
+lemma recv_matches_send:
+  "All d n x #i. RecvUse(d, n, x)@i ==> Ex #j. UseAuth(d, n, x)@j & #j < #i"
+
+// P7. The responder accepts only the initiator's own hello, byte for byte, and each at most once.
+lemma resp_hello_genuine [reuse]:
+  "All dI dR sid hI hR #i. RAccepted(dI, dR, sid, hI, hR)@i
+   ==> Ex dR2 #j. IStarted(dI, dR2, sid, hI)@j & #j < #i"
+
+lemma resp_hello_once [reuse]:
+  "All dI dR sid hI hR hR2 #i #j. RAccepted(dI, dR, sid, hI, hR)@i & RAccepted(dI, dR, sid, hI, hR2)@j
+   ==> #i = #j"
+
+// P7. The initiator finishes only with the hello its peer made in answer to exactly its own.
+lemma init_agreement [reuse]:
+  "All dI dR sid hI hR #i. IFinished(dI, dR, sid, hI, hR)@i
+   ==> Ex #j. RAccepted(dI, dR, sid, hI, hR)@j & #j < #i"
+
+// P7. The responder finishes only if the initiator finished on the same two hellos.
+lemma resp_agreement [reuse]:
+  "All dI dR sid hI hR #i. RFinished(dI, dR, sid, hI, hR)@i
+   ==> Ex dR2 #j. IFinished(dI, dR2, sid, hI, hR)@j & #j < #i"
+
+// Where each side of a session starts: the initiator at the encryption cursors its own hello and
+// the responder's hello named, and the responder the same way round.
+lemma base_init [reuse]:
+  "All d sid se0 re0 hI hR #i. SessBase(d, sid, se0, re0, hI, hR)@i
+     & (Ex dR #k. IFinished(d, dR, sid, hI, hR)@k & #k = #i)
+   ==> (Ex a t. hI = <<'H', 'IT', 'I', sid, a, se0>, t>)
+     & (Ex b u. hR = <<'H', 'IT', 'R', sid, b, re0>, u>)"
+
+lemma base_resp [reuse]:
+  "All d sid se0 re0 hI hR #i. SessBase(d, sid, se0, re0, hI, hR)@i
+     & (Ex dI #k. RFinished(dI, d, sid, hI, hR)@k & #k = #i)
+   ==> (Ex a t. hI = <<'H', 'IT', 'I', sid, a, re0>, t>)
+     & (Ex b u. hR = <<'H', 'IT', 'R', sid, b, se0>, u>)"
+
+// Records. The receiver of record n of a direction decrypts it with the segment its sender used.
+lemma enc_lockstep [use_induction, reuse]:
+  "All dS dR sid %n f %x g %y #i #j. Received(dS, dR, sid, %n, f, %x)@i & Sent(dS, sid, %n, g, %y)@j
+   ==> %x = %y"
+
+// Every record accepted is the record its sender sent with that sequence number, in that session
+// and direction, decrypted to what was sent: in the order sent, with reflection and replay from
+// another session refused. Each is accepted once.
+lemma record_agreement [reuse]:
+  "All dS dR sid n f x #i. Received(dS, dR, sid, n, f, x)@i ==> Ex #j. Sent(dS, sid, n, f, x)@j & #j < #i"
+
+// A party starts each session at most once.
+lemma base_once [reuse]:
+  "All d sid a b c e hI hR hI2 hR2 #i #j. SessBase(d, sid, a, b, hI, hR)@i & SessBase(d, sid, c, e, hI2, hR2)@j
+   ==> #i = #j"
+
+// A sender sends record n of a session once.
+lemma sent_once [use_induction, reuse]:
+  "All d sid %n f g %x %y #i #j. Sent(d, sid, %n, f, %x)@i & Sent(d, sid, %n, g, %y)@j ==> #i = #j"
+
+lemma record_once:
+  "All dS dR sid n f g x y #i #j. Received(dS, dR, sid, n, f, x)@i & Received(dS, dR, sid, n, g, y)@j
+   ==> #i = #j"
+
+// P6, symbolically: the data of a record stays secret.
+lemma data_secret:
+  "All m #i. SentData(m)@i ==> not (Ex #j. K(m)@j)"
+
+
+#endif
+
+#ifdef RESTORE
+// Known issue #1, both parties restored to the same moment: a segment of a send pool is used twice.
+lemma restore_both_reuse_pad:
+  exists-trace
+  "Ex d p #i #j #a #b. UseEnc(d, %1)@i & UseEnc(d, %1)@j & #i < #j
+   & RestoredTo(d, %1, %1, %1, %1)@a & RestoredTo(p, %1, %1, %1, %1)@b & not (d = p)
+   & (Ex s1 s2 t1 u1 t2 u2 #f1 #f2. #f1 < #a & #b < #f2
+      & IFinished(d, p, s1, <<'H', 'IT', 'I', s1, %1, %1>, t1>, <<'H', 'IT', 'R', s1, %1, %1>, u1>)@f1
+      & IFinished(d, p, s2, <<'H', 'IT', 'I', s2, %1 %+ %1, %1>, t2>,
+                  <<'H', 'IT', 'R', s2, %1 %+ %1, %1>, u2>)@f2)
+   & (All x1 #x #y. BackedUp(x1)@x & BackedUp(x1)@y ==> #x = #y)
+   & (All x1 #x #y. Restored(x1)@x & Restored(x1)@y ==> #x = #y)
+   & (All x1 #x #y. Answered(x1)@x & Answered(x1)@y ==> #x = #y)
+   & (All x1 x2 x3 #x #y. ResyncStarted(x1, x2)@x & ResyncStarted(x1, x3)@y ==> #x = #y)
+   & (All a2 b2 c2 d2 #x #y. Lane(a2, b2)@x & Lane(c2, d2)@y ==> #x = #y)
+   & (All x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x ==> x3 = %1)
+   & not (Ex x1 x6 x2 x3 x4 x5 #x. Received(x1, x6, x2, x3, x4, x5)@x)
+   & not (Ex x1 x2 #x. Abandoned(x1, x2)@x)"
+
+// Known issue #1, a hello lost before its sender is restored: after a resync the next hello uses
+// the same slot. Only one party is restored.
+lemma restore_lost_hello_reuses_slot:
+  exists-trace
+  "Ex d #i #j #r. UseAuth(d, %1, 'hello')@i & UseAuth(d, %1, 'hello')@j & #i < #r & #r < #j
+   & RestoredTo(d, %1, %1, %1, %1)@r & (All p #x. Restored(p)@x ==> p = d)
+   & (All x1 #x #y. BackedUp(x1)@x & BackedUp(x1)@y ==> #x = #y)
+   & (All x1 #x #y. Restored(x1)@x & Restored(x1)@y ==> #x = #y)
+   & (All x1 #x #y. Answered(x1)@x & Answered(x1)@y ==> #x = #y)
+   & (All x1 x2 x3 #x #y. ResyncStarted(x1, x2)@x & ResyncStarted(x1, x3)@y ==> #x = #y)
+   & (All a2 b2 c2 d2 #x #y. Lane(a2, b2)@x & Lane(c2, d2)@y ==> #x = #y)
+   & not (Ex x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x)
+   & not (Ex x1 x6 x2 x3 x4 x5 #x. Received(x1, x6, x2, x3, x4, x5)@x)
+   & not (Ex x1 x6 x2 x3 x4 #x. IFinished(x1, x6, x2, x3, x4)@x)"
+#endif
+
+end

@@ -1,0 +1,22 @@
+# Expected results of check.sh: configuration, lemma, outcome.
+# A configuration is base, or switches joined by commas. A lemma of * means every lemma of the
+# configuration, each in its own run, must be verified. For an exists-trace lemma, verified means a
+# trace was found: for the RESTORE and MUT_ lemmas, the attack.
+
+# The model.
+base                            *                               verified  21
+TRIM_RECORDS                    reach_records                   verified
+TRIM_RECORDS                    reach_close                     verified
+TRIM_CATCH_UP                   reach_catch_up                  verified
+TRIM_IFOLLOW                    reach_initiator_follows         verified
+
+# Known issue #1: the model finds the known restore attack.
+RESTORE,TRIM_LOST_HELLO         restore_lost_hello_reuses_slot  verified
+
+# Mutations that must produce an attack.
+MUT_NO_BINDING,TRIM_CATCH_UP    mut_no_binding_attack           verified
+MUT_CONSUME_FIRST,TRIM_RECORDS  mut_consume_first_attack        verified
+MUT_CT_UNTAGGED,TRIM_RECORDS    mut_ct_untagged_attack          verified
+
+# Mutations that the model shows to be harmless: every lemma still holds without the protection.
+MUT_NO_DIR                      *                               verified  21
