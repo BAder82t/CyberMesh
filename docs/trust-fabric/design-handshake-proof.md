@@ -1,12 +1,12 @@
 # Design: a security statement, proofs and a machine-checked model for the transport (known issue #3)
 
-Status: **accepted as proposed; step 1 is done** (`security-statement.md`), steps 2 to 6 are not
-started. Experimental, unaudited. Known issue #3 asks for "a composable
-security statement and proof for the whole protocol, and a machine-checked model". This design
-produces the statement, machine-checked proofs of its mathematical core and a machine-checked model of
-the protocol. It **does not close #3**: closing needs an independent review of all three, and the
-assumptions it states (no restore, provenance) are known issues #1 and #4. Erasure (#5) matters only
-for past traffic after a compromise, which the statement does not claim.
+Status: **accepted as proposed; steps 1 and 2 are done** (`security-statement.md`,
+`proofs-lean.md`), steps 3 to 6 are not started. Experimental, unaudited. Known issue #3 asks for "a
+composable security statement and proof for the whole protocol, and a machine-checked model". This
+design produces the statement, machine-checked proofs of its mathematical core and a machine-checked
+model of the protocol. It **does not close #3**: closing needs an independent review of all three,
+and the assumptions it states (no restore, provenance) are known issues #1 and #4. Erasure (#5)
+matters only for past traffic after a compromise, which the statement does not claim.
 
 ## 1. The gap
 
@@ -74,34 +74,39 @@ channels, and secrecy of past traffic beyond what erasure gives (issue #5).
    (Portmann and Renner 2014, section 2.2), read in full text. Write the statement as
    `security-statement.md`, map every row of "Guarantees" in `transport-protocol.md` to it, and
    record the sources in `literature-review.md` with their verification level.
-2. **Lean 4 with Mathlib**, in `formal/lean/`:
+2. **Done: Lean 4 with Mathlib**, in `formal/lean/` (`proofs-lean.md`). The bounds of T2 and T3 were
+   proved as one theorem, `prob_forged_le`, for one direction. It covers the checks an adversary
+   makes along the path where all its forgeries are refused, and it lets the sender's use of pads
+   and keys depend on what the adversary saw. That this path is what an adaptive forger faces, and
+   combining the two directions, remain arguments (`proofs-lean.md`, section 4). The GF(2^8) edge
+   cases became `noLen_collides` and `card_hash_nil`. As planned:
    * T1: the length-block polynomial hash is `(n+1)/|F|`-almost-XOR-universal over any finite field
      `F` (Mathlib's bound on the roots of a non-zero polynomial);
-   * T2 (D1): against one unspent pad and a fixed hash key, an adaptive forger whose attempts are all
-     answered by the same refusal until one is accepted succeeds with probability at most `qε`;
+   * T2 (D1): against one unspent pad and a fixed hash key, an adaptive forger whose attempts are
+     all answered by the same refusal until one is accepted succeeds with probability at most `qε`;
    * T3 (D2): the three cases of `design-auth-slots.md`, including the edge cases a written argument
      can miss (an empty or all-zero message, two key halves that are equal);
-   * T4: tags made with fresh uniform pads are independent of every key half.
-   The proofs run in CI.
-3. **Tamarin**, in `formal/tamarin/`: both roles, records and close; the pools as global state handing
-   out slots; check before spend; catch-up within bounds; abandon; lanes. Lemmas: injective agreement
-   on both hellos for both roles; records accepted only in the order sent; downgrade, reflection and
-   cross-session replay refused; no position used twice or in two roles. Tamarin is chosen because it
-   handles global mutable state and an unbounded number of sessions, and supports XOR
-   (Dreier, Hirschi, Radomirović and Sasse, CSF 2018).
-   **Validation:** a restore rule added to the model must find the attacks already known from
-   `known-issues.md` #1 (both parties restored; the restored party's first hello reusing a slot), and
-   mutations (no transcript binding, no direction, no sequence number, consume before verify) must
-   each produce an attack. A model that finds none of these is not trusted.
+   * T4: tags made with fresh uniform pads are independent of every key half. The proofs run in CI
+     (`.github/workflows/lean.yml`, only when they change).
+3. **Tamarin**, in `formal/tamarin/`: both roles, records and close; the pools as global state
+   handing out slots; check before spend; catch-up within bounds; abandon; lanes. Lemmas: injective
+   agreement on both hellos for both roles; records accepted only in the order sent; downgrade,
+   reflection and cross-session replay refused; no position used twice or in two roles. Tamarin is
+   chosen because it handles global mutable state and an unbounded number of sessions, and supports
+   XOR (Dreier, Hirschi, Radomirović and Sasse, CSF 2018). **Validation:** a restore rule added to
+   the model must find the attacks already known from `known-issues.md` #1 (both parties restored;
+   the restored party's first hello reusing a slot), and mutations (no transcript binding, no
+   direction, no sequence number, consume before verify) must each produce an attack. A model that
+   finds none of these is not trusted.
 4. **Kani** on the Rust code: T5, the hello, finished and record encoders are injective and their
    domain strings differ; offset and alignment arithmetic in `check_offsets` and `burn_to` cannot
    overflow or leave a slot boundary for any `u64` input. In CI.
 5. **Optional: Aeneas** (Rust to Lean, as used to verify Rust code in Microsoft's SymCrypt) on the
    `mac` module: T6, the Rust code computes the hash that T1 is about. Only if the toolchain accepts
    the module without rewriting it.
-6. **Evidence table** in `transport-protocol.md`: each guarantee, its statement, and the Lean theorem,
-   Tamarin lemma, Kani harness or test behind it, plus what none of them shows. Then a review package.
-   #3 stays Critical until an independent review.
+6. **Evidence table** in `transport-protocol.md`: each guarantee, its statement, and the Lean
+   theorem, Tamarin lemma, Kani harness or test behind it, plus what none of them shows. Then a
+   review package. #3 stays Critical until an independent review.
 
 ## 5. Alternatives considered
 

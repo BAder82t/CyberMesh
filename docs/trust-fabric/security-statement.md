@@ -1,9 +1,12 @@
 # Trust Fabric: security statement for the transport
 
 Status: **a statement with a proof sketch. Experimental, unaudited.** Nobody outside the project has
-reviewed any part of it, and nothing in it has been machine-checked yet (`design-handshake-proof.md`,
-steps 2 to 4). It does not close known issue #3. The parts taken from published theorems are marked
-as such; every other step is an argument written for this repository and may be wrong.
+reviewed any part of it. The bound of P4 step 2, with P1 and the per-case bounds of P3, is
+machine-checked in Lean for a model of the checks of one direction (`proofs-lean.md`). Combining the
+two directions, and whether that model matches the code and the protocol, are not, and the rest is
+not machine-checked (`design-handshake-proof.md`, steps 3 and 4). It does not close known issue #3.
+The parts taken from published theorems are marked as such; every other step is an argument written
+for this repository and may be wrong.
 
 ## 1. The claim in brief
 
@@ -88,14 +91,15 @@ technique **once, over all checks of a lane**, instead of composing per-session 
 
 ## 4. Proof sketch
 
-**P1. The hash.** `h_r` splits a message into 16-byte blocks, appends a length block and evaluates by
-Horner's rule: `h_r(m) = b_1 r^(n+1) + ... + b_n r^2 + L r` in `GF(2^128)` (`cybermesh-trust`, `mac`
-module). It has no constant term, and `L`, the length in bytes, is never zero for a message the
-transport tags, since each starts with a domain string. For different messages of at most `n` blocks,
-`h_r(m) XOR h_r(m')` is a non-zero polynomial in `r` of degree at most `n + 1`, so the family is
-`(n+1)/2^128`-almost-XOR-universal (`authentication.md`; checked exhaustively over `GF(2^8)` for up to 3
-blocks; a Lean proof is step 2, T1). For a non-empty `m'`, `h_x(m')` is also a non-constant polynomial in
-`x`, so it takes any given value for at most `n + 1` keys.
+**P1. The hash.** `h_r` splits a message into 16-byte blocks, appends a length block and evaluates
+by Horner's rule: `h_r(m) = b_1 r^(n+1) + ... + b_n r^2 + L r` in `GF(2^128)` (`cybermesh-trust`,
+`mac` module). It has no constant term, and `L`, the length in bytes, is never zero for a message
+the transport tags, since each starts with a domain string. For different messages of at most `n`
+blocks, `h_r(m) XOR h_r(m')` is a non-zero polynomial in `r` of degree at most `n + 1`, so the
+family is `(n+1)/2^128`-almost-XOR-universal (`authentication.md`; checked exhaustively over
+`GF(2^8)` for up to 3 blocks; proved in Lean over any finite field and on byte strings with the
+code's padding, `proofs-lean.md`). For a non-empty `m'`, `h_x(m')` is also a non-constant polynomial
+in `x`, so it takes any given value for at most `n + 1` keys.
 
 **P2. One session on the honest path is Result 1.** A direction's tags in one session are
 `t = h_r(m) XOR P`, where `r` is the key half of that direction's hello slot and each message (the hello,
@@ -118,35 +122,43 @@ the sender is:
 * a failed record check spends nothing, so its slot can later carry a hello.
 
 So the pad half of a check may have carried a tag of the sender under the same key half, a tag under
-another key half, or nothing. `design-auth-slots.md`, section 4, bounds each case: given all that the
-adversary has seen, a check of `(m', t')` that is not the sender's own pair on that material is accepted
-with probability at most `(n+1)/2^128`, using P1 and the fact that a pad half is never a key and a key
-half is never a pad (A3). The argument covers checks of any message type against slots used for any
-message type. **Not reviewed; Lean proof planned (step 2, T3).**
+another key half, or nothing. `design-auth-slots.md`, section 4, bounds each case: given all that
+the adversary has seen, a check of `(m', t')` that is not the sender's own pair on that material is
+accepted with probability at most `(n+1)/2^128`, using P1 and the fact that a pad half is never a
+key and a key half is never a pad (A3). The argument covers checks of any message type against slots
+used for any message type. **The bound for each case is machine-checked in Lean as part of
+`prob_forged_le` (`proofs-lean.md`); which key and pad each check uses in the transport is an
+argument. Not reviewed.**
 
 **P4. One bound over all checks of a lane.** The argument moves through three systems.
 
 1. *No zero-word refusal.* Replace the pools by ones that hand out the same bytes without refusing
-   all-zero words. The two behave identically unless a word of fresh material that is reserved or read
-   is all zero (erased words lie below the cursors and are never handed out again), which for
-   uniform bytes has probability at most `W / 2^64` (union bound over the words). This covers condition
-   (i) of Definition 4 as well: without an adversary, the real system fails only when such a word ends
-   a session.
-2. *Exact checks.* Replace every check by one that accepts exactly the pair `(m', t')` the sender made
-   with the same key half and pad half, and refuses everything else. The two systems differ only on the
-   event `F` that a check accepts some other pair. Until `F` happens, every check the adversary causes is
-   refused whatever the material, so its attempts on that path are a fixed function of its coins and of
-   the genuine messages, tags and ciphertexts. Those are uniform and independent of every key half: each
-   tag is masked by a pad half used once, each frame by encryption bytes used once (A2, A3; Portmann's
-   Eq. (4)), and in this system a check reveals nothing else. A union bound over the checks on that path,
-   with P3 for each, gives `Pr[F] <= sum of (n_c + 1)/2^128`. This is Portmann's technique applied once,
-   over every check of every session and sync response of the lane, including several checks against one
-   unspent pad, which Result 1 does not cover (`design-handshake-proof.md`, D1). **Not reviewed; Lean
-   proof planned (T2).**
-3. *Simulated.* With exact checks, the adversary's view is the genuine headers, uniform tags and uniform
-   ciphertexts of the right lengths, and which of its messages were refused. A simulator that outputs
-   uniform strings and refuses everything except a genuine pair delivered against its own material
-   reproduces it exactly, so system 2 equals the ideal resource with that simulator.
+   all-zero words. The two behave identically unless a word of fresh material that is reserved or
+   read is all zero (erased words lie below the cursors and are never handed out again), which for
+   uniform bytes has probability at most `W / 2^64` (union bound over the words). This covers
+   condition (i) of Definition 4 as well: without an adversary, the real system fails only when such
+   a word ends a session.
+2. *Exact checks.* Replace every check by one that accepts exactly the pair `(m', t')` the sender
+   made with the same key half and pad half, and refuses everything else. The two systems differ
+   only on the event `F` that a check accepts some other pair. Until `F` happens, every check the
+   adversary causes is refused whatever the material, so its attempts on that path are a fixed
+   function of its coins and of the genuine messages, tags and ciphertexts. Those are uniform and
+   independent of every key half: each tag is masked by a pad half used once, each frame by
+   encryption bytes used once (A2, A3; Portmann's Eq. (4)), and in this system a check reveals
+   nothing else. A union bound over the checks on that path, with P3 for each, gives `Pr[F] <= sum
+   of (n_c + 1)/2^128`. This is Portmann's technique applied once, over every check of every session
+   and sync response of the lane, including several checks against one unspent pad, which Result 1
+   does not cover (`design-handshake-proof.md`, D1). A check made before the sender has used its pad
+   is in the case "carried nothing" of P3. **Machine-checked in Lean for one direction, in the model
+   of `proofs-lean.md` (`prob_forged_le`, with one `n` for all checks). That theorem counts a check
+   of a pair the sender makes only later as genuine. Such a check is accepted only by guessing a tag
+   not yet sent, so through the theorem the per-check term is `n + 2`. The step from a real
+   adversary to its all-refused path, combining the two directions, and the model's match with the
+   protocol are arguments. Not reviewed.**
+3. *Simulated.* With exact checks, the adversary's view is the genuine headers, uniform tags and
+   uniform ciphertexts of the right lengths, and which of its messages were refused. A simulator
+   that outputs uniform strings and refuses everything except a genuine pair delivered against its
+   own material reproduces it exactly, so system 2 equals the ideal resource with that simulator.
 
 The triangle inequality adds the two steps. Lanes use distinct pools that are independent (A2), so
 their bounds add as well.
@@ -183,7 +195,7 @@ P4, including several checks of different responses against one request.
 | Guarantee | In this statement | Status |
 |---|---|---|
 | Confidentiality | P4 step 3 and P6, with Result 2's argument | up to `W / 2^64`, from the zero-word refusal; rests on A1 to A3; unreviewed |
-| Integrity, authenticity | P1, P3, P4 step 2 | Result 1 covers one check per pad within one session; the bound over all checks is unreviewed |
+| Integrity, authenticity | P1, P3, P4 step 2 | Result 1 covers one check per pad within one session; the bound over all checks is machine-checked for a model (`proofs-lean.md`) and unreviewed |
 | Order, replay | P4 step 2: a check accepts only the sender's pair on that material; the sequence number is inside the tagged bytes | unreviewed |
 | Reflection, cross-session replay | a reflected or replayed message is checked against the other direction's or another session's material, with direction and session id inside the tagged bytes: a check counted in P4 | unreviewed |
 | Truncation | the ideal channel ends with an authenticated close per direction | unreviewed |
@@ -196,10 +208,13 @@ P4, including several checks of different responses against one request.
 Taken from sources whose theorems and proofs were read in full text: Results 1 and 2, Portmann's
 proof technique, Definition 4 and the composition rules, Eqs. (4) and (5), the strongly-universal
 property of a masked almost-XOR-universal hash, and Lemma 9. Written for this repository and **not
-reviewed by anyone outside it**: P1's claim that this particular hash is almost-XOR-universal (tested
-exhaustively over `GF(2^8)` only), the cases of P3, the bound over all checks in P4 (including several
-checks against one pad), the zero-word term, P5, P6's extension of Result 2 to a channel that can be cut,
-P7, and the mapping in section 5. The plan for machine checks is `design-handshake-proof.md`.
+reviewed by anyone outside it**: P1's claim that this particular hash is almost-XOR-universal, the
+per-case bounds of P3 and the bound in P4 step 2 (including several checks against one pad), all
+three machine-checked in Lean for a model of one direction (`proofs-lean.md`); and, not
+machine-checked, which key and pad each check uses, the step from a real adversary to that model,
+combining the two directions, the zero-word term, P5, P6's extension of Result 2 to a channel that
+can be cut, P7, and the mapping in section 5. The plan for the remaining machine checks is
+`design-handshake-proof.md`.
 
 ## 7. Not claimed
 
