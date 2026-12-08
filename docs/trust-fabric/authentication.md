@@ -33,36 +33,41 @@ that makes `q` forgery attempts succeeds with probability at most `q (n+1) / 2^1
 (`forgery_bound`). With the defaults (16 MiB messages, 65,536 allowed failures) that is below
 `2^-90`.
 
-Evidence: the polynomial claim is checked **exhaustively over GF(2^8)** with the same
-construction: for any two different messages of up to 3 blocks and **every** difference, at most
-4 of 256 keys produce it. Removing the length block makes that test and the padding-ambiguity test
-fail. The step from an almost-XOR-universal hash masked by a fresh one-time pad to an
-unconditionally secure MAC, with the hash key **reused** across messages, is credited to Wegman and
-Carter (1981), **whose text could not be read** for this review. Portmann (2014, Theorem 6 and
-Corollary 7, read in full text) proves it in a composable framework: `n` messages tagged under one hash
-key from an `ε`-almost-XOR-universal family, each tag masked by a fresh pad, are `nε`-secure, in a
-completely asynchronous network when the key is destroyed afterwards, with each message checked once
-against its own pad (`security-statement.md`). Stinson's Theorem 3.2 covers the different,
-strongly-universal case. The argument above, that this hash is almost-XOR-universal, was written for
-this repository and has had no independent review.
+Evidence: the polynomial claim is checked **exhaustively over GF(2^8)** with the same construction:
+for any two different messages of up to 3 blocks and **every** difference, at most 4 of 256 keys
+produce it. Removing the length block makes that test and the padding-ambiguity test fail. The claim
+is also proved in Lean over any finite field, and on byte strings with this padding
+(`proofs-lean.md`, `card_hash_sub_eq_le`). The step from an almost-XOR-universal hash masked by a
+fresh one-time pad to an unconditionally secure MAC, with the hash key **reused** across messages,
+is credited to Wegman and Carter (1981), **whose text could not be read** for this review. Portmann
+(2014, Theorem 6 and Corollary 7, read in full text) proves it in a composable framework: `n`
+messages tagged under one hash key from an `ε`-almost-XOR-universal family, each tag masked by a
+fresh pad, are `nε`-secure, in a completely asynchronous network when the key is destroyed
+afterwards, with each message checked once against its own pad (`security-statement.md`). Stinson's
+Theorem 3.2 covers the different, strongly-universal case. The argument above, that this hash is
+almost-XOR-universal, was written for this repository and has had no independent review.
 
 **Several attempts against one unspent pad.** Checking before spending lets more than one forgery
 attempt meet the same key and pad. The bound does not change: until some attempt is accepted every
 answer is the same refusal, so the attempts of an adaptive forger could have been listed in advance,
-and the union bound over `q` of them is again `q (n+1) / 2^128`, **where each position is used in one
-role**. `q` counts every failed check over the life of the material. The transport does not cap or
-total it: a failure ends the handshake attempt or the session, but a forged sync response can be
+and the union bound over `q` of them is again `q (n+1) / 2^128`, **where each position is used in
+one role**. `q` counts every failed check over the life of the material. The transport does not cap
+or total it: a failure ends the handshake attempt or the session, but a forged sync response can be
 retried against one request. The claim rests on `q (n+1) / 2^128` staying negligible for any number
 of attempts that can be delivered. This is the case Portmann's theorem does not cover, because there
-each pad meets one check (`security-statement.md`, P4). This argument has had no independent review.
+each pad meets one check (`security-statement.md`, P4). The bound is machine-checked in Lean for a
+model of the checks of one direction (`proofs-lean.md`, `prob_forged_le`); the argument and the
+model have had no independent review.
 
 **One role for every position.** A receiver that checks before spending, and one that has fallen
 behind or is told an offset by a message it has not yet verified, reads material it did not choose.
-If the sender had used those bytes in another role (a pad read as a key), the argument above would not
-apply. The transport therefore uses authentication pools only in 32-byte slots, a key half then a pad
-half, and the pool enforces the layout (`design-auth-slots.md`, which gives the argument for a forged
-check against any slot, including a key and pad taken from slots the sender used for different keys).
-That argument has had no independent review.
+If the sender had used those bytes in another role (a pad read as a key), the argument above would
+not apply. The transport therefore uses authentication pools only in 32-byte slots, a key half then
+a pad half, and the pool enforces the layout (`design-auth-slots.md`, which gives the argument for a
+forged check against any slot, including a key and pad taken from slots the sender used for
+different keys). The bound for each case it lists is part of the Lean theorem above, which assumes
+the slot layout (key and pad halves are separate positions) rather than proving that the pool
+enforces it. Neither has had an independent review.
 
 ## What must hold
 

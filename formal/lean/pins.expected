@@ -1,0 +1,163 @@
+def Cybermesh.horner.{u_1} : {F : Type u_1} → [Field F] → F → List F → F → F :=
+fun {F} [Field F] r bs L => (List.foldl (fun acc b => (acc + b) * r) 0 bs + L) * r
+def Cybermesh.hashPoly.{u_1} : {F : Type u_1} → [inst : Field F] → List F → F → Polynomial F :=
+fun {F} [Field F] x x_1 => List.brecOn (motive := fun x => F → Polynomial F) x Cybermesh.hashPoly._f x_1
+@[irreducible] def Cybermesh.chunks16.{u_1} : {B : Type u_1} → List B → List (List B) :=
+fun {B} =>
+  WellFounded.Nat.fix (fun x => x.length) fun a a_1 =>
+    (match (motive :=
+        (x : List B) →
+          ((y : List B) → InvImage (fun x1 x2 => x1 < x2) (fun x => x.length) y x → List (List B)) → List (List B))
+        a with
+      | [] => fun x => []
+      | a :: as => fun x => List.take 16 (a :: as) :: x (List.drop 16 (a :: as)) ⋯)
+      a_1
+def Cybermesh.pad16.{u_1} : {B : Type u_1} → B → List B → List B :=
+fun {B} z c => c ++ List.replicate (16 - c.length) z
+structure Cybermesh.Encoding.{u_2, u_3} (F : Type u_2) (B : Type u_3) : Type (max u_2 u_3)
+number of parameters: 2
+fields:
+  Cybermesh.Encoding.z : B
+  Cybermesh.Encoding.toF : List B → F
+  Cybermesh.Encoding.lenF : ℕ → F
+  Cybermesh.Encoding.bound : ℕ
+  Cybermesh.Encoding.toF_inj : ∀ (a b : List B), a.length = 16 → b.length = 16 → self.toF a = self.toF b → a = b
+  Cybermesh.Encoding.lenF_inj : ∀ (a b : ℕ), a < self.bound → b < self.bound → self.lenF a = self.lenF b → a = b
+constructor:
+  Cybermesh.Encoding.mk.{u_2, u_3} {F : Type u_2} {B : Type u_3} (z : B) (toF : List B → F) (lenF : ℕ → F) (bound : ℕ)
+    (toF_inj : ∀ (a b : List B), a.length = 16 → b.length = 16 → toF a = toF b → a = b)
+    (lenF_inj : ∀ (a b : ℕ), a < bound → b < bound → lenF a = lenF b → a = b) : Cybermesh.Encoding F B
+def Cybermesh.Encoding.blocks.{u_1, u_2} : {B : Type u_1} → {F : Type u_2} → Cybermesh.Encoding F B → List B → List F :=
+fun {B} {F} E m => List.map (fun c => E.toF (Cybermesh.pad16 E.z c)) (Cybermesh.chunks16 m)
+def Cybermesh.Encoding.hash.{u_1, u_2} : {B : Type u_1} →
+  {F : Type u_2} → Cybermesh.Encoding F B → [Field F] → F → List B → F :=
+fun {B} {F} E [Field F] r m => Cybermesh.horner r (E.blocks m) (E.lenF m.length)
+structure Cybermesh.Sender.{u_3, u_4} (F : Type u_3) (B : Type u_4) (K J : ℕ) : Type (max u_3 u_4)
+number of parameters: 4
+fields:
+  Cybermesh.Sender.msg : Fin J → (Fin J → F) → Option (List B)
+  Cybermesh.Sender.key : Fin J → (Fin J → F) → Fin K
+constructor:
+  Cybermesh.Sender.mk.{u_3, u_4} {F : Type u_3} {B : Type u_4} {K J : ℕ} (msg : Fin J → (Fin J → F) → Option (List B))
+    (key : Fin J → (Fin J → F) → Fin K) : Cybermesh.Sender F B K J
+structure Cybermesh.Check.{u_3, u_4} (F : Type u_3) (B : Type u_4) (K J : ℕ) : Type (max u_3 u_4)
+number of parameters: 4
+fields:
+  Cybermesh.Check.pad : Fin J
+  Cybermesh.Check.key : Fin K
+  Cybermesh.Check.msg : List B
+  Cybermesh.Check.tag : F
+constructor:
+  Cybermesh.Check.mk.{u_3, u_4} {F : Type u_3} {B : Type u_4} {K J : ℕ} (pad : Fin J) (key : Fin K) (msg : List B)
+    (tag : F) : Cybermesh.Check F B K J
+def Cybermesh.accepts.{u_1, u_2} : {F : Type u_1} →
+  {B : Type u_2} →
+    [Field F] → {K J : ℕ} → Cybermesh.Encoding F B → (Fin K → F) → (Fin J → F) → Cybermesh.Check F B K J → Prop :=
+fun {F} {B} [Field F] {K J} E k P c => E.hash (k c.key) c.msg + P c.pad = c.tag
+def Cybermesh.Sender.view.{u_1, u_2} : {F : Type u_1} →
+  {B : Type u_2} → {K J : ℕ} → Cybermesh.Sender F B K J → (Fin J → F) → Fin J → Option F :=
+fun {F} {B} {K J} S t j => Option.map (fun x => t j) (S.msg j t)
+def Cybermesh.Sender.Causal.{u_1, u_2} : {F : Type u_1} →
+  {B : Type u_2} → {K J : ℕ} → Cybermesh.Sender F B K J → Prop :=
+fun {F} {B} {K J} S =>
+  ∀ (l : Fin J) (t t' : Fin J → F),
+    (∀ j < l, S.view t j = S.view t' j) → S.msg l t = S.msg l t' ∧ S.key l t = S.key l t'
+def Cybermesh.Sender.pads.{u_1, u_2} : {F : Type u_1} →
+  {B : Type u_2} →
+    [Field F] → {K J : ℕ} → Cybermesh.Sender F B K J → Cybermesh.Encoding F B → (Fin K → F) → (Fin J → F) → Fin J → F :=
+fun {F} {B} [Field F] {K J} S E k t j =>
+  match S.msg j t with
+  | some m => t j - E.hash (k (S.key j t)) m
+  | none => t j
+def Cybermesh.Sender.genuine.{u_1, u_2} : {F : Type u_1} →
+  {B : Type u_2} → {K J : ℕ} → Cybermesh.Sender F B K J → (Fin J → F) → Cybermesh.Check F B K J → Prop :=
+fun {F} {B} {K J} S t c => S.msg c.pad t = some c.msg ∧ S.key c.pad t = c.key ∧ c.tag = t c.pad
+def Cybermesh.forged.{u_1, u_2} : {F : Type u_1} →
+  {B : Type u_2} →
+    [Field F] →
+      [Fintype F] →
+        {K J : ℕ} →
+          Cybermesh.Encoding F B →
+            {S : Cybermesh.Sender F B K J} →
+              S.Causal →
+                {q : ℕ} → (Fin q → (Fin J → F) → Cybermesh.Check F B K J) → Finset ((Fin K → F) × (Fin J → F)) :=
+fun {F} {B} [Field F] [Fintype F] {K J} E {S} hS {q} att =>
+  {kP |
+    ∃ i,
+      ¬S.genuine ((Cybermesh.Sender.tagsEquiv hS E kP.1).symm kP.2)
+            (att i ((Cybermesh.Sender.tagsEquiv hS E kP.1).symm kP.2)) ∧
+        Cybermesh.accepts E kP.1 kP.2 (att i ((Cybermesh.Sender.tagsEquiv hS E kP.1).symm kP.2))}
+def Cybermesh.hornerNoLen.{u_1} : {F : Type u_1} → [Field F] → F → List F → F :=
+fun {F} [Field F] r bs => List.foldl (fun acc b => (acc + b) * r) 0 bs
+def Cybermesh.beValue : List (Fin 256) → ℕ :=
+fun l => Nat.ofDigits 256 (List.map Fin.val l.reverse)
+def Cybermesh.gf128Encoding : Cybermesh.Encoding Cybermesh.GF128 (Fin 256) :=
+{ z := 0, toF := fun l => Cybermesh.gfEquiv.symm (Cybermesh.toFin128 (Cybermesh.beValue l)),
+  lenF := fun k => Cybermesh.gfEquiv.symm (Cybermesh.toFin128 k), bound := 2 ^ 128,
+  toF_inj := Cybermesh.gf128Encoding._proof_2, lenF_inj := Cybermesh.gf128Encoding._proof_3 }
+@Cybermesh.eval_hashPoly : ∀ {F : Type u_1} [inst : Field F] (r : F) (bs : List F) (L : F),
+  Polynomial.eval r (Cybermesh.hashPoly bs L) = Cybermesh.horner r bs L
+@Cybermesh.card_hash_sub_eq_le : ∀ {F : Type u_1} [inst : Field F] [inst_1 : Fintype F] [inst_2 : DecidableEq F]
+  {bs bs' : List F} {L L' : F} (c : F) {n : ℕ},
+  bs.length ≤ n →
+    bs'.length ≤ n →
+      L ≠ L' ∨ bs.length = bs'.length ∧ bs ≠ bs' →
+        {r | Cybermesh.horner r bs L - Cybermesh.horner r bs' L' = c}.card ≤ n + 1
+@Cybermesh.card_hash_eq_le : ∀ {F : Type u_1} [inst : Field F] [inst_1 : Fintype F] [inst_2 : DecidableEq F]
+  {bs : List F} {L : F} (c : F) {n : ℕ}, bs.length ≤ n → L ≠ 0 → {r | Cybermesh.horner r bs L = c}.card ≤ n + 1
+@Cybermesh.Encoding.card_hash_sub_eq_le : ∀ {B : Type u_1} {F : Type u_2} (E : Cybermesh.Encoding F B) [inst : Field F]
+  [inst_1 : Fintype F] [inst_2 : DecidableEq F] {m m' : List B} (c : F) {n : ℕ},
+  m ≠ m' →
+    m.length < E.bound →
+      m'.length < E.bound → m.length ≤ 16 * n → m'.length ≤ 16 * n → {r | E.hash r m - E.hash r m' = c}.card ≤ n + 1
+@Cybermesh.Encoding.card_hash_eq_le : ∀ {B : Type u_1} {F : Type u_2} (E : Cybermesh.Encoding F B) [inst : Field F]
+  [inst_1 : Fintype F] [inst_2 : DecidableEq F],
+  E.lenF 0 = 0 →
+    ∀ {m : List B} (c : F) {n : ℕ}, m ≠ [] → m.length < E.bound → m.length ≤ 16 * n → {r | E.hash r m = c}.card ≤ n + 1
+@Cybermesh.card_forged_mul_le : ∀ {F : Type u_1} {B : Type u_2} [inst : Field F] [inst_1 : Fintype F] [DecidableEq F]
+  {K J : ℕ} (E : Cybermesh.Encoding F B),
+  E.lenF 0 = 0 →
+    ∀ {S : Cybermesh.Sender F B K J} (hS : S.Causal) {q : ℕ} (att : Fin q → (Fin J → F) → Cybermesh.Check F B K J),
+      (∀ (i : Fin q) (t t' : Fin J → F), S.view t = S.view t' → att i t = att i t') →
+        ∀ {n : ℕ},
+          (∀ (j : Fin J) (t : Fin J → F) (m : List B), S.msg j t = some m → m.length < E.bound ∧ m.length ≤ 16 * n) →
+            (∀ (i : Fin q) (t : Fin J → F),
+                (att i t).msg ≠ [] ∧ (att i t).msg.length < E.bound ∧ (att i t).msg.length ≤ 16 * n) →
+              (Cybermesh.forged E hS att).card * Fintype.card F ≤ q * (n + 1) * Fintype.card ((Fin K → F) × (Fin J → F))
+@Cybermesh.prob_forged_le : ∀ {F : Type u_1} {B : Type u_2} [inst : Field F] [inst_1 : Fintype F] [DecidableEq F]
+  {K J : ℕ} (E : Cybermesh.Encoding F B),
+  E.lenF 0 = 0 →
+    ∀ {S : Cybermesh.Sender F B K J} (hS : S.Causal) {q : ℕ} (att : Fin q → (Fin J → F) → Cybermesh.Check F B K J),
+      (∀ (i : Fin q) (t t' : Fin J → F), S.view t = S.view t' → att i t = att i t') →
+        ∀ {n : ℕ},
+          (∀ (j : Fin J) (t : Fin J → F) (m : List B), S.msg j t = some m → m.length < E.bound ∧ m.length ≤ 16 * n) →
+            (∀ (i : Fin q) (t : Fin J → F),
+                (att i t).msg ≠ [] ∧ (att i t).msg.length < E.bound ∧ (att i t).msg.length ≤ 16 * n) →
+              ↑(Cybermesh.forged E hS att).card / ↑(Fintype.card ((Fin K → F) × (Fin J → F))) ≤
+                ↑q * (↑n + 1) / ↑(Fintype.card F)
+@Cybermesh.prob_forged_le_GF128 : ∀ {K J : ℕ} {S : Cybermesh.Sender Cybermesh.GF128 (Fin 256) K J} (hS : S.Causal)
+  {q : ℕ} (att : Fin q → (Fin J → Cybermesh.GF128) → Cybermesh.Check Cybermesh.GF128 (Fin 256) K J),
+  (∀ (i : Fin q) (t t' : Fin J → Cybermesh.GF128), S.view t = S.view t' → att i t = att i t') →
+    ∀ {n : ℕ},
+      (∀ (j : Fin J) (t : Fin J → Cybermesh.GF128) (m : List (Fin 256)),
+          S.msg j t = some m → m.length < 2 ^ 128 ∧ m.length ≤ 16 * n) →
+        (∀ (i : Fin q) (t : Fin J → Cybermesh.GF128),
+            (att i t).msg ≠ [] ∧ (att i t).msg.length < 2 ^ 128 ∧ (att i t).msg.length ≤ 16 * n) →
+          ↑(Cybermesh.forged Cybermesh.gf128Encoding hS att).card /
+              ↑(Fintype.card ((Fin K → Cybermesh.GF128) × (Fin J → Cybermesh.GF128))) ≤
+            ↑q * (↑n + 1) / 2 ^ 128
+@Cybermesh.noLen_collides : ∀ {F : Type u_1} {B : Type u_2} [inst : Field F] (E : Cybermesh.Encoding F B) (b : B),
+  [b] ≠ [b, E.z] ∧ ∀ (r : F), Cybermesh.hornerNoLen r (E.blocks [b]) = Cybermesh.hornerNoLen r (E.blocks [b, E.z])
+@Cybermesh.card_hash_nil : ∀ {F : Type u_1} {B : Type u_2} [inst : Field F] [inst_1 : Fintype F]
+  [inst_2 : DecidableEq F] (E : Cybermesh.Encoding F B), E.lenF 0 = 0 → {r | E.hash r [] = 0}.card = Fintype.card F
+'Cybermesh.eval_hashPoly' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.card_hash_sub_eq_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.card_hash_eq_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.Encoding.card_hash_sub_eq_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.Encoding.card_hash_eq_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.Sender.tagsEquiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.card_forged_mul_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.prob_forged_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.prob_forged_le_GF128' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Cybermesh.noLen_collides' depends on axioms: [propext, Quot.sound]
+'Cybermesh.card_hash_nil' depends on axioms: [propext, Classical.choice, Quot.sound]
