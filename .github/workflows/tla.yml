@@ -1,0 +1,49 @@
+name: TLA+ model
+
+# The model of docs/trust-fabric/formal-model.md. Pull requests and pushes that change it check
+# every TLC configuration that finishes in minutes (`formal/tla/run.sh --fast`). A weekly run, and
+# a manual one, checks all of them, including the slow ones listed in run.sh.
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['formal/tla/**', '.github/workflows/tla.yml']
+  pull_request:
+    paths: ['formal/tla/**', '.github/workflows/tla.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tla-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    # fast run: about 90 minutes; full run (weekly, manual): about 3 hours on 4 vCPUs
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 180 || 90 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: { distribution: temurin, java-version: '21' }
+      - name: Install TLC 2.19 (tlaplus v1.7.4 release, checksum pinned)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tla"
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/tla/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          # The release publishes only a SHA-1 (in its notes); the SHA-256 is pinned here.
+          echo "bee4a54f3ee3d4afc347c3240ec2d9e93b075104  $RUNNER_TEMP/tla/tla2tools.jar" | sha1sum -c -
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla/tla2tools.jar" | sha256sum -c -
+          java -version
+      - name: Run the configurations and check each gives its expected result
+        env:
+          # pull requests and pushes: --fast; weekly and manual runs: every configuration
+          MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'all' || '--fast' }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = all ]; then MODE=; fi
+          TLA2TOOLS="$RUNNER_TEMP/tla/tla2tools.jar" formal/tla/run.sh $MODE

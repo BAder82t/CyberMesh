@@ -12,14 +12,44 @@ The nonce challenge described below is **implemented** in `cybermesh-transport` 
 `sync_response`, `resync`). The implementation was written from the model's description and checked by
 its own tests; **the model was not re-derived from the code**, so the two can drift.
 
-Files: `formal/tla/TrustFabricResync.tla`, thirty-seven `.cfg` files, and `formal/tla/run.sh`, which runs
-every configuration and checks each gives the **expected** result (needs Java and `tla2tools.jar`;
-run with TLC 2.19 from the tlaplus v1.7.4 release, a file whose SHA-256 (`936a2620…`) was not compared with
-an upstream value).
+Files: `formal/tla/TrustFabricResync.tla`, forty-six `.cfg` files, and `formal/tla/run.sh`, which runs
+every configuration and checks each gives the **expected** result (needs Java and `tla2tools.jar`).
+The checked tool is TLC 2.19 from the tlaplus v1.7.4 release, `tla2tools.jar` with SHA-256
+`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`.
 
 ```sh
-TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh
+TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh            # all configurations
+TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh --fast     # without the two slow ones, as CI does on pull requests
+TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh safe       # only the named ones
 ```
+
+## Checked in CI
+
+The workflow `.github/workflows/tla.yml` runs on changes to `formal/tla/**` and to itself. It uses
+Temurin Java 21, downloads `tla2tools.jar` from the v1.7.4 release, checks its digests, and runs
+`formal/tla/run.sh --fast`. A configuration whose result differs from the expected one, and a `.cfg`
+file that `run.sh` does not list, fail the job.
+
+**Jar digest.** The v1.7.4 release predates GitHub's per-asset digests: the release API gives no
+digest for `tla2tools.jar`. Its release notes list a SHA-1, `bee4a54f3ee3d4afc347c3240ec2d9e93b075104`,
+and the downloaded file matches it. The SHA-256 above was computed from that same download, so it
+pins the file but is not an upstream-published value. The workflow checks both. (The newer v1.8.0
+release does carry a SHA-256 digest; moving to it means re-running every configuration.)
+
+**Configurations left out of the per-PR run (two of 46).** The per-PR run checks 44 of the 46
+configurations. The two left out, `junk_verify_first` and `catchup_safe`, are exhaustive "holds"
+checks that took 410 s and 470 s of wall time on an idle 14-core machine, the only two over 3 minutes.
+They are the `SLOW` list in `run.sh`. The weekly scheduled run of the same workflow, and a manual
+`workflow_dispatch`, check all 46 configurations with a 180-minute limit. A "no violation" result
+needs the whole space, so a part of it is not a result.
+
+The slowest configurations that stay in the per-PR run, measured on the same machine one after
+another: `safe` 47 s, `startup_both_loss_pad` 172 s, `startup_both_catchup_loss_pad` 178 s,
+`startup_both_witness_loss` 50 s, `startup_both_witness_lease2_loss` 64 s,
+`startup_both_witness_keepflag` 36 s, `startup_both_witness_bothrestored` 91 s,
+`startup_both_catchup_witness_loss` 44 s and `startup_both_catchup_witness_bothrestored` 72 s. A
+hosted runner has 4 vCPUs and is expected to be 3 to 5 times slower, so the per-PR job has a
+90-minute limit; its total time on a hosted runner has not been measured.
 
 ## What is modelled
 

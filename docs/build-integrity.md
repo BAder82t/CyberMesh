@@ -74,6 +74,8 @@ A macOS binary is rebuilt with `scripts/build-release.sh aarch64-apple-darwin di
 
 Without these, two macOS builds of the same commit differed in 48 bytes: the UUID, plus the code-signature hash that covers it.
 
+Without the path remapping, a plain `cargo build --release --locked -p cybermesh-cli` is not reproducible: the binary then contains about 490 absolute paths into the Cargo registry, including the user's home directory, and two builds with different Cargo homes gave different SHA-256 values. The CI job `reproducible` (`.github/workflows/ci.yml`) builds with `scripts/build-release.sh` on Linux twice on every pull request, once in the checkout and once in a copy at another path with another Cargo home, `HOME`, time zone and locale, and compares the hashes. `release.yml` builds every target twice on separate runners and compares the copies, for tags and for changes to the build itself, but with the same paths in both builds (Linux in Docker at `/cybermesh`, macOS at the runner's paths), so it does not test path independence.
+
 ## Assurance level
 
 **SLSA level.** This is SLSA v1.0 **Build Level 2**: the build runs on a hosted platform and its provenance is signed by that platform. It is not Build Level 3, which would need the build to run in an isolated, reusable workflow that the calling workflow cannot influence.
