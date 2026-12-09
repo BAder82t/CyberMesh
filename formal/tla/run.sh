@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
 # Runs every TLC configuration and checks it gives the EXPECTED result.
-# Usage: TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh   (needs Java)
+# Usage: TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh [--fast] [CONFIG ...]   (needs Java)
+#   --fast   leave out the configurations in SLOW below (CI runs this on pull requests)
+#   CONFIG   run only these configurations (names without .cfg), also with --fast
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 jar="${TLA2TOOLS:?set TLA2TOOLS to the path of tla2tools.jar}"
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 fail=0
+fast=0; only=" "
+for a in "$@"; do
+  case "$a" in --fast) fast=1 ;; -*) echo "unknown option $a" >&2; exit 2 ;; *) only="$only$a " ;; esac
+done
+# Configurations that took more than 3 minutes of wall time, run alone on an otherwise idle 14-core
+# machine: junk_verify_first 410 s and catchup_safe 470 s. Every other configuration took 172 s or
+# less. Timings are in docs/trust-fabric/formal-model.md, "Checked in CI". The weekly and manual CI
+# runs check these two; --fast leaves them out.
+SLOW=" junk_verify_first catchup_safe "
+seen=" "; ran=0
 # config:expectation   (pass, or the name of the invariant that must be violated)
 for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthReuse \
             restore_pad:NoPadReuse discipline:NoAuthReuse discipline_pad:NoPadReuse reach:NotHealed \
@@ -28,6 +40,9 @@ for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthRe
             startup_both_catchup_witness_loss:pass startup_both_catchup_witness_bothrestored:pass \
             startup_both_catchup_loss_pad:pass startup_both_catchup_loss_forgery:NoForgery; do
   cfg="${item%%:*}"; want="${item#*:}"
+  seen="$seen$cfg "
+  [ "$only" = " " ] || case "$only" in *" $cfg "*) ;; *) continue ;; esac
+  if [ "$fast" = 1 ] && [ "$only" = " " ]; then case "$SLOW" in *" $cfg "*) continue ;; esac; fi
   out="$work/$cfg.txt"
   (cd "$work" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -nowarning -config "$here/$cfg.cfg" \
       -workers auto -metadir "$work/m_$cfg" "$here/TrustFabricResync.tla" >"$out" 2>&1)
@@ -36,7 +51,18 @@ for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthRe
   else
     grep -q "Invariant $want is violated" "$out" && r=ok || r=WRONG
   fi
+  ran=$((ran + 1))
   printf '%-16s expect %-12s %s\n' "$cfg" "$want" "$r"
-  [ "$r" = ok ] || fail=1
+  if [ "$r" != ok ]; then fail=1; echo "--- last 40 lines of the TLC output for $cfg ---"; tail -n 40 "$out"; echo "---"; fi
 done
+# Every .cfg file must be listed above, so that none is left unchecked.
+for f in "$here"/*.cfg; do
+  n="$(basename "$f" .cfg)"
+  case "$seen" in *" $n "*) ;; *) echo "$n.cfg is not listed in run.sh"; fail=1 ;; esac
+done
+for n in $only $SLOW; do
+  case "$seen" in *" $n "*) ;; *) echo "$n is not a configuration listed in run.sh"; fail=1 ;; esac
+done
+[ "$ran" -gt 0 ] || { echo "no configuration ran"; fail=1; }
+echo "ran $ran configuration(s), failures: $fail"
 exit $fail

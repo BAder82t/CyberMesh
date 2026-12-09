@@ -68,8 +68,12 @@ async fn an_independent_verifier_completes_the_release_quorum() {
     assert!(own.iter().all(|r| r.recomputed));
     assert!(own.iter().all(|r| coord_tasks.contains(r.task_id.as_str())));
 
+    // One set of parameters for every release below: a release carries its `issued_at`, so builds
+    // with separate `params()` calls could differ by one clock second. `assert_eq!(rel_a, rel)`
+    // below, where `rel` had its own call, failed whenever a second boundary fell between them.
+    let p = params(&net.network_id, 2);
     // Quorum 2: the coordinator's records alone publish nothing ...
-    let alone = build_release(&report.records, &[], &params(&net.network_id, 2)).unwrap();
+    let alone = build_release(&report.records, &[], &p).unwrap();
     assert!(alone.entries.is_empty(), "{:?}", alone.entries);
     // ... with the independent verifier's records the release is the usual one.
     let both: Vec<_> = report
@@ -78,7 +82,7 @@ async fn an_independent_verifier_completes_the_release_quorum() {
         .chain(v.records.iter())
         .cloned()
         .collect();
-    let rel = build_release(&both, &[], &params(&net.network_id, 2)).unwrap();
+    let rel = build_release(&both, &[], &p).unwrap();
     assert_eq!(rel.lookup(PHISH).map(|e| e.action), Some(Action::Block));
     assert_eq!(rel.lookup(LEXICAL).map(|e| e.action), Some(Action::Warn));
     assert!(rel.lookup("www.google.com").is_none());
@@ -107,7 +111,6 @@ async fn an_independent_verifier_completes_the_release_quorum() {
         .cloned()
         .collect();
     let at_b: Vec<_> = v.records.iter().chain(v.received.iter()).cloned().collect();
-    let p = params(&net.network_id, 2);
     let rel_a = build_release(&at_a, &[], &p).unwrap();
     let rel_b = build_release(&at_b, &[], &p).unwrap();
     assert_eq!(
