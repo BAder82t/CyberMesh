@@ -2,68 +2,89 @@
 
 *Developed by [VaultBytes Innovations Ltd](https://vaultbytes.com).*
 
-**A decentralised computing and resilience network powered by connected devices.**
+**An open network where organisations verify each other's security analysis, and no single provider decides what gets blocked.**
 
-CyberMesh aims to transform computers, smartphones, servers, and edge devices into a secure distributed infrastructure that shares available computing resources, supports independently verified cybersecurity services, and enables compatible applications to continue operating during centralised infrastructure failures.
+CyberMesh is an open network where organisations check each other's security analysis. Each organisation provides a small amount of spare computing capacity. The network analyses public signals of security and another organisation would recompute each result before it is published. The output is signed protection that a browser can verify offline and is not controlled by one provider.
 
-The long-term vision is an open-source continuity layer for businesses, hospitals, airlines, public services, and individuals.
+> **Status: research MVP (v0.3.7).** Version 0.3.7 is a research MVP and is not ready for production. The design works end to end in terms of verification and distribution in tests, including against workers that submit forged results. The detection is weak and the [evaluation](docs/evaluation.md) gives the numbers. So far, every node has been run by one party.
 
-**Current implementation:** CyberMesh v0.3.7 is a research MVP focused on decentralised cybersecurity computation, Certificate Transparency monitoring, independent verification, and cryptographically signed threat intelligence.
+## Try it
 
-**Future development:** Cross-platform mesh execution, distributed application hosting, offline-first state synchronisation, and automatic failover for supported applications.
+The engine can be tried on one machine with no network and no keys. It only reads the domain name and the pinned evidence in the repository and never contacts the domain.
 
-The goal is to build infrastructure that remains useful when individual servers, cloud providers, or network connections fail.
+```bash
+git clone https://github.com/BAder82t/CyberMesh && cd CyberMesh
+cargo run --release -p cybermesh-cli -- analyze --evidence datasets/demo/evidence paypa1-secure-login.com
+```
 
-Today, protection against phishing and malicious websites mostly comes from a few commercial
-services that everyone has to trust. CyberMesh explores an alternative: an open network that
-organisations join, where computation is contributed, results are independently verified,
-and protection is delivered in a form anyone can audit.
+```json
+{
+  "domain": "paypa1-secure-login.com",
+  "risk_score_bp": 7700,
+  "confidence_bp": 6233,
+  "verdict": "malicious",
+  "findings": [
+    { "code": "brand-lookalike", "points": 4500, "detail": "near-miss spelling of brand: paypa1~paypal" },
+    { "code": "suspicious-keywords", "points": 1400, "detail": "credential-phishing terms: login, secure" },
+    { "code": "high-entropy", "points": 1800, "detail": "label entropy 3.82 bits/char" }
+  ]
+}
+```
 
-How the network works:
+Each finding will have its points and reason. A result can be checked manually. Another organisation that runs the same engine on the same evidence gets the same bytes. The network's verification depends on this.
 
-1. **Contribute.** Each organisation runs an opt-in worker, capped at about 1 % of one CPU core. It only accepts signed, allow-listed analysis tasks, never runs code from the network, and never touches internal data. Measured usage was 0.03–0.28 % CPU and 9–14 MiB of memory.
+Requirements: Rust 1.98.1 (pinned via `rust-toolchain.toml`), Python 3 (helper scripts), and optionally Docker and Node 22 (browser extension). Prebuilt binaries for Linux (x86-64, arm64) and macOS (arm64) are on the [releases page](https://github.com/BAder82t/CyberMesh/releases), with checksums and signed build provenance ([docs/build-integrity.md](docs/build-integrity.md)).
+
+### The whole network on one machine
+
+The full demonstration runs five organisations as separate processes on 127.0.0.1. One of the six workers is compromised and signs forged verdicts. The verifier recomputes the task and records the fault with proof, then quarantines the worker.
+
+```bash
+# 5 organisations, 6 workers (one simulated compromised), coordinator, independent verifier,
+# release co-signing, offline verification, transparency log and local-chain anchoring.
+scripts/demo-local.sh --keep-serving
+
+# The same demonstration with Docker Compose (hardened, cgroup-limited containers)
+deploy/docker/demo.sh up
+deploy/docker/demo.sh down
+
+# Every test (unit, property, real-libp2p integration and adversarial)
+cargo test --workspace --all-features
+```
+
+Then load the browser extension (see [apps/browser-extension/README.md](apps/browser-extension/README.md)) and open
+`http://examplebank-secure-login.phish.localhost:8088/` to see the warning. This is a locally served, clearly labelled
+test page for a fictional bank. A step-by-step walkthrough is in
+[docs/demo.md](docs/demo.md).
+
+## What was measured
+
+Both applications were evaluated using held-out data. The method for the CT evaluation was fixed before seeing the results. The table provides the results as they were measured.
+
+| Question | Result | Source |
+|---|---|---|
+| Can a worker get a forged result published? | No. Single and colluding (3-operator) forgeries never reach `block`. They are caught by recomputation and the worker is quarantined | [evaluation.md](docs/evaluation.md), `tests/adversarial` |
+| What does a worker cost its host? | 0.03–0.28 % of one CPU core and 9–14 MiB of memory | [evaluation.md](docs/evaluation.md) |
+| Lexical engine: phishing domains no feed had listed yet | 4.7 % get an advisory warning, at a 0.026 % false-positive rate | [evaluation.md](docs/evaluation.md) |
+| CT monitoring: all confirmed phishing hosts | 2.1 % flagged at warn level before confirmation (80 of 3,809) | [ct-evaluation.md](docs/ct-evaluation.md) |
+| CT monitoring: confirmed hosts that carry a protected brand's own name | 80 of 83 (96.4 %) flagged at signal level | [ct-evaluation.md](docs/ct-evaluation.md) |
+| How early is a CT flag? | Median 22.9 h before a feed confirms the host (warn level). The scan runs a median of 10 s after the log entry | [ct-evaluation.md](docs/ct-evaluation.md) |
+| Against phishunt, a free CT-based detector | phishunt caught more of the same hosts: 256 against 80 at warn level | [ct-evaluation.md](docs/ct-evaluation.md) |
+| Does distributing the work make it faster? | No, not for lexical analysis. One server does the same. Following every public tiled CT log (about 243 million entries a day) takes roughly 20–30 workers at a 1 % CPU budget, or one dedicated server | [evaluation.md](docs/evaluation.md), [ct-monitoring.md](docs/ct-monitoring.md) |
+
+The numbers show that CyberMesh is not enough of a phishing detector on its own. The part that is working is the verification. CT monitoring has found 80 out of 83 confirmed hosts that carried a protected brand's own name. Most of what it is flagging at that level is not confirmed to be phishing. The report is for a security team to investigate and not for blocking.
+
+## How the network works
+
+1. **Contribute.** Each organisation runs an opt-in worker, capped at about 1 % of one CPU core. It only accepts signed, allow-listed analysis tasks, never runs code from the network, and never touches internal data.
 2. **Analyse.** Workers run a deterministic, explainable engine over public signals and sign their findings.
 3. **Verify.** Findings from independent organisations are checked by recomputation, not by voting. Verification itself can run at several organisations, and the network sets how many must agree before anything is published. A participant that submits a wrong signed answer is caught with proof and quarantined. Colluding organisations cannot force a site to be blocked.
 4. **Protect.** Verified findings are published as signed intelligence that several organisations co-sign. Users' browsers verify it offline and warn before a dangerous site opens. No browsing data leaves the device, and protection continues during outages.
 5. **Audit.** Every published release is recorded in a Merkle transparency log. The log can optionally be anchored to a public timestamping chain, but anchoring is never needed for protection.
 
-**First application: phishing and malicious-domain protection.** The analysis tasks assess
-domain names, and the signed release is the delivery format that browsers consume. The task
-system, verification and distribution layers are general; further task types are planned on
-the [roadmap](docs/roadmap.md).
+**First application: phishing and malicious-domain protection.** The analysis tasks assess domain names, and the signed release is the delivery format that browsers consume.
 
-**Second application (v0.2.0): Certificate Transparency monitoring.** Workers that opt in split public CT logs into shards and scan every newly logged certificate for brand lookalikes. The network verifies their work against the logs' own Merkle hashes, authenticated by each log's signed checkpoint, and the output is an investigation report for security teams. The organisations' verifiers also witness the logs: they cosign and compare their views, so a log that shows different organisations different trees is caught and proven. Following every public tiled CT log takes about 243 million certificate entries a day: roughly 20–30 workers at a 1 % CPU budget, or one dedicated server. This is the first workload where pooling small donated slices is a natural fit. See [docs/ct-monitoring.md](docs/ct-monitoring.md).
-
-> **Status: research MVP (v0.3.7). Not production-ready.** The evaluation in [docs/evaluation.md](docs/evaluation.md) shows two things.
->
-> 1. The *verification and distribution* design works as intended, including against adversarial workers.
-> 2. The *lexical detection* adds only a few percent of early detection on phishing domains that feeds have not listed yet.
->
-> For cheap lexical analysis, distributed computing gives **no** computational advantage over a single server. The report says so plainly and proposes a better use of donated computing capacity.
-
-## What it protects against (and what it does not)
-
-| Covered | Not covered |
-|---|---|
-| Visits to hosts listed in a verified release (feed-corroborated phishing/malware hosts, lexically suspicious lookalikes as advisory warnings) | Phishing pages on hosts not in the release; pages behind URL paths on legitimate hosts; attachments, SMS, voice |
-| Forged, replayed or tampered tasks, results and releases | A majority of release-signing organisations colluding |
-| Colluding or compromised workers trying to get benign domains blocked | Poisoned reference feeds that the verifier itself trusts (mitigated, not eliminated) |
-| Network outages (cached, still-valid releases keep working offline) | Users who dismiss advisory warnings |
-
-## Maturity at a glance
-
-| Capability | Status |
-|---|---|
-| Signed tasks, recomputation-based verification, co-signed releases, offline verification | Implemented and tested, including against adversarial workers. Internal reviews only; **no external audit** |
-| Certificate Transparency monitoring | Implemented; the held-out evaluation is pending (feed collection ends 2026-11-28), see [docs/ct-evaluation.md](docs/ct-evaluation.md) |
-| Lexical phishing detection | Implemented; early detection is **marginal** (4.7 % of unlisted phishing domains in the held-out set, [docs/evaluation.md](docs/evaluation.md)) |
-| Nodes run by independent organisations | **Not yet.** So far every node has been run by one party; the [pilot](docs/pilot.md) is the next step |
-| Distributed application hosting, failover, replicated state | **Not implemented.** A separate feasibility spike is planned (see above) |
-| Information-theoretic "Trust Fabric" crates | **Experimental and unaudited**, not used by anything above; see the next section |
-
-## Architecture at a glance
-
-### Implemented in v0.3.7
+**Second application: Certificate Transparency monitoring.** Workers that opt in split public CT logs into shards and scan every newly logged certificate for brand lookalikes. The network verifies their work against the logs' own Merkle hashes, authenticated by each log's signed checkpoint, and the output is an investigation report for security teams. The organisations' verifiers also witness the logs: they cosign and compare their views, so a log that shows different organisations different trees is caught and proven. See [docs/ct-monitoring.md](docs/ct-monitoring.md).
 
 ```mermaid
 flowchart LR
@@ -98,25 +119,35 @@ flowchart LR
 
 Governance signs who may take part and in which role. Each organisation runs its own workers, verifier and release signer, so no single organisation decides what is published. Workers analyse domains and certificate-log tiles, and verifiers recompute rather than trust them. Verifiers that witness a CT log also compare views, so a log that shows organisations different trees is caught and proven. Faults proven by one verifier are re-checked by the coordinator before it acts. Consumers verify releases offline.
 
-### Planned: a continuity exploration (not implemented)
-
-```mermaid
-flowchart LR
-  TRUST["CyberMesh trust layer (exists today)<br/>signed membership and manifests, peer-to-peer networking, resource governor"]
-  subgraph SPIKE["Feasibility spike: five managed devices on a LAN (planned)"]
-    APP["Offline-capable order and task app<br/>durable local queues"]
-    D["Devices that keep working and later reconcile"]
-  end
-  SERVER[("Central server")]
-  TRUST -. "enrols devices, signs workloads" .-> SPIKE
-  SERVER -. "fails: work continues locally" .-> SPIKE
-```
-
-Concept only, and kept as a separate track from CyberMesh releases. After the CT evaluation, a two-week spike will test whether a small stateful workflow survives the loss of its central server without losing or duplicating operations. Failover and state replication move into the architecture above only if it succeeds. Raspberry Pi, browsers and phones would come in later phases, with roles that depend on each device. See the [roadmap](docs/roadmap.md).
-
 Details: [docs/architecture.md](docs/architecture.md) · protocol: [docs/protocol.md](docs/protocol.md) · threat model: [docs/threat-model.md](docs/threat-model.md) · privacy: [docs/privacy.md](docs/privacy.md) · anchoring: [docs/blockchain.md](docs/blockchain.md) · verifying binaries: [docs/build-integrity.md](docs/build-integrity.md)
 
-**Organisations interested in running a node:** see the [pilot invitation](docs/pilot.md), the [operator guide](docs/operator-guide.md) and, for your security team, [what running a node exposes you to](docs/node-risk.md).
+## What it protects against (and what it does not)
+
+| Covered | Not covered |
+|---|---|
+| Visits to hosts listed in a verified release (feed-corroborated phishing/malware hosts, lexically suspicious lookalikes as advisory warnings) | Phishing pages on hosts not in the release; pages behind URL paths on legitimate hosts; attachments, SMS, voice |
+| Forged, replayed or tampered tasks, results and releases | A majority of release-signing organisations colluding |
+| Colluding or compromised workers trying to get benign domains blocked | Poisoned reference feeds that the verifier itself trusts (mitigated, not eliminated) |
+| Network outages (cached, still-valid releases keep working offline) | Users who dismiss advisory warnings |
+
+## Maturity at a glance
+
+| Capability | Status |
+|---|---|
+| Signed tasks, recomputation-based verification, co-signed releases, offline verification | Implemented and tested, including against adversarial workers. Internal reviews only; **no external audit** |
+| Certificate Transparency monitoring | Implemented and evaluated on held-out data: 2.1 % of confirmed phishing flagged at warn level, see [docs/ct-evaluation.md](docs/ct-evaluation.md) |
+| Lexical phishing detection | Implemented; early detection is **marginal** (4.7 % of unlisted phishing domains in the held-out set, [docs/evaluation.md](docs/evaluation.md)) |
+| Nodes run by independent organisations | **Not yet.** So far every node has been run by one party; the [pilot](docs/pilot.md) is the next step |
+| Distributed application hosting, failover, replicated state | **Not implemented.** A separate feasibility spike is planned (see below) |
+| Information-theoretic "Trust Fabric" crates | **Experimental and unaudited**, not used by anything above; see below |
+
+## Run a node
+
+The step that matters next is independent organisations running real nodes for a few weeks. See the [pilot invitation](docs/pilot.md), the [operator guide](docs/operator-guide.md) and, for a security team, [what running a node exposes an organisation to](docs/node-risk.md).
+
+## Where this is going
+
+The long-term vision is an open-source continuity layer where devices share computing capacities and compatible applications would keep running if central infrastructure fails. The task system, the verification and distribution do not depend on the type of analysis. More task types are on the [roadmap](docs/roadmap.md). A separate two-week spike would be made to test if a small application would keep working if its central server is lost. This is not implemented and no release depends on it.
 
 ## Experimental: the Trust Fabric
 
@@ -153,29 +184,6 @@ the [formal model](docs/trust-fabric/formal-model.md), the transport's
 [Lean proofs](docs/trust-fabric/proofs-lean.md) of its forgery bound and a symbolic
 [Tamarin model](docs/trust-fabric/proofs-tamarin.md) of the protocol and
 [Kani harnesses](docs/trust-fabric/proofs-kani.md) for its encoders and offset arithmetic.
-
-## Quick start
-
-Requirements: Rust 1.98.1 (pinned via `rust-toolchain.toml`), Python 3 (helper scripts), and optionally Docker and Node 22 (browser extension).
-
-```bash
-# Build and run every test (unit, property, real-libp2p integration and adversarial)
-cargo test --workspace --all-features
-
-# Full local demonstration as separate processes on 127.0.0.1:
-#  5 organisations, 6 workers (one simulated compromised), coordinator, release
-#  co-signing, offline verification, transparency log and local-chain anchoring.
-scripts/demo-local.sh --keep-serving
-
-# The same demonstration with Docker Compose (hardened, cgroup-limited containers)
-deploy/docker/demo.sh up
-deploy/docker/demo.sh down
-```
-
-Then load the browser extension (see [apps/browser-extension/README.md](apps/browser-extension/README.md)) and open
-`http://examplebank-secure-login.phish.localhost:8088/` — a locally served, clearly labelled
-test page for a fictional bank — to see the warning. A step-by-step walkthrough is in
-[docs/demo.md](docs/demo.md).
 
 ## Repository layout
 
