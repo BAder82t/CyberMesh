@@ -1,0 +1,45 @@
+name: Kani proofs
+
+# The harnesses of docs/trust-fabric/proofs-kani.md. Runs only when the transport crate, the crates
+# whose constants it uses, the workspace manifests or this workflow change.
+on:
+  push:
+    branches: [main]
+    paths: ['crates/cybermesh-transport/**', 'crates/cybermesh-entropy/**', 'crates/cybermesh-trust/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/kani.yml']
+  pull_request:
+    paths: ['crates/cybermesh-transport/**', 'crates/cybermesh-entropy/**', 'crates/cybermesh-trust/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/kani.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KANI_VERSION: 0.68.0
+  # SHA-256 of the release asset, from `gh release view kani-0.68.0 -R model-checking/kani --json assets`.
+  KANI_BUNDLE_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+
+jobs:
+  harnesses:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with: { toolchain: 1.98.1 }
+      # Installed directly rather than through model-checking/kani-github-action, which installs
+      # Rust through an action pinned to a moving branch. The bundle is checked against a pinned
+      # digest before Kani uses it.
+      - name: Install Kani ${{ env.KANI_VERSION }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          bundle="kani-${KANI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/$bundle" \
+            "https://github.com/model-checking/kani/releases/download/kani-${KANI_VERSION}/${bundle}"
+          echo "${KANI_BUNDLE_SHA256}  $RUNNER_TEMP/$bundle" | sha256sum -c -
+          cargo kani setup --use-local-bundle "$RUNNER_TEMP/$bundle"
+      - name: Run every harness of the transport crate
+        run: cargo kani -p cybermesh-transport

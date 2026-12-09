@@ -433,18 +433,55 @@ fn tagged(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     m
 }
 
-fn hello_body(role: Role, sid: &[u8; 16], auth_start: u64, enc_start: u64) -> Vec<u8> {
-    let mut b = Vec::with_capacity(HELLO_BODY);
-    b.extend_from_slice(&[
+fn hello_body(role: Role, sid: &[u8; 16], auth_start: u64, enc_start: u64) -> [u8; HELLO_BODY] {
+    let mut b = [0u8; HELLO_BODY];
+    b[..4].copy_from_slice(&[
         b'H',
         VERSION,
         SecurityProfile::InformationTheoretic as u8,
         role as u8,
     ]);
-    b.extend_from_slice(sid);
-    b.extend_from_slice(&auth_start.to_be_bytes());
-    b.extend_from_slice(&enc_start.to_be_bytes());
+    b[4..20].copy_from_slice(sid);
+    b[20..28].copy_from_slice(&auth_start.to_be_bytes());
+    b[28..36].copy_from_slice(&enc_start.to_be_bytes());
     b
+}
+
+/// The fixed header of a record, signed with the frame that follows it.
+fn rec_header(sid: &[u8; 16], dir: u8, seq: u64, frame_len: u32) -> [u8; REC_HEADER] {
+    let mut h = [0u8; REC_HEADER];
+    h[0] = VERSION;
+    h[1..17].copy_from_slice(sid);
+    h[17] = dir;
+    h[18..26].copy_from_slice(&seq.to_be_bytes());
+    h[26..30].copy_from_slice(&frame_len.to_be_bytes());
+    h
+}
+
+struct RecHeader {
+    version: u8,
+    sid: [u8; 16],
+    dir: u8,
+    seq: u64,
+    frame_len: u32,
+}
+
+/// The fields of a record header, unchecked: every byte string of the right length has one reading.
+fn parse_rec_header(h: &[u8; REC_HEADER]) -> RecHeader {
+    let mut sid = [0u8; 16];
+    sid.copy_from_slice(&h[1..17]);
+    RecHeader {
+        version: h[0],
+        sid,
+        dir: h[17],
+        seq: u64::from_be_bytes([h[18], h[19], h[20], h[21], h[22], h[23], h[24], h[25]]),
+        frame_len: u32::from_be_bytes([h[26], h[27], h[28], h[29]]),
+    }
+}
+
+/// The length of the frame that carries `data_len` bytes: type and length, the data, whole words.
+fn frame_len_for(data_len: usize) -> usize {
+    (1 + 4 + data_len).max(MIN_FRAME).next_multiple_of(WORD_LEN)
 }
 
 struct Hello {
@@ -561,34 +598,77 @@ fn follow_hello(
 /// this side's cursors `(authentication, encryption)`.
 fn check_offsets(ep: &Endpoint, a: u64, e: u64) -> Result<(u64, u64), TransportError> {
     // 1. An offset inside a slot would give a byte another role.
-    if !a.is_multiple_of(AUTH_SLOT_LEN as u64) || !e.is_multiple_of(WORD_LEN as u64) {
+    if !offsets_aligned(a, e) {
         return Err(TransportError::Malformed);
     }
-    // 2. Behind: a replay, or a peer that was restored. That material is spent here already.
     let (auth, enc) = (ep.recv_auth.stats()?, ep.recv_enc.stats()?);
-    let (ra, re) = (auth.consumed, enc.consumed);
+    match offsets_fault(
+        a,
+        e,
+        (auth.consumed, enc.consumed),
+        (auth.capacity, enc.capacity),
+    ) {
+        None => Ok((auth.consumed, enc.consumed)),
+        Some(OffsetFault::Behind { what, ours, theirs }) => {
+            Err(TransportError::OutOfStep { what, ours, theirs })
+        }
+        Some(OffsetFault::AuthExhausted) => Err(EntropyError::Exhausted {
+            remaining: auth.remaining,
+            requested: AUTH_SLOT_LEN,
+        }
+        .into()),
+        Some(OffsetFault::AuthBeyondPool) => {
+            Err(TransportError::ResyncExceedsPool { pool: AUTH_POOL })
+        }
+        Some(OffsetFault::EncBeyondPool) => {
+            Err(TransportError::ResyncExceedsPool { pool: ENC_POOL })
+        }
+    }
+}
+
+/// Step 1 of [`check_offsets`], on plain numbers: the authentication offset is on a slot boundary
+/// and the encryption offset on a word boundary.
+fn offsets_aligned(a: u64, e: u64) -> bool {
+    a.is_multiple_of(AUTH_SLOT_LEN as u64) && e.is_multiple_of(WORD_LEN as u64)
+}
+
+/// Why [`offsets_fault`] refuses a pair of offsets.
+#[derive(Debug, PartialEq, Eq)]
+enum OffsetFault {
+    Behind {
+        what: &'static str,
+        ours: u64,
+        theirs: u64,
+    },
+    AuthExhausted,
+    AuthBeyondPool,
+    EncBeyondPool,
+}
+
+/// Steps 2 and 3 of [`check_offsets`], on plain numbers. `ours` are this side's cursors and
+/// `capacity` the pool sizes, each as (authentication, encryption); `(a, e)` are the peer's.
+/// `None` means the offsets are not behind this side and within the material it holds.
+fn offsets_fault(a: u64, e: u64, ours: (u64, u64), capacity: (u64, u64)) -> Option<OffsetFault> {
+    let ((ra, re), (auth_capacity, enc_capacity)) = (ours, capacity);
+    // 2. Behind: a replay, or a peer that was restored. That material is spent here already.
     for (what, ours, theirs) in [(AUTH_POOL, ra, a), (ENC_POOL, re, e)] {
         if theirs < ours {
-            return Err(TransportError::OutOfStep { what, ours, theirs });
+            return Some(OffsetFault::Behind { what, ours, theirs });
         }
     }
     // 3. Beyond the material this side holds. In step with no slot left, it is plain exhaustion.
     if a.checked_add(AUTH_SLOT_LEN as u64)
-        .is_none_or(|end| end > auth.capacity)
+        .is_none_or(|end| end > auth_capacity)
     {
         if a == ra {
-            return Err(EntropyError::Exhausted {
-                remaining: auth.remaining,
-                requested: AUTH_SLOT_LEN,
-            }
-            .into());
+            return Some(OffsetFault::AuthExhausted);
         }
-        return Err(TransportError::ResyncExceedsPool { pool: AUTH_POOL });
+        return Some(OffsetFault::AuthBeyondPool);
     }
-    if e > enc.capacity {
-        return Err(TransportError::ResyncExceedsPool { pool: ENC_POOL });
+    if e > enc_capacity {
+        return Some(OffsetFault::EncBeyondPool);
     }
-    Ok((ra, re))
+    None
 }
 
 /// Step 5: refuse a gap over `max_step` in either pool, then charge both gaps to the budget, or
@@ -619,10 +699,10 @@ fn charge_catch_up(ep: &Endpoint, ga: u64, ge: u64) -> Result<(), TransportError
 /// Move an unslotted pool's cursor forward to `target`, spending what lies between without using
 /// it. A region already erased counts as burned. Does nothing if the cursor is there or past it.
 pub(crate) fn burn_to(pool: &Pool, name: &'static str, target: u64) -> Result<(), TransportError> {
-    let mut left = target.saturating_sub(consumed(pool)?);
+    let left = target.saturating_sub(consumed(pool)?);
     // A gap too small to reserve can only be bridged at the end of a pool, where the rest is
     // discarded. Anywhere else discarding would burn past the target.
-    if (1..MIN_RESERVATION as u64).contains(&left) {
+    if unreservable_gap(left) {
         if target != pool.stats()?.capacity {
             return Err(TransportError::Misaligned {
                 pool: name,
@@ -632,18 +712,36 @@ pub(crate) fn burn_to(pool: &Pool, name: &'static str, target: u64) -> Result<()
         pool.discard_rest()?;
         return Ok(());
     }
+    burn_plan(left, |chunk| match pool.reserve(chunk as usize) {
+        Ok(_) | Err(EntropyError::Burned) => Ok(()),
+        Err(e) => Err(e.into()),
+    })
+}
+
+/// The loop of [`burn_to`]: hand `reserve` successive chunks that add up to exactly `left`, each of
+/// a reservable size, stopping at the first error. `left` must not be an unreservable gap.
+fn burn_plan<E>(mut left: u64, mut reserve: impl FnMut(u64) -> Result<(), E>) -> Result<(), E> {
     while left > 0 {
-        let mut chunk = left.min(MAX_RESERVATION as u64);
-        if (1..MIN_RESERVATION as u64).contains(&(left - chunk)) {
-            chunk -= MIN_RESERVATION as u64;
-        }
-        match pool.reserve(chunk as usize) {
-            Ok(_) | Err(EntropyError::Burned) => {}
-            Err(e) => return Err(e.into()),
-        }
+        let chunk = burn_chunk(left);
+        reserve(chunk)?;
         left -= chunk;
     }
     Ok(())
+}
+
+/// A gap of bytes too small to reserve.
+fn unreservable_gap(left: u64) -> bool {
+    (1..MIN_RESERVATION as u64).contains(&left)
+}
+
+/// The next reservation of [`burn_to`] for a gap `left` that is not zero and not unreservable: as
+/// large as allowed, but never leaving a remainder too small to reserve.
+fn burn_chunk(left: u64) -> u64 {
+    let mut chunk = left.min(MAX_RESERVATION as u64);
+    if unreservable_gap(left - chunk) {
+        chunk -= MIN_RESERVATION as u64;
+    }
+    chunk
 }
 
 /// Check a hello against the slot at `at` **before** spending it, so a message that does not
@@ -782,7 +880,7 @@ impl Initiator {
         let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
         let body = hello_body(Role::Initiator, &sid, auth_start, enc_start);
         let tag = send_key.tag(&tagged(DOM_HELLO, &[&body]), pad)?;
-        let mut hello = body;
+        let mut hello = body.to_vec();
         hello.extend_from_slice(&tag.to_bytes());
         Ok((
             Self {
@@ -881,7 +979,7 @@ impl Responder {
         let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
         let body = hello_body(Role::Responder, &i.sid, auth_start, enc_start);
         let tag = send_key.tag(&tagged(DOM_HELLO, &[&body, initiator_hello]), pad)?;
-        let mut hello_r = body;
+        let mut hello_r = body.to_vec();
         hello_r.extend_from_slice(&tag.to_bytes());
         Ok((
             Self {
@@ -1065,9 +1163,7 @@ impl Session {
         if data.len() > MAX_RECORD_DATA {
             return Err(TransportError::TooLarge);
         }
-        let frame_len = (1 + 4 + data.len())
-            .max(MIN_FRAME)
-            .next_multiple_of(WORD_LEN);
+        let frame_len = frame_len_for(data.len());
         // Check both pools first: failing between the two reservations would burn one pool and
         // desynchronise the pair, so that case ends the session instead.
         if self.ep.send_enc.stats()?.remaining < frame_len as u64
@@ -1087,11 +1183,12 @@ impl Session {
             *c ^= p;
         }
         let mut rec = Vec::with_capacity(REC_HEADER + frame_len + TAG_LEN);
-        rec.push(VERSION);
-        rec.extend_from_slice(&self.sid);
-        rec.push(self.ep.dir());
-        rec.extend_from_slice(&self.send_seq.to_be_bytes());
-        rec.extend_from_slice(&(frame_len as u32).to_be_bytes());
+        rec.extend_from_slice(&rec_header(
+            &self.sid,
+            self.ep.dir(),
+            self.send_seq,
+            frame_len as u32,
+        ));
         rec.extend_from_slice(&frame);
         let auth_pad = match pad_slot(&self.ep.send_auth) {
             Ok(p) => p,
@@ -1147,28 +1244,27 @@ impl Session {
     }
 
     fn open_inner(&mut self, rec: &[u8]) -> Result<Opened, TransportError> {
-        if rec.len() < REC_HEADER + MIN_FRAME + TAG_LEN || rec[0] != VERSION {
+        if rec.len() < REC_HEADER + MIN_FRAME + TAG_LEN {
             return Err(TransportError::Malformed);
         }
-        if rec[1..17] != self.sid || rec[17] != (self.ep.dir() ^ 1) {
+        let head: &[u8; REC_HEADER] = rec[..REC_HEADER]
+            .try_into()
+            .map_err(|_| TransportError::Malformed)?;
+        let head = parse_rec_header(head);
+        if head.version != VERSION {
+            return Err(TransportError::Malformed);
+        }
+        if head.sid != self.sid || head.dir != (self.ep.dir() ^ 1) {
             return Err(TransportError::WrongSession);
         }
-        let seq = u64::from_be_bytes(
-            rec[18..26]
-                .try_into()
-                .map_err(|_| TransportError::Malformed)?,
-        );
+        let seq = head.seq;
         if seq != self.recv_seq {
             return Err(TransportError::Order {
                 expected: self.recv_seq,
                 got: seq,
             });
         }
-        let frame_len = u32::from_be_bytes(
-            rec[26..30]
-                .try_into()
-                .map_err(|_| TransportError::Malformed)?,
-        ) as usize;
+        let frame_len = head.frame_len as usize;
         if !(MIN_FRAME..=MAX_FRAME).contains(&frame_len)
             || !frame_len.is_multiple_of(WORD_LEN)
             || rec.len() != REC_HEADER + frame_len + TAG_LEN
@@ -1238,3 +1334,6 @@ mod slot_tests;
 pub(crate) mod tests;
 #[cfg(test)]
 mod verify_first_tests;
+
+#[cfg(kani)]
+mod kani_proofs;

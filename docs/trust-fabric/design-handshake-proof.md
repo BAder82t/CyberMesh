@@ -1,7 +1,8 @@
 # Design: a security statement, proofs and a machine-checked model for the transport (known issue #3)
 
-Status: **accepted as proposed; steps 1 to 3 are done** (`security-statement.md`,
-`proofs-lean.md`, `proofs-tamarin.md`), steps 4 to 6 are not started. Experimental, unaudited. Known issue #3 asks for "a
+Status: **accepted as proposed; steps 1 to 4 are done** (`security-statement.md`,
+`proofs-lean.md`, `proofs-tamarin.md`, `proofs-kani.md`), steps 5 and 6 are not started.
+Experimental, unaudited. Known issue #3 asks for "a
 composable security statement and proof for the whole protocol, and a machine-checked model". This
 design produces the statement, machine-checked proofs of its mathematical core and a machine-checked
 model of the protocol. It **does not close #3**: closing needs an independent review of all three,
@@ -44,7 +45,7 @@ The polynomial hash in `cybermesh-trust` is claimed to be `(n+1)/2^128`-almost-X
 | D1 | A message is checked **before** its pad is spent, so several forgery attempts can meet one pad. Portmann's model gives one attempt per fresh pad | `q` adaptive attempts against one unspent pad, each refused alike, succeed with probability at most `q(n+1)/2^128` | Lean proof (section 4, T2) |
 | D2 | Authentication slots: a receiver may check against a key half and pad half the sender used for other messages, or not at all | the three cases of `design-auth-slots.md`, section 4 | Lean proof (T3) |
 | D3 | The hash key of a direction is the key half of its hello slot; the hello, the finished message and every record of that session are tagged under it; it is never used by another session. But a receiver can check against pads the sender spends later in another session (after `abandon`, `into_endpoint` or a failed record check) | one bound over all checks of a lane instead of per-session composition | statement (`security-statement.md`, P3 and P4) |
-| D4 | Transcript binding without a hash: tags cover byte strings, including the peer's complete hello | the encodings are injective and the domain strings separate message types | Kani on the Rust encoders (T5); Tamarin assumes it |
+| D4 | Transcript binding without a hash: tags cover byte strings, including the peer's complete hello | the encodings are injective and the domain strings separate message types | Kani on the Rust encoders (T5; `proofs-kani.md`); Tamarin assumes it |
 | D5 | Cursors are named by the peer; catch-up, resync, abandon and lanes change state between sessions | no position is used twice or in two roles; injective agreement on the transcript; records in order | Tamarin model (section 5) |
 | D6 | The material is uniform, secret, shared by two parties and never restored | stated as an assumption | known issues #1 and #4 |
 | D8 | The pools refuse any region holding an all-zero 8-byte word (the erased marker), so the material used is not exactly uniform | a term `W / 2^64` over the words used; it dominates the bound and is a real leak | statement (section 1, P4 step 1); removing it needs another erased marker |
@@ -110,7 +111,15 @@ channels, and secrecy of past traffic beyond what erasure gives (issue #5).
    produces an attack was wrong for the direction; for the other two it is open.
 4. **Kani** on the Rust code: T5, the hello, finished and record encoders are injective and their
    domain strings differ; offset and alignment arithmetic in `check_offsets` and `burn_to` cannot
-   overflow or leave a slot boundary for any `u64` input. In CI.
+   overflow or leave a slot boundary for any `u64` input.
+   **Done (`proofs-kani.md`)**: 16 harnesses, all verified in Kani 0.68.0 within bounds the
+   document states (the hello, finished and record message harnesses use the real fixed part lengths and, for the
+   record, frames of at most 16 bytes; `tagged_types_disjoint` uses suffixes of at most 8 bytes; the offset and `burn_to` step harnesses cover every `u64`).
+   Small pure functions were extracted from the encoders, `check_offsets` and `burn_to` so that the
+   harnesses run on the code the transport calls. Each property was checked to fail under a
+   deliberate change to the code (17 changes; every harness has one). A workflow runs them
+   (`.github/workflows/kani.yml`); that it passes in CI is to be confirmed on the pull request. Pool
+   behaviour is not modelled, and frames beyond 16 bytes rest on argument.
 5. **Optional: Aeneas** (Rust to Lean, as used to verify Rust code in Microsoft's SymCrypt) on the
    `mac` module: T6, the Rust code computes the hash that T1 is about. Only if the toolchain accepts
    the module without rewriting it.

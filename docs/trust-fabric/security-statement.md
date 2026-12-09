@@ -5,8 +5,9 @@ reviewed any part of it. The bound of P4 step 2, with P1 and the per-case bounds
 machine-checked in Lean for a model of the checks of one direction (`proofs-lean.md`). Combining the
 two directions, and whether that model matches the code and the protocol, are not. The protocol
 logic (agreement on the handshake, records in order, no position used twice or in two roles) is
-machine-checked for a symbolic model in Tamarin, with perfect tags (`proofs-tamarin.md`); the rest is
-not machine-checked (`design-handshake-proof.md`, step 4). It does not close known issue #3.
+machine-checked for a symbolic model in Tamarin, with perfect tags (`proofs-tamarin.md`). That the
+encodings of tagged messages are injective is machine-checked on the Rust code by bounded model
+checking in Kani, within bounds (`proofs-kani.md`); the rest is not machine-checked. It does not close known issue #3.
 The parts taken from published theorems are marked as such; every other step is an argument written
 for this repository and may be wrong.
 
@@ -181,7 +182,7 @@ a multiple of 8, at least 8), the public header fields (session id, direction, s
 initiator's complete hello**; the finished message over both complete hellos. Domain strings separate
 the message types (`cybermesh-transport v2 hello`, `... v2 finished`, `... v2 record`, `... v3 sync`;
 none is a prefix of another), and every field has a fixed length or an explicit length, so a tagged byte
-string decodes to one message (D4; Kani is to check this on the encoders, step 4). In system 2 of P4, an
+string decodes to one message (D4; checked on the Rust encoders by Kani, within the bounds of `proofs-kani.md`). In system 2 of P4, an
 initiator accepts the responder's hello only if the responder sent it in answer to exactly the
 initiator's hello, and a responder accepts the finished message only if the initiator received its hello
 unchanged. Session id, profile, role and both parties' cursors are inside those bytes. In the real system
@@ -230,7 +231,8 @@ can be cut, P7, and the mapping in section 5. The plan for the remaining machine
 * Side channels and timing (A5), and the traffic pattern: lengths, record boundaries and timing are
   visible.
 * Public verifiability: the tags are symmetric (known issue #8).
-* That the code matches the description above, beyond what the tests check.
+* That the code matches the description above, beyond what the tests and the Kani harnesses of
+  `proofs-kani.md` check; the parts of the code those harnesses leave out are listed there.
 
 ## 8. Review during development
 

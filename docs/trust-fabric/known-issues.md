@@ -9,7 +9,7 @@ other columns say what the repository does today and what would close the item.
 |---|---|---|---|---|---|
 | 1 | Complete entropy-pool backup restoration can resurrect consumed secrets | Critical | Partly mitigated for witnessed pools | See below | An external monotonic counter or witness that survives the pool being restored, or a policy and tooling that make restores impossible |
 | 2 | Secret-resource synchronisation between peers | Critical | Unresolved | See below | Authenticated, multiplexed agreement on pool offsets, with a defined recovery when parties disagree |
-| 3 | Information-theoretic authenticated handshake | Critical | Not demonstrated | A MAC-based handshake with transcript binding (`transport-protocol.md`); a written security statement with a proof sketch, unreviewed (`security-statement.md`), whose forgery bound is machine-checked in Lean for a model of the checks of one direction (`proofs-lean.md`); a symbolic Tamarin model of the protocol, with perfect tags, unreviewed (`proofs-tamarin.md`) | A composable security statement and proof for the whole protocol, and a machine-checked model |
+| 3 | Information-theoretic authenticated handshake | Critical | Not demonstrated | A MAC-based handshake with transcript binding (`transport-protocol.md`); a written security statement with a proof sketch, unreviewed (`security-statement.md`), whose forgery bound is machine-checked in Lean for a model of the checks of one direction (`proofs-lean.md`); a symbolic Tamarin model of the protocol, with perfect tags, unreviewed (`proofs-tamarin.md`); Kani harnesses, within stated bounds, for the injectivity of the encoders and the offset arithmetic, unreviewed (`proofs-kani.md`) | A composable security statement and proof for the whole protocol, and a machine-checked model |
 | 4 | Independent verification of entropy provenance | High | Operator-declared | `Provenance` is a label the operator sets; pools refuse pseudorandom and public declarations | Nothing in software can verify it: needs an out-of-band provisioning ceremony and attestation |
 | 5 | Secure erasure on SSDs and snapshot-based storage | High | Best effort | Consumed regions are overwritten with zeros and synced | Storage that guarantees erasure (or encrypted-at-rest pools with key destruction) and snapshot discipline |
 | 6 | Distributed identity and authentication | High | Pairwise MAC only | Pairwise MACs; an in-memory registry and policy (`trust-policy.md`) | A way to bind identities to pairwise material across many parties and agree on membership |
@@ -141,8 +141,9 @@ used is not exactly uniform: the bound gains about `2^-51` per largest record, w
 and is a real, small leak. A symbolic Tamarin model checks the protocol logic: agreement on the
 handshake, records accepted in order and once, and no position used twice or in two roles, with
 perfect tags and no restore (`proofs-tamarin.md`); it finds one of the two known restore attacks of
-issue #1. It has had one review during development and none outside the project.
-`design-handshake-proof.md` plans checks on the Rust encoders next. None of this changes the status of this issue. A gap found earlier, in which a
+issue #1. It has had one review during development and none outside the project. Kani harnesses
+check, within bounds, that the encoders are injective, that the domain strings separate the message
+types, and that the offset arithmetic of `check_offsets` and `burn_to` cannot overflow (`proofs-kani.md`). None of this changes the status of this issue. A gap found earlier, in which a
 receiver could be made to read the sender's pads as keys, is addressed by fixed authentication slots
 (`design-auth-slots.md`); the argument for them has had no outside review either.
 

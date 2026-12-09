@@ -144,8 +144,9 @@ the model covers. That is an argument for each point below, not a theorem.
   `security-statement.md` and `proofs-lean.md`; this model is about the protocol logic around it.
   Reuse of a key or pad is visible as reuse of a position, not as a forgery or a leak.
 * **Positions, not bytes.** A record uses one encryption segment, whatever its length; frame
-  lengths, word alignment, slot boundaries and offset arithmetic are not modelled (step 4 of the
-  plan, Kani, is for those). Pools never run out, and replenishment is not modelled. Version bytes,
+  lengths, word alignment, slot boundaries and offset arithmetic are not modelled. Kani covers part
+  of that on the Rust code: `check_offsets`, `burn_to` and the frame length (`proofs-kani.md`, which
+  lists what it leaves out). Pools never run out, and replenishment is not modelled. Version bytes,
   frame and ciphertext lengths and domain strings are left out of the tagged messages, which only
   gives the adversary more freedom.
 * **Bounds.** The catch-up bounds (`max_step`, budget) and resync's `max_burn` only refuse more, so
