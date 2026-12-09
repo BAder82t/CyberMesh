@@ -197,6 +197,8 @@ P4, including several checks of different responses against one request.
 
 ## 5. What each guarantee of `transport-protocol.md` rests on
 
+The Evidence section of `transport-protocol.md` lists, for each guarantee, the Lean theorems, Tamarin lemmas, Kani harnesses and tests behind it, and what none of them shows.
+
 | Guarantee | In this statement | Status |
 |---|---|---|
 | Confidentiality | P4 step 3 and P6, with Result 2's argument | up to `W / 2^64`, from the zero-word refusal; rests on A1 to A3; unreviewed |

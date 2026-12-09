@@ -2,7 +2,8 @@
 
 Status: **accepted as proposed; steps 1 to 4 are done** (`security-statement.md`,
 `proofs-lean.md`, `proofs-tamarin.md`, `proofs-kani.md`); step 5 was tried and stopped (the
-module does not translate unchanged); step 6 is not started.
+module does not translate unchanged); step 6 is done (the Evidence section of
+`transport-protocol.md` and the review package `review-transport.md`); no review has taken place.
 Experimental, unaudited. Known issue #3 asks for "a
 composable security statement and proof for the whole protocol, and a machine-checked model". This
 design produces the statement, machine-checked proofs of its mathematical core and a machine-checked
@@ -135,6 +136,9 @@ channels, and secrecy of past traffic beyond what erasure gives (issue #5).
 6. **Evidence table** in `transport-protocol.md`: each guarantee, its statement, and the Lean
    theorem, Tamarin lemma, Kani harness or test behind it, plus what none of them shows. Then a
    review package. #3 stays Critical until an independent review.
+   **Done:** the Evidence section of `transport-protocol.md` maps each guarantee to its statement,
+   Lean theorems, Tamarin lemmas, Kani harnesses and tests, and what none of them shows;
+   `review-transport.md` is the package for an independent review. No review has taken place.
 
 ## 5. Alternatives considered
 

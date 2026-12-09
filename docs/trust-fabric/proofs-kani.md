@@ -2,15 +2,16 @@
 
 Status: **machine-checked, unreviewed. Experimental, unaudited.** Step 4 of
 `design-handshake-proof.md`. The harnesses are in
-`crates/cybermesh-transport/src/session/kani_proofs.rs`, compiled only under `cargo kani`
-(Kani 0.68.0, CBMC 6.11.0), and were written against `session.rs` and `resync.rs` as of commit
-`2e60664` plus the small refactor of section 3. A workflow runs them
-(`.github/workflows/kani.yml`) when the transport crate, the crates whose constants it uses or the
-workspace manifests change; that it passes in CI is to be confirmed on the pull request. Kani is a bounded model checker: a harness holds for every input within
-the bounds of its section 2 and says nothing outside them. Machine-checked means the assertions hold
-for the Rust code as Kani reads it. It does not mean the encodings are the right ones for the
-protocol, or that the proofs of `proofs-lean.md` and the model of `proofs-tamarin.md` rest on the
-properties shown here only. Known issue #3 stays open.
+`crates/cybermesh-transport/src/session/kani_proofs.rs`, compiled only under `cargo kani` (Kani
+0.68.0, CBMC 6.11.0), and were written against `session.rs` and `resync.rs` as of commit `2e60664`
+plus the small refactor of section 3. A workflow runs them (`.github/workflows/kani.yml`) when the
+transport crate, the crates whose constants it uses or the workspace manifests change. It passed in
+CI on the pull request that added it (#97): the Kani bundle matched its pinned SHA-256 and all 16
+harnesses verified. Kani is a bounded model checker: a harness holds for every input within the
+bounds of its section 2 and says nothing outside them. Machine-checked means the assertions hold for
+the Rust code as Kani reads it. It does not mean the encodings are the right ones for the protocol,
+or that the proofs of `proofs-lean.md` and the model of `proofs-tamarin.md` rest on the properties
+shown here only. Known issue #3 stays open.
 
 ## 1. What is shown
 
