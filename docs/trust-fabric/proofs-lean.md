@@ -72,7 +72,9 @@ vacuous.
 
 * **That the Rust code computes `horner`.** The Lean definition was transcribed by hand from
   `hash_with`; a review during development compared the two and found them equal, but nothing
-  mechanical links them. The optional step 5 of the plan (Aeneas) would.
+  mechanical links them. The optional step 5 of the plan (Aeneas) was tried and does not
+  translate the `mac` module unchanged (`design-handshake-proof.md`, step 5), so this gap
+  remains.
 * **The code's field.** The field is abstract, and in `Instance.lean` the bijection into
   `GaloisField 2 128` is arbitrary. The field `GF(2^128)` with `x^128 + x^7 + x^2 + x + 1`, and the
   code's multiplication in it, are assumption A4.
