@@ -73,10 +73,10 @@ pub const NONCE_LEN: usize = 16;
 pub const REQUEST_LEN: usize = 3 + NONCE_LEN;
 /// Length of a sync response: `'S'`, version, role, nonce, four cursors, tag.
 pub const SYNC_LEN: usize = 3 + NONCE_LEN + 4 * 8 + TAG_LEN;
-const BODY_LEN: usize = SYNC_LEN - TAG_LEN;
-const CURSORS_AT: usize = 3 + NONCE_LEN;
-const VERSION: u8 = 5;
-const DOM_SYNC: &[u8] = b"cybermesh-transport v3 sync";
+pub(crate) const BODY_LEN: usize = SYNC_LEN - TAG_LEN;
+pub(crate) const CURSORS_AT: usize = 3 + NONCE_LEN;
+pub(crate) const VERSION: u8 = 5;
+pub(crate) const DOM_SYNC: &[u8] = b"cybermesh-transport v3 sync";
 const AUTH: usize = 3; // index of the receive authentication pool in `Endpoint::pools`
 
 /// One party's four cursors (bytes consumed), in its own send/receive terms.
@@ -132,10 +132,26 @@ impl SyncRequest {
     }
 }
 
-fn tagged(body: &[u8]) -> Vec<u8> {
+pub(crate) fn tagged(body: &[u8]) -> Vec<u8> {
     let mut m = DOM_SYNC.to_vec();
     m.extend_from_slice(body);
     m
+}
+
+/// The signed body of a sync response: `'S'`, version, role, the request's nonce, four cursors.
+pub(crate) fn sync_body(role: u8, nonce: &[u8; NONCE_LEN], cursors: [u64; 4]) -> [u8; BODY_LEN] {
+    let mut b = [0u8; BODY_LEN];
+    b[..3].copy_from_slice(&[b'S', VERSION, role]);
+    b[3..CURSORS_AT].copy_from_slice(nonce);
+    for (slot, c) in b[CURSORS_AT..]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(cursors)
+    {
+        slot.copy_from_slice(&c.to_be_bytes());
+    }
+    b
 }
 
 impl Endpoint {
@@ -187,14 +203,13 @@ impl Endpoint {
         if request[2] > 1 || request[2] == self.role() as u8 {
             return Err(TransportError::BadSync);
         }
+        let nonce: &[u8; NONCE_LEN] = request[3..]
+            .try_into()
+            .map_err(|_| TransportError::BadSync)?;
         let slot = self.pools()[1].1.reserve_slot()?;
         let mut m = Zeroizing::new([0u8; ONE_TIME_MATERIAL_LEN]);
         m.copy_from_slice(slot.as_bytes());
-        let mut body = vec![b'S', VERSION, self.role() as u8];
-        body.extend_from_slice(&request[3..]);
-        for c in self.cursors()?.as_array() {
-            body.extend_from_slice(&c.to_be_bytes());
-        }
+        let mut body = sync_body(self.role() as u8, nonce, self.cursors()?.as_array()).to_vec();
         let tag = tag_one_time(&m, &tagged(&body))?;
         body.extend_from_slice(&tag.to_bytes());
         Ok(body)

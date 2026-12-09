@@ -151,7 +151,8 @@ Start with [docs/trust-fabric/known-issues.md](docs/trust-fabric/known-issues.md
 the [formal model](docs/trust-fabric/formal-model.md), the transport's
 [security statement](docs/trust-fabric/security-statement.md) (a proof sketch, unreviewed), the
 [Lean proofs](docs/trust-fabric/proofs-lean.md) of its forgery bound and a symbolic
-[Tamarin model](docs/trust-fabric/proofs-tamarin.md) of the protocol.
+[Tamarin model](docs/trust-fabric/proofs-tamarin.md) of the protocol and
+[Kani harnesses](docs/trust-fabric/proofs-kani.md) for its encoders and offset arithmetic.
 
 ## Quick start
 
