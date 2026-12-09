@@ -1,7 +1,8 @@
 # Design: a security statement, proofs and a machine-checked model for the transport (known issue #3)
 
 Status: **accepted as proposed; steps 1 to 4 are done** (`security-statement.md`,
-`proofs-lean.md`, `proofs-tamarin.md`, `proofs-kani.md`), steps 5 and 6 are not started.
+`proofs-lean.md`, `proofs-tamarin.md`, `proofs-kani.md`); step 5 was tried and stopped (the
+module does not translate unchanged); step 6 is not started.
 Experimental, unaudited. Known issue #3 asks for "a
 composable security statement and proof for the whole protocol, and a machine-checked model". This
 design produces the statement, machine-checked proofs of its mathematical core and a machine-checked
@@ -123,6 +124,14 @@ channels, and secrecy of past traffic beyond what erasure gives (issue #5).
 5. **Optional: Aeneas** (Rust to Lean, as used to verify Rust code in Microsoft's SymCrypt) on the
    `mac` module: T6, the Rust code computes the hash that T1 is about. Only if the toolchain accepts
    the module without rewriting it.
+   **Tried; the module does not translate unchanged, so this step stops here.** Charon (built at
+   the commit Aeneas pins, 3f69bd9, v0.1.338) reads the crate unchanged. Aeneas (release
+   `nightly-2026.12.09-0a8562f`) translates `gf_mul`, `hash_with` and `blocks`, but not
+   `poly_hash`: "Arrow types are not supported yet", because `poly_hash` passes `gf_mul` as a
+   function value to the generic `hash_with`. It emits `poly_hash` as an axiom, so the function
+   that computes the tag hash has no body in Lean. Its Lean library also lacks `Iterator::fold`,
+   which `hash_with` uses. A non-generic Horner loop over `u128` that calls `gf_mul` directly
+   would avoid both; that is a rewrite of the module, which this step excludes.
 6. **Evidence table** in `transport-protocol.md`: each guarantee, its statement, and the Lean
    theorem, Tamarin lemma, Kani harness or test behind it, plus what none of them shows. Then a
    review package. #3 stays Critical until an independent review.
