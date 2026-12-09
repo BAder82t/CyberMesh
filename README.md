@@ -149,8 +149,9 @@ say and what could not be read.
 Start with [docs/trust-fabric/known-issues.md](docs/trust-fabric/known-issues.md), then
 [limitations](docs/trust-fabric/limitations.md), [security profiles](docs/trust-fabric/security-profiles.md),
 the [formal model](docs/trust-fabric/formal-model.md), the transport's
-[security statement](docs/trust-fabric/security-statement.md) (a proof sketch, unreviewed) and the
-[Lean proofs](docs/trust-fabric/proofs-lean.md) of its forgery bound.
+[security statement](docs/trust-fabric/security-statement.md) (a proof sketch, unreviewed), the
+[Lean proofs](docs/trust-fabric/proofs-lean.md) of its forgery bound and a symbolic
+[Tamarin model](docs/trust-fabric/proofs-tamarin.md) of the protocol.
 
 ## Quick start
 

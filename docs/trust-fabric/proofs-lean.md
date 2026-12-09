@@ -103,8 +103,8 @@ vacuous.
 * **That the model matches the protocol.** A review during development found the model's choice of
   keys and pads to match `session.rs` and `resync.rs`: hellos and sync responses are checked against
   the slot they name, and finished messages and records against the slot at the receiver's cursor.
-  That correspondence is still an argument, not a theorem. The Tamarin model of step 3 is meant to
-  check the protocol side.
+  That correspondence is still an argument, not a theorem. The Tamarin model of step 3
+  (`proofs-tamarin.md`) checks the protocol side symbolically, with perfect tags.
 
 ## 5. Running it
 

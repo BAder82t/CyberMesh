@@ -1,0 +1,123 @@
+/* ---------------------------------------------------------------- lemmas */
+
+// Sanity first, so that no reuse lemma slows the search for a trace. Each pins the positions of
+// the trace it asks for and rules out steps that trace does not need, which keeps the search short.
+lemma reach_handshake:
+  exists-trace
+  "Ex dI dR sid t u #a #b.
+     RFinished(dI, dR, sid, <<'H', 'IT', 'I', sid, %1, %1>, t>, <<'H', 'IT', 'R', sid, %1, %1>, u>)@a
+   & IFinished(dI, dR, sid, <<'H', 'IT', 'I', sid, %1, %1>, t>, <<'H', 'IT', 'R', sid, %1, %1>, u>)@b
+   & (All y1 y2 y3 y4 #x #y. Lane(y1, y2)@x & Lane(y3, y4)@y ==> #x = #y)
+   & not (Ex x1 x2 x3 x4 x5 #x. Sent(x1, x2, x3, x4, x5)@x)
+   & not (Ex x1 x6 x2 x3 x4 x5 #x. Received(x1, x6, x2, x3, x4, x5)@x)
+   & not (Ex x1 x2 #x. Abandoned(x1, x2)@x)
+   & not (Ex x1 x2 #x. Ended(x1, x2)@x)
+   & not (Ex x1 x2 #x. ResyncStarted(x1, x2)@x)
+   & not (Ex x1 #x. Answered(x1)@x)
+   & not (Ex x1 #x. Followed(x1)@x)"
+
+// Helper lemmas come before the lemmas that use them: a lemma can use only those above it.
+
+// A3, position discipline: a sender uses each slot of its authentication pool once, in one role,
+// and each encryption segment once.
+lemma no_auth_reuse [reuse]:
+  "All d n x y #i #j. UseAuth(d, n, x)@i & UseAuth(d, n, y)@j ==> #i = #j"
+
+lemma no_enc_reuse [reuse]:
+  "All d n #i #j. UseEnc(d, n)@i & UseEnc(d, n)@j ==> #i = #j"
+
+// Every session id a party holds was chosen by an initiator's start.
+lemma sid_origin [use_induction, reuse]:
+  "All sid #i. InSession(sid)@i ==> Ex #j. SidCreated(sid)@j & #j < #i"
+
+// While the initiator waits, it holds the hello it started with, and its send encryption cursor is
+// the one that hello named.
+lemma iw_inv [use_induction, reuse]:
+  "All d se hI #i. IWaitSt(d, se, hI)@i
+   ==> Ex dR sid a t #k. IStarted(d, dR, sid, hI)@k & #k < #i & hI = <<'H', 'IT', 'I', sid, a, se>, t>"
+
+// A session started with a SessBase.
+lemma sess_base [use_induction, reuse]:
+  "All d sid %ss %rs %se %re %se0 %re0 #i. SessSt(d, sid, %ss, %rs, %se, %re, %se0, %re0)@i
+   ==> Ex hI hR #j. SessBase(d, sid, %se0, %re0, hI, hR)@j & #j < #i"
+
+// Until a session sends, its send encryption cursor is where it started; after it sent record n,
+// the cursor is one past the segment record n used. The same for receiving. Stated one record at a
+// time, so that no proof has to solve a sum of two unknowns, and with the case split explicit, so
+// that the lemma applies to any sequence number.
+lemma sess_send [use_induction, reuse]:
+  "All d sid %ss %rs %se %re %se0 %re0 #i. SessSt(d, sid, %ss, %rs, %se, %re, %se0, %re0)@i
+   ==> (%ss = %1 & %se = %se0)
+     | (Ex %n g %y #j. %ss = %n %+ %1 & Sent(d, sid, %n, g, %y)@j & #j < #i & %se = %y %+ %1)"
+
+lemma sess_recv [use_induction, reuse]:
+  "All d sid %ss %rs %se %re %se0 %re0 #i. SessSt(d, sid, %ss, %rs, %se, %re, %se0, %re0)@i
+   ==> (%rs = %1 & %re = %re0)
+     | (Ex dS f %n %x #j. %rs = %n %+ %1 & Received(dS, d, sid, %n, f, %x)@j & #j < #i
+        & %re = %x %+ %1)"
+
+// A receiver uses a slot only in the role its sender used it for (hello, pad, sync).
+lemma recv_matches_send:
+  "All d n x #i. RecvUse(d, n, x)@i ==> Ex #j. UseAuth(d, n, x)@j & #j < #i"
+
+// P7. The responder accepts only the initiator's own hello, byte for byte, and each at most once.
+lemma resp_hello_genuine [reuse]:
+  "All dI dR sid hI hR #i. RAccepted(dI, dR, sid, hI, hR)@i
+   ==> Ex dR2 #j. IStarted(dI, dR2, sid, hI)@j & #j < #i"
+
+lemma resp_hello_once [reuse]:
+  "All dI dR sid hI hR hR2 #i #j. RAccepted(dI, dR, sid, hI, hR)@i & RAccepted(dI, dR, sid, hI, hR2)@j
+   ==> #i = #j"
+
+// P7. The initiator finishes only with the hello its peer made in answer to exactly its own.
+lemma init_agreement [reuse]:
+  "All dI dR sid hI hR #i. IFinished(dI, dR, sid, hI, hR)@i
+   ==> Ex #j. RAccepted(dI, dR, sid, hI, hR)@j & #j < #i"
+
+// P7. The responder finishes only if the initiator finished on the same two hellos.
+lemma resp_agreement [reuse]:
+  "All dI dR sid hI hR #i. RFinished(dI, dR, sid, hI, hR)@i
+   ==> Ex dR2 #j. IFinished(dI, dR2, sid, hI, hR)@j & #j < #i"
+
+// Where each side of a session starts: the initiator at the encryption cursors its own hello and
+// the responder's hello named, and the responder the same way round.
+lemma base_init [reuse]:
+  "All d sid se0 re0 hI hR #i. SessBase(d, sid, se0, re0, hI, hR)@i
+     & (Ex dR #k. IFinished(d, dR, sid, hI, hR)@k & #k = #i)
+   ==> (Ex a t. hI = <<'H', 'IT', 'I', sid, a, se0>, t>)
+     & (Ex b u. hR = <<'H', 'IT', 'R', sid, b, re0>, u>)"
+
+lemma base_resp [reuse]:
+  "All d sid se0 re0 hI hR #i. SessBase(d, sid, se0, re0, hI, hR)@i
+     & (Ex dI #k. RFinished(dI, d, sid, hI, hR)@k & #k = #i)
+   ==> (Ex a t. hI = <<'H', 'IT', 'I', sid, a, re0>, t>)
+     & (Ex b u. hR = <<'H', 'IT', 'R', sid, b, se0>, u>)"
+
+// Records. The receiver of record n of a direction decrypts it with the segment its sender used.
+lemma enc_lockstep [use_induction, reuse]:
+  "All dS dR sid %n f %x g %y #i #j. Received(dS, dR, sid, %n, f, %x)@i & Sent(dS, sid, %n, g, %y)@j
+   ==> %x = %y"
+
+// Every record accepted is the record its sender sent with that sequence number, in that session
+// and direction, decrypted to what was sent: in the order sent, with reflection and replay from
+// another session refused. Each is accepted once.
+lemma record_agreement [reuse]:
+  "All dS dR sid n f x #i. Received(dS, dR, sid, n, f, x)@i ==> Ex #j. Sent(dS, sid, n, f, x)@j & #j < #i"
+
+// A party starts each session at most once.
+lemma base_once [reuse]:
+  "All d sid a b c e hI hR hI2 hR2 #i #j. SessBase(d, sid, a, b, hI, hR)@i & SessBase(d, sid, c, e, hI2, hR2)@j
+   ==> #i = #j"
+
+// A sender sends record n of a session once.
+lemma sent_once [use_induction, reuse]:
+  "All d sid %n f g %x %y #i #j. Sent(d, sid, %n, f, %x)@i & Sent(d, sid, %n, g, %y)@j ==> #i = #j"
+
+lemma record_once:
+  "All dS dR sid n f g x y #i #j. Received(dS, dR, sid, n, f, x)@i & Received(dS, dR, sid, n, g, y)@j
+   ==> #i = #j"
+
+// P6, symbolically: the data of a record stays secret.
+lemma data_secret:
+  "All m #i. SentData(m)@i ==> not (Ex #j. K(m)@j)"
+

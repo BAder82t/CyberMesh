@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Goal ordering for Transport.spthy (Tamarin oracle). Reads numbered goals on stdin, prints the
+indices in the order to try them. Lemmas it does not know keep Tamarin's own order."""
+import os
+import re
+import sys
+
+lemma = sys.argv[1] if len(sys.argv) > 1 else ''
+goals = []
+for line in sys.stdin:
+    m = re.match(r'(\d+):(.+)', line)
+    if m:
+        goals.append((int(m.group(1)), m.group(2).strip()))
+
+log = os.environ.get('TRANSPORT_ORACLE_LOG')
+if log:
+    with open(log, 'a') as f:
+        import time
+        f.write(f'== {lemma} {time.time():.1f} goals={len(goals)}\n' + ''.join(f'{i}: {g}\n' for i, g in goals))
+
+def rank(g):
+    # The later of the two nodes a lemma names is #j: trace the state back from there, where the
+    # induction hypothesis applies, not from #i.
+    if re.match(r'(SA|SE|RA|RE|UseAuth|UseEnc|InSession)\(', g):
+        return 0
+    if g.startswith('St(') and g.endswith('#j'):
+        return 1
+    if '∥' in g:
+        return 2
+    if g.startswith('St('):
+        return 8
+    if 'KU(' in g or 'KD(' in g:
+        return 9
+    return 5
+
+def rank_reach(g):
+    # Existence proofs: the actions the lemma names define the trace; then the parties' state
+    # chains back to NewLane; cursor facts follow the states; messages come from honest outputs.
+    if re.match(r'\w+\(.*\) @ #', g) and not re.match(r'!?K[UD]\(', g):
+        return 0
+    if g.startswith('St('):
+        return 1
+    if re.match(r'(ITok|RTok|Req)\(', g):
+        return 2
+    if re.match(r'C(SA|SE|RA|RE)\(', g):
+        return 3
+    if g.startswith('!KU( ~'):
+        return 4
+    if '∥' in g:
+        return 5
+    if 'KU(' in g:
+        return 6
+    return 7
+
+if lemma in ('sid_origin', 'iw_inv', 'sess_base') or lemma in ('sess_send', 'sess_recv'):
+    # Trace the session-holding state at #i back to where its id came from.
+    def rank_sid(g):
+        if re.match(r'(InSession|IWaitSt|SessSt)\(', g):
+            return 0
+        if g.startswith('St(') and g.endswith('#i'):
+            return 1
+        if 'KU(' in g and ("'hello'" in g or "'fin'" in g):
+            return 2
+        if '∥' in g:
+            return 3
+        if 'KU(' in g:
+            return 4
+        if g.startswith('St('):
+            return 8
+        if re.match(r'C(SA|SE|RA|RE)\(', g):
+            return 9
+        return 5
+    for i, _ in sorted(goals, key=lambda x: (rank_sid(x[1]), x[0])):
+        print(i)
+elif lemma.endswith('_chain'):
+    for i, _ in sorted(goals, key=lambda x: (rank(x[1]), x[0])):
+        print(i)
+elif lemma == 'sent_once':
+    # Only the sender's side matters: follow Sent and the case split of sess_send.
+    def rank_sent(g):
+        if re.match(r'!?K[UD]\(', g):
+            return 8
+        if g.startswith('St(') or re.match(r'C(SA|SE|RA|RE)\(', g):
+            return 9
+        if re.match(r'\w+\(.*\) @ #', g):
+            return 0
+        if '∥' in g and 'Sent(' in g:
+            return 1
+        if '∥' in g and ('Received(' in g or 'Finished(' in g):
+            return 7
+        if '∥' in g:
+            return 2
+        return 5
+    for i, _ in sorted(goals, key=lambda x: (rank_sent(x[1]), x[0])):
+        print(i)
+elif lemma in ('enc_lockstep', 'record_once', 'base_once'):
+    # Records: follow the actions (which rule made each one, and what the helper lemmas then say),
+    # and leave message origins and party state for last.
+    def rank_rec(g):
+        if re.match(r'!?K[UD]\(', g):
+            return 8
+        if g.startswith('St(') or re.match(r'C(SA|SE|RA|RE)\(', g):
+            return 9
+        if re.match(r'\w+\(.*\) @ #', g):
+            return 0
+        if '∥' in g:
+            return 1
+        return 5
+    for i, _ in sorted(goals, key=lambda x: (rank_rec(x[1]), x[0])):
+        print(i)
+elif lemma.endswith(('_agreement', '_genuine')) or lemma == 'recv_matches_send':
+    # Authentication: where the verified tag came from decides it.
+    def rank_auth(g):
+        if 'KU(' in g and 'mac(' in g:
+            return 0
+        if 'KU(' in g:
+            return 1
+        if '∥' in g:
+            return 2
+        if g.startswith('St(') or re.match(r'C(SA|SE|RA|RE)\(', g):
+            return 9
+        return 5
+    for i, _ in sorted(goals, key=lambda x: (rank_auth(x[1]), x[0])):
+        print(i)
+elif lemma.endswith('_secret'):
+    # Secrecy: what the adversary can learn comes first; party state only when needed.
+    def rank_secret(g):
+        if 'KU(' in g or 'KD(' in g:
+            return 0
+        if g.startswith('St(') or re.match(r'C(SA|SE|RA|RE)\(', g):
+            return 9
+        return 5
+    for i, _ in sorted(goals, key=lambda x: (rank_secret(x[1]), x[0])):
+        print(i)
+elif lemma.startswith(('reach_', 'restore_', 'mut_')):
+    for i, _ in sorted(goals, key=lambda x: (rank_reach(x[1]), x[0])):
+        print(i)
