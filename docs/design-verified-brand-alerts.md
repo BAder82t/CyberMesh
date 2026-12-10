@@ -1,0 +1,125 @@
+# Design: verified brand alerts from the network's CT scans
+
+Status: **proposed but not built.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
+
+## 1. The gap
+
+`cybermesh brand-watch` gives one organisation certificate alerts for its own domains and lookalike domains ([brand-watch.md](brand-watch.md)). It runs as one process and scans all the tiles of the logs it follows. For the default logs, this comes to about 45 GB of downloads a day. No second organisation is checking its alerts.
+
+The network is already scanning these logs. Workers from two different operators are scanning each tile. Verifiers are proving each tile root using the signed checkpoint from the log and scanning some tiles themselves. Each verifier will then sign a record that lists all brand matches of the task (`ct.matches`). These matches only reach people through `cybermesh ct report`, a report per brand built after the run. No part of CyberMesh turns them into alerts for one organisation. No part of it tells that organisation how many others have checked an alert.
+
+The pilot invitation already offers the option to add an organisation's brands to the network's brand table ([pilot.md](pilot.md)). This design would turn verified records into alerts for such a brand.
+
+## 2. What a verified alert means
+
+An alert will name one certificate and one brand. This will be verified when three things are true.
+
+1. **The certificate is in the log.** The alerting node will download the data tile itself and prove it using a checkpoint signed with the log's pinned key, as brand-watch does today. Nobody else would need to be trusted for this.
+2. **The engine flags it for the brand.** The alerting node will run the engine on the certificate's names, at the engine version and evidence that the task pins. The engine is deterministic so anyone with the same engine and evidence will get the same answer.
+3. **At least `min_confirming` verifier operators confirmed the tile.** Each one signed a record with status `verified` for a task that covers the tile. The tile is in the record's `tiles_rescanned` and the record shows the match.
+
+A verifier only puts a tile in `tiles_rescanned` after scanning it itself from the log. A worker that has a different result for this tile will be faulted and the record is not `verified` with this worker's result. Thus, the match in a verified record where a tile is re-scanned is the verifier's own finding and not a claim made by a worker. Step 1 (section 9) adds a test to verify this property.
+
+Points 1 and 2 stop false alerts. No worker or verifier can make the alerting node report a certificate that the log does not contain, or one that the engine does not flag. Point 3 is what the other organisations add. This does not make false alerts harder, because points 1 and 2 already do that. It adds independent scans of the tiles that have the matches, and two operators' scans of each tile. Section 5 explains how far it goes against a hidden match.
+
+## 3. Proposal
+
+### 3.1 Verifiers confirm every tile with a match for chosen brands
+
+Today a verifier re-scans up to 2 tiles per task (`spot_check_tiles`). It would also re-scan all tiles whose matches would be published as warnings. This never happens with the default policy. A new setting in the CT policy lists brands to confirm:
+
+```toml
+[ct_policy]                   # verifier.toml ([ct.policy] in coordinator.toml)
+confirm_brands = ["paypal"]   # names from the pinned brand table
+```
+
+The verifier will re-scan each tile with a match that its own engine attributes to a listed brand. It will then sign the record. This is the same code path as confirm-before-publish (step 5 in `crates/cybermesh-verifier/src/ct.rs`). However, it has a different condition. A re-scan that is different would mean a full re-scan. This would be the same as what is happening today. Nothing would be published. `publish_warnings` would not change and these matches would not be added to releases. The record format would not change as well, since `tiles_rescanned` already contains the confirmed tiles.
+
+Each verifier organisation will choose the brands it confirms. An organisation that wants alerts for its brand will need to ask at least `min_confirming` verifier organisations to list it. This can be done in the same way it asks the network to add the brand to the brand table.
+
+### 3.2 brand-watch reads verified records instead of scanning every tile
+
+A new mode of `cybermesh brand-watch` reads records instead of scanning the logs:
+
+```bash
+cybermesh brand-watch --domain paypal.com \
+  --records state/verifier/records --records state/verifier/received-records \
+  --manifest manifest.json --root governance-root.json --evidence evidence \
+  --min-confirming 2
+```
+
+The organisation runs it on the node of its own independent verifier. This node is already receiving all records from the `records` topic. This command will do five things for each new record.
+
+1. It authenticates the record as `ct report` does. An enrolled verifier has to have signed it. The named verifier has to be the signer and belong to the named operator.
+2. It keeps the matches that its own engine attributes to the brand in tiles of records with status `verified`.
+3. It waits until `min_confirming` distinct verifier operators have confirmed the tile (section 2, point 3).
+4. It downloads that one data tile and proves it using a signed checkpoint. Then it runs brand-watch's own certificate check on the entry. This gives the issuer, serial number, validity, and all the names.
+5. It writes the alert as brand-watch does: `alerts.jsonl`, `seen.jsonl` (each certificate once), the webhook and `events.jsonl`.
+
+The alert will have a new field `confirmed_by` that would contain the verifier operators and the digests of their records. Records that are already handled would be kept in the state directory and would not be repeated after a restart.
+
+The brand will be taken from the pinned brand table and not from `--domain`. This command will not start if no brand in the table has every `--domain` among its legitimate domains. A subscriber would then not be able to believe that it is watching a brand that the network does not scan for.
+
+A match that fewer than `min_confirming` operators have confirmed after `--confirm-wait` (proposed default: one hour) is written to `events.jsonl` with the operators that have confirmed it. It is not lost and not alerted.
+
+### 3.3 Saying what was not covered
+
+A silent alert stream needs to say why it is silent. Network mode writes three kinds of events and prints them.
+
+- **Gaps.** Ranges of tiles that are not covered by any verified record but are between verified ones. These are the gaps that `ct report` shows today.
+- **Truncated tiles.** A tile whose matches hit the cap (16 per tile, 4 per certificate) might have lost a match for the brand. The node will download these tiles and scan them itself. An alert from this tile would have an empty `confirmed_by` since no verifier has seen its match.
+- **Lag.** The number of tiles between the newest verified tile and the head of the log's latest signed checkpoint.
+
+## 4. Cost
+
+**Verifiers.** A verifier that confirms a brand would need to re-scan one data tile for each tile that has a match for this brand. In the 90-second `paypal.com` run in [brand-watch.md](brand-watch.md), brand-watch scanned about 350 to 400 tiles (40 backfilled for each log and the new ones). Brand-watch alerted 3 certificates. If this rate is kept, confirming one brand of this size would re-scan less than 1 % of all tiles. This is just an estimate from one short run and needs to be measured. The cost would increase with each confirmed brand. With every brand of the table confirmed it would be close to a full re-scan. This is due to the fact that on real data most tiles have some brand match ([ct-monitoring.md](ct-monitoring.md) §4).
+
+**The subscriber.** It only downloads one data tile and a few hash tiles for each confirmed match and each truncated tile. It does not download all tiles. At 1 % of tiles it would be about 0.5 GB per day and not 45 GB for the default logs. It also runs an independent verifier that downloads hash tiles for each task as well as the tiles it re-scans ([ct-monitoring.md](ct-monitoring.md) §6).
+
+**Workers.** No change.
+
+## 5. What it protects against
+
+| Attack | Standalone brand-watch | Network mode |
+|---|---|---|
+| A worker or verifier invents a certificate or a match | does not apply | refused: the node proves the tile and checks the names itself (section 2, points 1 and 2) |
+| One worker operator hides a match | does not apply | caught: the other operator's result differs and the verifier re-scans the whole task ([ct-monitoring.md](ct-monitoring.md) §3) |
+| Two colluding worker operators hide the same match | does not apply | caught only by a verifier's uniform spot check (below) |
+| The coordinator never tasks a tile | does not apply | listed as a gap (section 3.3), and a coordinator that stops is noticed by `[ct_expect]` |
+| A log shows different trees to different viewers | not caught | caught between witnessing organisations ([ct-monitoring.md](ct-monitoring.md) §3) |
+
+Hiding is the weak point. Two colluding operators that leave out the same match would be caught only when a verifier's uniform spot check picks that tile. With 8 tiles per task, a verifier would choose this one with a probability of at least 1/8. Independent verifiers use their own secret seeds. The probability of a hidden match surviving with 2 verifiers would be at most (7/8)² ≈ 77 %. After getting caught, both workers would get a provable fault and would be quarantined. The task would be scanned again. Hiding 10 matches in 10 tasks without getting caught has a probability of at most (7/8)²⁰ ≈ 7 %.
+
+Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing except if its machine fails. Network mode gives this up to cost less. Using the estimate in section 4 it would need about 1 % of the downloads. It relies on worker operators not colluding. A subscriber that wants more can raise `spot_check_tiles` in its own verifier. By re-scanning a share p of the tiles it can find a hidden match with probability of about p. This will cost about p of the cost of scanning all tiles.
+
+## 6. Alternatives
+
+- **A separate list of watched brands in the evidence.** Brands for alerts would not enter the table that warnings use. This would ensure that an organisation's brand cannot change what the network is publishing. This would change the evidence format. Therefore, all nodes would need to upgrade together. The pilot already offers to add brands to the shared table. This would be the better choice if operators are asked to watch brands that they do not want to protect with warnings.
+- **The confirm list in the evidence instead of each verifier's configuration.** Each verifier would confirm the same brands. A subscriber would not need to ask each verifier organisation. The upgrade cost would be the same. It should wait for the prototype to measure the cost per brand.
+- **Workers report every name.** A subscriber could then match its own brand definition without the shared table. A tile holds about 390 names on average (15,625 names in 10,240 entries, [ct-monitoring.md](ct-monitoring.md) §4). However, the cap is 8,192 names per tile. A 16-tile result would be much over the 256 KiB message limit, so it is rejected.
+- **Only standalone brand-watch.** It is simpler and covers all the tiles of followed logs. It trusts no other operator. It costs about 45 GB a day and has no second organisation.
+
+## 7. What stays uncovered
+
+- **Certificates for the organisation's own names.** A name under one of the brand's legitimate domains would have no brand signal and workers would not report it. Network mode cannot alert on a certificate that someone else has obtained for the organisation's own names. Standalone brand-watch can, with `OWN` alerts.
+- **Lookalikes split by hyphens.** brand-watch also checks the names where the hyphens in the labels are removed. However, the engine does not do so. Network mode will miss `pay-pal-login.net` for the token `paypal` until the engine does this. This will change the `ENGINE_VERSION` and all nodes would need to update at the same time.
+- **Logs.** Only logs that a coordinator follows are covered. Each log has one coordinator ([ct-monitoring.md](ct-monitoring.md) §8).
+- **Detection quality.** This is the engine's. Some confirmed phishing hosts of protected brands had their own host name in their certificate. In the CT evaluation signal-level brand matches flagged 80 out of 83 of these hosts. They flagged 7.5 % of all confirmed hosts that are visible in the logs ([ct-evaluation.md](ct-evaluation.md) §8.1).
+- **Checks by a third party.** An alert names record digests. A registrar or CERT would need the records, the manifest, and the evidence to check it. A self-contained alert with a Merkle inclusion proof of the certificate is a later step.
+- **Independent operators.** Other organisations do not run workers and verifiers yet. Until they do, `confirmed_by` will name organisations that one person runs. This is the case in the demo, where five organisations are running on one machine. This would show the mechanism and not independence.
+- **Latency.** An alert is waiting for the coordinator's poll (60 s), the scan, `min_confirming` verifications and the record distribution. `ct watch` has measured a median of 10 s from log entry to scan. This path has not been measured.
+
+## 8. Open design questions
+
+- **Does the subscriber's own verifier count towards `min_confirming`?** Proposed: yes with a default of 2. This would make sure that each alert is confirmed by at least one other organisation.
+- **`--confirm-wait`.** Proposed: one hour. Verifiers finish a task within minutes. Therefore, one hour will separate a verifier that does not confirm the brand from one that is slow.
+- **Truncated tiles.** The frequency in which a tile would hit the cap in today's brand table is not measured. If it is often then the node's own scans of truncated tiles would be a large share of its costs.
+
+## 9. Steps and tests
+
+1. **`confirm_brands` in the CT policy** (`cybermesh-verifier`). Tests: all tiles with a match for a listed brand will go into `tiles_rescanned`. A re-scan that differs will need a full re-scan. No matches confirmed this way will be published. A verified record would have the matches of a re-scanned tile equal to the verifier's own scan.
+2. **brand-watch network mode** (sections 3.2 and 3.3). Tests: a worker that invents a match will not give an alert. Records from fewer than `min_confirming` operators will not give an alert. A record where the `tiles_rescanned` does not have the tile will not count. A record where the signer is not the named verifier will be refused. A restart will neither lose an alert nor repeat a certificate.
+3. **Hidden matches.** If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
+4. **Same alerts as standalone.** In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.
+5. **Measurements.** Confirmations per brand per hour, the amount downloaded per day by the subscriber, the time it takes from the log's timestamp to the alert, and how often tiles are truncated.
+6. **Then decide** from the measurements if the confirm list would go into the evidence (section 6). Also decide if the engine change for hyphen-split names should start.
