@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::catch_up_crash::{self, Step};
-use super::tests::{IR_AUTH, IR_ENC, IT, RI_AUTH, RI_ENC, Rig, big, fixture, open_in};
+use super::tests::{IR_AUTH, IR_ENC, IT, RI_AUTH, RI_ENC, Rig, big, fixture, open_in, plain};
 use super::*;
 use cybermesh_entropy::{PoolId, Provenance, Witnessing};
 
@@ -228,7 +228,10 @@ fn a_forged_hello_ahead_of_the_receiver_changes_nothing() {
     // The last slot and the end of the encryption pool the responder holds.
     aims.extend([((1 << 12) - SLOT, 0), (0, 1 << 18)]);
     for (auth, enc) in aims {
-        let r = Responder::accept(rig.ep_with(R, FOLLOW), &with_offsets(&hello, auth, enc));
+        let r = plain(Responder::accept(
+            rig.ep_with(R, FOLLOW),
+            &with_offsets(&hello, auth, enc),
+        ));
         assert!(
             matches!(r, Err(TransportError::Authentication)),
             "({auth}, {enc}): {r:?}"
@@ -243,7 +246,7 @@ fn a_forged_hello_ahead_of_the_receiver_changes_nothing() {
         let (_res, reply) = Responder::accept(rig.ep_with(R, FOLLOW), &hello).unwrap();
         let (a, e) = offsets(&reply);
         let before = snapshot(&rig);
-        let r = ini.finish(&with_offsets(&reply, a + SLOT * k, e + 8 * k));
+        let r = plain(ini.finish(&with_offsets(&reply, a + SLOT * k, e + 8 * k)));
         assert!(
             matches!(r, Err(TransportError::Authentication)),
             "{k}: {r:?}"
@@ -263,7 +266,7 @@ fn a_hello_already_delivered_is_refused_as_behind_and_changes_nothing() {
     let _lost = a.seal(b"lost").unwrap();
     drop((a, b));
     let before = snapshot(&rig);
-    let r = Responder::accept(rig.ep_with(R, FOLLOW), &hello);
+    let r = plain(Responder::accept(rig.ep_with(R, FOLLOW), &hello));
     assert!(
         matches!(
             r,
@@ -298,13 +301,13 @@ fn a_hello_never_delivered_is_followed_once_and_opens_no_session() {
     fin.extend_from_slice(&held[4..20]);
     fin.extend_from_slice(&[0x5a; TAG_LEN]);
     assert!(matches!(
-        res.finish(&fin),
+        plain(res.finish(&fin)),
         Err(TransportError::Authentication)
     ));
     // Delivered again, it is behind.
     let before = snapshot(&rig);
     assert!(matches!(
-        Responder::accept(rig.ep_with(R, FOLLOW), &held),
+        plain(Responder::accept(rig.ep_with(R, FOLLOW), &held)),
         Err(TransportError::OutOfStep { .. })
     ));
     assert_eq!(snapshot(&rig), before);
@@ -331,7 +334,7 @@ fn a_genuine_hello_further_ahead_than_max_step_is_refused_and_changes_nothing() 
     drop(b);
     let (_ini, hello) = Initiator::start(a.into_endpoint()).unwrap();
     let before = snapshot(&rig);
-    let r = Responder::accept(rig.ep_with(R, step), &hello);
+    let r = plain(Responder::accept(rig.ep_with(R, step), &hello));
     assert!(
         matches!(
             r,
@@ -354,7 +357,7 @@ fn a_genuine_hello_further_ahead_than_max_step_is_refused_and_changes_nothing() 
     drop(b);
     let (_ini, hello) = Initiator::start(a.into_endpoint()).unwrap();
     let before = snapshot(&rig);
-    let r = Responder::accept(rig.ep_with(R, step), &hello);
+    let r = plain(Responder::accept(rig.ep_with(R, step), &hello));
     assert!(
         matches!(
             r,
@@ -375,7 +378,7 @@ fn a_genuine_hello_further_ahead_than_max_step_is_refused_and_changes_nothing() 
     let (ini, hello) = Initiator::start(a.into_endpoint()).unwrap();
     let (_res, reply) = Responder::accept(b.into_endpoint(), &hello).unwrap();
     let before = snapshot(&rig);
-    let r = ini.finish(&reply);
+    let r = plain(ini.finish(&reply));
     assert!(
         matches!(
             r,
@@ -396,7 +399,7 @@ fn a_genuine_hello_further_ahead_than_max_step_is_refused_and_changes_nothing() 
     drop(b);
     let (_ini, hello) = Initiator::start(a.into_endpoint()).unwrap();
     let before = snapshot(&rig);
-    let r = Responder::accept(rig.ep_with(R, CatchUp::NONE), &hello);
+    let r = plain(Responder::accept(rig.ep_with(R, CatchUp::NONE), &hello));
     assert!(
         matches!(
             r,
@@ -438,7 +441,7 @@ fn catch_ups_past_the_budget_are_refused_and_change_nothing() {
     let _lost = a.seal(&[]).unwrap();
     let (_ini, hello) = Initiator::start(a.into_endpoint()).unwrap();
     let before = snapshot(&rig);
-    let r = Responder::accept(b.into_endpoint(), &hello);
+    let r = plain(Responder::accept(b.into_endpoint(), &hello));
     assert!(
         matches!(
             r,
@@ -482,7 +485,7 @@ fn offsets_off_a_boundary_or_beyond_the_material_are_refused_before_any_is_read(
     let (ini, hello) = Initiator::start(rig.ep_with(I, FOLLOW)).unwrap();
     drop(ini.abandon());
     let before = snapshot(&rig);
-    let accept = |h: &[u8]| Responder::accept(rig.ep_with(R, FOLLOW), h).map(|_| ());
+    let accept = |h: &[u8]| plain(Responder::accept(rig.ep_with(R, FOLLOW), h)).map(|_| ());
     // A tag that does not match would fail as `Authentication` had the slot been read.
     for (auth, enc) in [(8, 0), (16, 0), (31, 0), (SLOT, 4), (0, 1), (0, 12)] {
         let r = accept(&with_offsets(&hello, auth, enc));
@@ -510,7 +513,7 @@ fn offsets_off_a_boundary_or_beyond_the_material_are_refused_before_any_is_read(
     let (_res, reply) = Responder::accept(rig.ep_with(R, FOLLOW), &hello).unwrap();
     let (a, e) = offsets(&reply);
     let before = snapshot(&rig);
-    let r = ini.finish(&with_offsets(&reply, a + 8, e));
+    let r = plain(ini.finish(&with_offsets(&reply, a + 8, e)));
     assert!(matches!(r, Err(TransportError::Malformed)), "{r:?}");
     assert_eq!(snapshot(&rig), before);
 }
@@ -527,13 +530,13 @@ fn a_crash_at_any_step_of_a_catch_up_leaves_a_pair_that_heals_without_reuse() {
             let (ini, hello) = Initiator::start(a.into_endpoint()).unwrap();
             let r = if at_responder {
                 catch_up_crash::set(step);
-                let r = Responder::accept(b.into_endpoint(), &hello).map(|_| ());
+                let r = plain(Responder::accept(b.into_endpoint(), &hello)).map(|_| ());
                 drop(ini);
                 r
             } else {
                 let (res, reply) = Responder::accept(b.into_endpoint(), &hello).unwrap();
                 catch_up_crash::set(step);
-                let r = ini.finish(&reply).map(|_| ());
+                let r = plain(ini.finish(&reply)).map(|_| ());
                 drop(res);
                 r
             };
@@ -582,7 +585,7 @@ fn a_second_user_moving_a_receive_pool_between_check_and_spend_is_refused() {
                 p.reserve((enc + 8 - c) as usize).unwrap();
             }
         });
-        let r = Responder::accept(rig.ep(R), &hello);
+        let r = plain(Responder::accept(rig.ep(R), &hello));
         if tag == IR_AUTH {
             assert!(matches!(r, Err(TransportError::Authentication)), "{r:?}");
         } else {
@@ -700,7 +703,7 @@ impl Run {
         if self.lossy && !self.old_hellos.is_empty() && self.rng.below(6) == 0 {
             let i = self.rng.below(self.old_hellos.len() as u64) as usize;
             let old = self.old_hellos[i].clone();
-            match Responder::accept(self.er.take().unwrap(), &old) {
+            match plain(Responder::accept(self.er.take().unwrap(), &old)) {
                 Ok((res, _)) => self.er = Some(res.abandon()),
                 Err(e) => assert!(
                     matches!(e, TransportError::OutOfStep { .. }),
@@ -730,7 +733,7 @@ impl Run {
                     with_offsets(&hello, a + SLOT * k, e + 8 * k)
                 };
                 let before = snapshot(&self.rig);
-                let r = Responder::accept(self.er.take().unwrap(), &forged);
+                let r = plain(Responder::accept(self.er.take().unwrap(), &forged));
                 assert!(matches!(r, Err(TransportError::Authentication)), "{r:?}");
                 assert_eq!(
                     snapshot(&self.rig),
@@ -750,7 +753,7 @@ impl Run {
                 return;
             }
             Fate::Forge => {
-                let r = ini.finish(&flip_last(&reply));
+                let r = plain(ini.finish(&flip_last(&reply)));
                 assert!(matches!(r, Err(TransportError::Authentication)), "{r:?}");
                 self.er = Some(res.abandon());
                 self.check();
@@ -768,7 +771,7 @@ impl Run {
             }
             Fate::Forge => {
                 assert!(matches!(
-                    res.finish(&flip_last(&fin)),
+                    plain(res.finish(&flip_last(&fin))),
                     Err(TransportError::Authentication)
                 ));
                 self.ei = Some(si.into_endpoint());
@@ -981,14 +984,14 @@ fn an_unwitnessed_endpoint_given_back_must_resync_before_its_next_handshake() {
     let ei = ini.abandon();
     assert!(!ei.is_synced());
     assert!(matches!(
-        Initiator::start(ei),
+        plain(Initiator::start(ei)),
         Err(TransportError::NotSynced)
     ));
     let (res, _reply) = Responder::accept(rig.ep(R), &hello).unwrap();
     let er = res.abandon();
     assert!(!er.is_synced());
     assert!(matches!(
-        Responder::accept(er, &hello),
+        plain(Responder::accept(er, &hello)),
         Err(TransportError::NotSynced)
     ));
 }
@@ -1000,7 +1003,7 @@ fn a_rollback_between_start_and_finish_is_refused_before_anything_is_spent() {
     let (ini, hello) = Initiator::start(rig.ep_with(I, FOLLOW)).unwrap();
     let (_res, reply) = Responder::accept(rig.ep_with(R, FOLLOW), &hello).unwrap();
     restore(&saved);
-    let r = ini.finish(&reply);
+    let r = plain(ini.finish(&reply));
     assert!(matches!(r, Err(TransportError::NotSynced)), "{r:?}");
 }
 
@@ -1024,7 +1027,7 @@ fn a_witnessed_responder_rolled_back_under_a_live_endpoint_spends_nothing() {
     let rig = wbig();
     let (ei, er) = roll_back_the_responder(&rig, FOLLOW);
     let (_ini, hello) = Initiator::start(ei).unwrap();
-    let r = Responder::accept(er, &hello);
+    let r = plain(Responder::accept(er, &hello));
     assert!(matches!(r, Err(TransportError::NotSynced)), "{r:?}");
 }
 
@@ -1034,7 +1037,7 @@ fn an_unwitnessed_responder_rolled_back_under_a_live_endpoint_refuses_before_spe
     let (ei, er) = roll_back_the_responder(&rig, CatchUp::NONE);
     let sent_before = (used(&rig, R, RI_ENC), used(&rig, R, RI_AUTH));
     let (_ini, hello) = Initiator::start(ei).unwrap();
-    let r = Responder::accept(er, &hello);
+    let r = plain(Responder::accept(er, &hello));
     assert!(
         matches!(r, Err(TransportError::CatchUpExceedsPolicy { .. })),
         "{r:?}"
@@ -1056,7 +1059,7 @@ fn a_gap_of_exactly_max_step_and_exactly_the_budget_left_is_followed() {
     assert_eq!(b.caught_up(), (8, SLOT));
     let _lost = a.seal(&[]).unwrap();
     let (_ini, hello) = Initiator::start(a.into_endpoint()).unwrap();
-    let r = Responder::accept(b.into_endpoint(), &hello);
+    let r = plain(Responder::accept(b.into_endpoint(), &hello));
     assert!(
         matches!(
             r,
@@ -1079,7 +1082,7 @@ fn a_hello_at_a_receive_pool_with_no_slot_left_reports_exhaustion() {
         .replenish(64, &fixture(IR_AUTH, 128)[64..])
         .unwrap();
     let (_ini, hello) = Initiator::start(rig.ep(I)).unwrap();
-    let r = Responder::accept(rig.ep(R), &hello);
+    let r = plain(Responder::accept(rig.ep(R), &hello));
     assert!(
         matches!(
             r,

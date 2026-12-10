@@ -32,7 +32,8 @@ fn invented_record(session: &Session, dir: u8, seq: u64) -> Vec<u8> {
     r
 }
 
-fn forged<T: core::fmt::Debug>(r: Result<T, TransportError>) {
+fn forged<T: core::fmt::Debug, E: Into<TransportError>>(r: Result<T, E>) {
+    let r = r.map_err(Into::into);
     assert!(matches!(r, Err(TransportError::Authentication)), "{r:?}");
 }
 

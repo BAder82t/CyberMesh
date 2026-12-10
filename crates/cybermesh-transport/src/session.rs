@@ -100,8 +100,9 @@ pub enum TransportError {
     #[error("malformed resync message")]
     BadSync,
     #[error(
-        "this endpoint has not applied a fresh sync response since it was opened: ask the peer \
-         first (sync_request, then resync) before starting or accepting a handshake"
+        "this endpoint has not applied a fresh sync response since it was opened or since a \
+         handshake on it failed: ask the peer first (sync_request, then resync) before starting or \
+         accepting a handshake"
     )]
     NotSynced,
     #[error("the sync response does not answer the request it was given; nothing was changed")]
@@ -964,6 +965,95 @@ pub(crate) mod catch_up_crash {
     }
 }
 
+/// A handshake step that failed, and the endpoint it held (`docs/trust-fabric/design-catch-up.md`,
+/// section 5).
+///
+/// The endpoint comes back so that its pools need not be reopened: a reopen burns up to one lease of
+/// each send pool. It comes back **unsynced**, whatever the failure: before the next attempt it must
+/// apply a fresh sync response ([`Endpoint::sync_request`], then [`Endpoint::resync`]), as a reopened
+/// endpoint must, so a forged hello, reply or finished message can be tried against one endpoint once
+/// per sync the peer answers. That is not a cap on verification attempts in general: a forged sync
+/// response can be retried (`docs/trust-fabric/authentication.md`). What the step spent before it
+/// failed stays spent, and its session keys are dropped and zeroized.
+///
+/// The error holds the endpoint's claims on its pools for as long as it lives: keep the endpoint and
+/// drop the error, or a reopen of the same pools fails with [`TransportError::PoolInUse`]. Converting
+/// it into a [`TransportError`] (for instance with `?`) drops the endpoint, and a reopen then burns up
+/// to one lease of each send pool again.
+pub struct HandshakeError {
+    error: TransportError,
+    // Boxed: an endpoint is large, and this travels in the `Err` of every handshake step.
+    endpoint: Box<Endpoint>,
+}
+
+impl HandshakeError {
+    fn new(error: TransportError, endpoint: Endpoint) -> Self {
+        endpoint.synced.store(false, Ordering::Release);
+        Self {
+            error,
+            endpoint: Box::new(endpoint),
+        }
+    }
+
+    /// Why the step failed.
+    #[must_use]
+    pub fn error(&self) -> &TransportError {
+        &self.error
+    }
+
+    /// The endpoint, unsynced.
+    #[must_use]
+    pub fn into_endpoint(self) -> Endpoint {
+        *self.endpoint
+    }
+
+    /// Why the step failed, and the endpoint, unsynced.
+    #[must_use]
+    pub fn into_parts(self) -> (TransportError, Endpoint) {
+        (self.error, *self.endpoint)
+    }
+}
+
+impl core::fmt::Debug for HandshakeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HandshakeError")
+            .field("error", &self.error)
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+impl core::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for HandshakeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.error)
+    }
+}
+
+/// Keeps the reason and drops the endpoint, which releases its pools; reopening them burns up to one
+/// lease of each send pool. Use [`HandshakeError::into_parts`] to keep both.
+impl From<HandshakeError> for TransportError {
+    fn from(e: HandshakeError) -> Self {
+        e.error
+    }
+}
+
+/// Run a handshake step on `ep`. On an error `ep` comes back with it, unsynced.
+fn step<T>(
+    ep: Endpoint,
+    f: impl FnOnce(&Endpoint) -> Result<T, TransportError>,
+) -> Result<(Endpoint, T), HandshakeError> {
+    match f(&ep) {
+        Ok(t) => Ok((ep, t)),
+        Err(e) => Err(HandshakeError::new(e, ep)),
+    }
+}
+
 /// Initiator before the responder's hello.
 pub struct Initiator {
     ep: Endpoint,
@@ -982,24 +1072,28 @@ impl Initiator {
     /// Start a session: take this direction's hash key and hello pad and produce the hello.
     ///
     /// # Errors
+    /// A [`HandshakeError`] that hands the endpoint back, unsynced, with the reason:
     /// [`TransportError::NotSynced`] if the endpoint has not applied a fresh sync response since it
-    /// was opened (nothing is consumed; the endpoint is dropped, so reopen it, sync, and retry),
+    /// was opened or since a handshake on it failed (nothing is consumed: sync it and retry),
     /// [`TransportError::BadEndpoint`] if the endpoint is not an initiator, entropy errors if a
     /// pool is exhausted, [`TransportError::Randomness`].
-    pub fn start(ep: Endpoint) -> Result<(Self, Vec<u8>), TransportError> {
-        if ep.role != Role::Initiator {
-            return Err(TransportError::BadEndpoint("not an initiator endpoint"));
-        }
-        ep.require_synced()?;
-        let mut sid = [0u8; 16];
-        getrandom::fill(&mut sid).map_err(|_| TransportError::Randomness)?; // public nonce
-        let enc_start = consumed(&ep.send_enc)?;
-        // The offset announced is the offset actually issued.
-        let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
-        let body = hello_body(Role::Initiator, &sid, auth_start, enc_start);
-        let tag = send_key.tag(&tagged(DOM_HELLO, &[&body]), pad)?;
-        let mut hello = body.to_vec();
-        hello.extend_from_slice(&tag.to_bytes());
+    pub fn start(ep: Endpoint) -> Result<(Self, Vec<u8>), HandshakeError> {
+        let (ep, (sid, send_key, hello)) = step(ep, |ep| {
+            if ep.role != Role::Initiator {
+                return Err(TransportError::BadEndpoint("not an initiator endpoint"));
+            }
+            ep.require_synced()?;
+            let mut sid = [0u8; 16];
+            getrandom::fill(&mut sid).map_err(|_| TransportError::Randomness)?; // public nonce
+            let enc_start = consumed(&ep.send_enc)?;
+            // The offset announced is the offset actually issued.
+            let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
+            let body = hello_body(Role::Initiator, &sid, auth_start, enc_start);
+            let tag = send_key.tag(&tagged(DOM_HELLO, &[&body]), pad)?;
+            let mut hello = body.to_vec();
+            hello.extend_from_slice(&tag.to_bytes());
+            Ok((sid, send_key, hello))
+        })?;
         Ok((
             Self {
                 ep,
@@ -1025,34 +1119,39 @@ impl Initiator {
     /// bounds, after it has verified.
     ///
     /// # Errors
-    /// [`TransportError::NotSynced`] if the pools were found rolled back since [`Initiator::start`].
-    /// Any authentication, downgrade, malformed, out-of-step or catch-up condition ends the
-    /// attempt.
-    pub fn finish(self, responder_hello: &[u8]) -> Result<(Session, Vec<u8>), TransportError> {
+    /// A [`HandshakeError`] that hands the endpoint back, unsynced, with the reason:
+    /// [`TransportError::NotSynced`] if the pools were found rolled back since [`Initiator::start`];
+    /// any authentication, downgrade, malformed, out-of-step or catch-up condition. The attempt is
+    /// over; the hello already sent stays spent, as after [`Initiator::abandon`]. A reply that does
+    /// not verify spends nothing.
+    pub fn finish(self, responder_hello: &[u8]) -> Result<(Session, Vec<u8>), HandshakeError> {
         let Self {
             ep,
             sid,
             send_key,
             hello,
         } = self;
-        // Pools found rolled back since `start` close the gate before anything more is spent.
-        ep.require_synced()?;
-        let r = parse_hello(responder_hello, Role::Responder)?;
-        if r.sid != sid {
-            return Err(TransportError::WrongSession);
-        }
-        let msg = tagged(DOM_HELLO, &[&responder_hello[..HELLO_BODY], &hello]);
-        let (recv_key, pad, caught_up) = follow_hello(&ep, &r, &msg)?;
-        let mut recv = Verifier::new(recv_key, 1);
-        recv.verify(&msg, &r.tag, pad)
-            .map_err(|_| TransportError::Authentication)?;
-        let mut fin = vec![b'F', VERSION];
-        fin.extend_from_slice(&sid);
-        let t = send_key.tag(
-            &tagged(DOM_FINISHED, &[&hello, responder_hello]),
-            pad_slot(&ep.send_auth)?,
-        )?;
-        fin.extend_from_slice(&t.to_bytes());
+        let (ep, (recv, fin, caught_up)) = step(ep, |ep| {
+            // Pools found rolled back since `start` close the gate before anything more is spent.
+            ep.require_synced()?;
+            let r = parse_hello(responder_hello, Role::Responder)?;
+            if r.sid != sid {
+                return Err(TransportError::WrongSession);
+            }
+            let msg = tagged(DOM_HELLO, &[&responder_hello[..HELLO_BODY], &hello]);
+            let (recv_key, pad, caught_up) = follow_hello(ep, &r, &msg)?;
+            let mut recv = Verifier::new(recv_key, 1);
+            recv.verify(&msg, &r.tag, pad)
+                .map_err(|_| TransportError::Authentication)?;
+            let mut fin = vec![b'F', VERSION];
+            fin.extend_from_slice(&sid);
+            let t = send_key.tag(
+                &tagged(DOM_FINISHED, &[&hello, responder_hello]),
+                pad_slot(&ep.send_auth)?,
+            )?;
+            fin.extend_from_slice(&t.to_bytes());
+            Ok((recv, fin, caught_up))
+        })?;
         Ok((Session::new(ep, sid, send_key, recv, caught_up), fin))
     }
 }
@@ -1078,31 +1177,35 @@ impl Responder {
     /// Verify the initiator's hello and produce the responder's hello.
     ///
     /// # Errors
-    /// [`TransportError::NotSynced`] as for [`Initiator::start`]. Any authentication, downgrade,
-    /// malformed, out-of-step or catch-up condition ends the attempt. Nothing is consumed unless
-    /// the hello verifies; a hello that is ahead of this side's receive pools is then followed
-    /// within the endpoint's [`CatchUp`] bounds.
-    pub fn accept(ep: Endpoint, initiator_hello: &[u8]) -> Result<(Self, Vec<u8>), TransportError> {
-        if ep.role != Role::Responder {
-            return Err(TransportError::BadEndpoint("not a responder endpoint"));
-        }
-        ep.require_synced()?;
-        let i = parse_hello(initiator_hello, Role::Initiator)?;
-        let msg = tagged(DOM_HELLO, &[&initiator_hello[..HELLO_BODY]]);
-        let (recv_key, pad, caught_up) = follow_hello(&ep, &i, &msg)?;
-        let mut recv = Verifier::new(recv_key, 1);
-        recv.verify(&msg, &i.tag, pad)
-            .map_err(|_| TransportError::Authentication)?;
-        let enc_start = consumed(&ep.send_enc)?;
-        let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
-        let body = hello_body(Role::Responder, &i.sid, auth_start, enc_start);
-        let tag = send_key.tag(&tagged(DOM_HELLO, &[&body, initiator_hello]), pad)?;
-        let mut hello_r = body.to_vec();
-        hello_r.extend_from_slice(&tag.to_bytes());
+    /// A [`HandshakeError`] that hands the endpoint back, unsynced, with the reason:
+    /// [`TransportError::NotSynced`] as for [`Initiator::start`]; any authentication, downgrade,
+    /// malformed, out-of-step or catch-up condition. Nothing is consumed unless the hello verifies;
+    /// a hello that is ahead of this side's receive pools is then followed within the endpoint's
+    /// [`CatchUp`] bounds.
+    pub fn accept(ep: Endpoint, initiator_hello: &[u8]) -> Result<(Self, Vec<u8>), HandshakeError> {
+        let (ep, (sid, send_key, recv, hello_r, caught_up)) = step(ep, |ep| {
+            if ep.role != Role::Responder {
+                return Err(TransportError::BadEndpoint("not a responder endpoint"));
+            }
+            ep.require_synced()?;
+            let i = parse_hello(initiator_hello, Role::Initiator)?;
+            let msg = tagged(DOM_HELLO, &[&initiator_hello[..HELLO_BODY]]);
+            let (recv_key, pad, caught_up) = follow_hello(ep, &i, &msg)?;
+            let mut recv = Verifier::new(recv_key, 1);
+            recv.verify(&msg, &i.tag, pad)
+                .map_err(|_| TransportError::Authentication)?;
+            let enc_start = consumed(&ep.send_enc)?;
+            let (auth_start, send_key, pad) = hello_slot(&ep.send_auth)?;
+            let body = hello_body(Role::Responder, &i.sid, auth_start, enc_start);
+            let tag = send_key.tag(&tagged(DOM_HELLO, &[&body, initiator_hello]), pad)?;
+            let mut hello_r = body.to_vec();
+            hello_r.extend_from_slice(&tag.to_bytes());
+            Ok((i.sid, send_key, recv, hello_r, caught_up))
+        })?;
         Ok((
             Self {
                 ep,
-                sid: i.sid,
+                sid,
                 send_key,
                 recv,
                 hello_i: initiator_hello.to_vec(),
@@ -1125,8 +1228,11 @@ impl Responder {
     /// Verify the initiator's finished message and open the session.
     ///
     /// # Errors
-    /// [`TransportError::Authentication`] and friends.
-    pub fn finish(self, finished: &[u8]) -> Result<Session, TransportError> {
+    /// A [`HandshakeError`] that hands the endpoint back, unsynced, with the reason:
+    /// [`TransportError::Authentication`], [`TransportError::Malformed`],
+    /// [`TransportError::WrongSession`] and the like. The attempt is over; what was spent stays
+    /// spent, as after [`Responder::abandon`]. A finished message that does not verify spends nothing.
+    pub fn finish(self, finished: &[u8]) -> Result<Session, HandshakeError> {
         let Self {
             ep,
             sid,
@@ -1136,21 +1242,23 @@ impl Responder {
             hello_r,
             caught_up,
         } = self;
-        if finished.len() != FINISHED_LEN || finished[0] != b'F' || finished[1] != VERSION {
-            return Err(TransportError::Malformed);
-        }
-        if finished[2..FINISHED_BODY] != sid {
-            return Err(TransportError::WrongSession);
-        }
-        let mut t = [0u8; TAG_LEN];
-        t.copy_from_slice(&finished[FINISHED_BODY..]);
-        let msg = tagged(DOM_FINISHED, &[&hello_i, &hello_r]);
-        let tag = Tag::from_bytes(t);
-        let checked = check_unspent(&ep, &mut recv, &msg, &tag)?;
-        let pad = pad_slot(&ep.recv_auth)?;
-        spent_what_was_checked(pad.offset(), checked + TAG_LEN as u64)?;
-        recv.verify(&msg, &tag, pad)
-            .map_err(|_| TransportError::Authentication)?;
+        let (ep, ()) = step(ep, |ep| {
+            if finished.len() != FINISHED_LEN || finished[0] != b'F' || finished[1] != VERSION {
+                return Err(TransportError::Malformed);
+            }
+            if finished[2..FINISHED_BODY] != sid {
+                return Err(TransportError::WrongSession);
+            }
+            let mut t = [0u8; TAG_LEN];
+            t.copy_from_slice(&finished[FINISHED_BODY..]);
+            let msg = tagged(DOM_FINISHED, &[&hello_i, &hello_r]);
+            let tag = Tag::from_bytes(t);
+            let checked = check_unspent(ep, &mut recv, &msg, &tag)?;
+            let pad = pad_slot(&ep.recv_auth)?;
+            spent_what_was_checked(pad.offset(), checked + TAG_LEN as u64)?;
+            recv.verify(&msg, &tag, pad)
+                .map_err(|_| TransportError::Authentication)
+        })?;
         Ok(Session::new(ep, sid, send_key, recv, caught_up))
     }
 }
@@ -1455,6 +1563,8 @@ mod adversary_tests;
 mod catch_up_tests;
 #[cfg(test)]
 mod lane_tests;
+#[cfg(test)]
+mod refusal_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]

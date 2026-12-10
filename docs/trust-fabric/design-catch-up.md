@@ -17,11 +17,12 @@ sure a receiver is never ahead of an honest sender). Today:
 
 1. **The receiver refuses** a hello that is ahead (`OutOfStep`), and the only cure is a resync: a
    request and a response that the application runs.
-2. **A handshake that fails or is given up drops the endpoint.** `Initiator::start`,
-   `Responder::accept` and both `finish` calls take the `Endpoint` by value, and nothing gives it back
-   on an error or a timeout. The application reopens the pools, and the start-up rule then requires a
-   resync before the next handshake. A lost hello therefore costs a resync even where the next hello
-   could have healed it.
+2. **A handshake that failed or was given up dropped the endpoint.** `Initiator::start`,
+   `Responder::accept` and both `finish` calls took the `Endpoint` by value, and nothing gave it back
+   on an error or a timeout. The application reopened the pools, and the start-up rule then required a
+   resync before the next handshake. A lost hello therefore cost a resync even where the next hello
+   could have healed it. Giving up now hands the endpoint back (section 5), and so does a failure,
+   unsynced.
 
 Only a session gives its endpoint back (`Session::into_endpoint`), with its synced state.
 
@@ -127,10 +128,11 @@ impl CatchUp {
   is refused. An operator raises the limit or runs a resync with a larger `max_burn`.
 * The **budget** limits what a faulty or hostile peer can make this side burn without anybody being
   involved. It counts in memory, resets when a sync response is applied, and is gone when the
-  endpoint is dropped. Every reopen goes through the start-up rule, so after a reopen, a resync
-  bounded by the application's own `max_burn` comes before any catch-up.
-* A refusal on either bound fails the handshake like any other refusal. The application then reopens
-  and resyncs.
+  endpoint is dropped. Every reopen goes through the start-up rule, and so does an endpoint handed
+  back by a failed handshake (section 5), so a resync bounded by the application's own `max_burn`
+  comes before any further catch-up.
+* A refusal on either bound fails the handshake like any other refusal. The endpoint comes back
+  unsynced, and the application resyncs.
 * What a handshake burned is reported (`Session::caught_up`), so that the application can tell that
   messages were lost.
 
@@ -151,9 +153,17 @@ reopened one would, so that a rollback under it cannot make it reuse material at
 | The finished message | the responder gives up; the initiator's session sends into nothing until it ends; the next handshake follows |
 | A sync response the peer made (including for a forged request) | the next hello from that peer |
 
-A handshake that **fails** (a forged message, a refusal on a bound) still drops the endpoint, as
-today. Each failure then costs a reopen and a resync, which is what limits the number of forgery
-attempts against one endpoint. Section 7 explains why failures do not hand the endpoint back.
+A handshake step that **fails** (a forged message, a refusal on a bound, any other error) hands its
+endpoint back in a `HandshakeError`, **unsynced** whatever the failure. Before the next attempt the
+application applies a fresh sync response, as after a reopen. That resync needs an answer from the
+genuine peer, so a forged hello, reply or finished message can be tried against one endpoint once per
+sync the peer answers, as before. This does not cap verification attempts in general: a forged sync
+response can be retried against one request, and the forgery bound rests on `q (n+1) / 2^128` staying
+negligible for any number of attempts that can be delivered, not on a cap (`authentication.md`).
+Reopening the pools instead adds nothing to that and burns up to one lease of each send pool, which an
+unauthenticated message could make the receiver spend
+(`evidence-pad-consumption.md`, section 8). What the step spent before it failed stays spent, as after
+`abandon`. Section 7 explains why a failure does not keep the endpoint synced.
 
 ## 6. A crash at each step
 
@@ -170,8 +180,9 @@ attempts against one endpoint. Section 7 explains why failures do not hand the e
 |---|---|
 | Follow only in `Responder::accept` | Losses from responder to initiator would still need a resync |
 | Follow the finished message or records too | Records must stay in order (`design-peer-sync.md`, section 8). The finished message always follows a hello that has just been followed |
-| Hand the endpoint back on **every** handshake failure, not only on giving up | Not needed for losses, and it changes the error type of every handshake call. It would spare the reopen and resync after a forged hello, but a forger could then retry against one endpoint as fast as it can deliver |
-| Count verification failures and stop the pool set past a threshold (`design-peer-sync.md`, section 4) | A failure spends nothing. A stop would let anybody who can deliver a forged message disable the pair until somebody looks. A handshake failure already costs a reopen and a resync; a record failure ends the session |
+| Hand the endpoint back **synced** after a failure, as `abandon` does | A forged handshake message could then be retried against one endpoint as fast as it can be delivered, with no sync from the genuine peer in between. Forged sync responses already can be, and the forgery bound does not rest on a cap (`authentication.md`), so this is a choice to keep the earlier cost of one sync per handshake attempt, not a need. A failure hands the endpoint back unsynced (section 5) |
+| Drop the endpoint on a failure (the rule before `HandshakeError`) | The application must reopen the pools, which burns up to one lease of each send pool, and an unauthenticated message can cause it. The resync that follows a reopen is what limits forged handshake messages, and an unsynced endpoint needs it just the same |
+| Count verification failures and stop the pool set past a threshold (`design-peer-sync.md`, section 4) | A failure spends nothing. A stop would let anybody who can deliver a forged message disable the pair until somebody looks. A handshake failure already costs a resync; a record failure ends the session |
 | One number instead of two | A per-step limit catches a single large jump (a long outage, a lease larger than expected) separately from many small ones, as `max_burn` does for `resync` |
 | Follow before verifying, verify after | A forged hello would burn material: the gap verify-before-consuming closed |
 | Follow on unwitnessed pools too | A receiver rolled back under a live endpoint would reuse its own send material at every handshake (section 3) |
@@ -196,11 +207,11 @@ attempts against one endpoint. Section 7 explains why failures do not hand the e
   enough messages, which then requires a resync. Each forged sync request still costs the responder one
   authentication slot, and the peer follows that slot from the next hello, so a flood of forged
   requests also spends the peer's budget.
-* **The budget is per endpoint, in memory.** An application that reopens and resyncs automatically
-  with a large `max_burn` after every refusal sets the budget aside.
-* **A reply to an abandoned handshake** passed to a newer attempt fails it (`WrongSession`) and drops
-  the endpoint. The session id is public (bytes 4 to 20 of a hello), so an application can drop stale
-  replies before passing them.
+* **The budget is per endpoint, in memory.** An application that resyncs automatically with a large
+  `max_burn` after every refusal sets the budget aside.
+* **A reply to an abandoned handshake** passed to a newer attempt fails it (`WrongSession`) and
+  hands the endpoint back unsynced, so a resync follows. The session id is public (bytes 4 to 20 of
+  a hello), so an application can drop stale replies before passing them.
 * **Liveness.** Tests show that each single loss heals. That the pair always heals is not shown.
 * The argument of section 3 has had no independent review.
 

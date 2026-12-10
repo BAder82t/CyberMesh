@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::path::Path;
 
-use super::tests::{IR_AUTH, IR_ENC, IT, RI_AUTH, RI_ENC, fixture, open_in};
+use super::tests::{IR_AUTH, IR_ENC, IT, RI_AUTH, RI_ENC, fixture, open_in, plain};
 use super::*;
 use cybermesh_entropy::{FileWitness, PoolId, Provenance, WitnessError, Witnessing};
 
@@ -247,7 +247,7 @@ fn the_claims_follow_the_endpoint_and_are_released_on_every_drop() {
     // Through a failed handshake: the responder's endpoint goes with the failure.
     let (_ini, hello) = Initiator::start(ei).unwrap();
     assert!(matches!(
-        Responder::accept(er, &flip_last(&hello)),
+        plain(Responder::accept(er, &flip_last(&hello))),
         Err(TransportError::Authentication)
     ));
     l.endpoint(0, R, CatchUp::NONE).unwrap();
@@ -309,7 +309,7 @@ fn a_wrong_lane_fails_at_the_first_hello_and_spends_nothing_on_the_receiver() {
     l.add(1, 1 << 12, 1 << 12);
     let (_ini, hello) = Initiator::start(l.ep(0, I, CatchUp::NONE)).unwrap();
     let before = l.snapshot(1);
-    let r = Responder::accept(l.ep(1, R, CatchUp::NONE), &hello);
+    let r = plain(Responder::accept(l.ep(1, R, CatchUp::NONE), &hello));
     assert!(matches!(r, Err(TransportError::Authentication)), "{r:?}");
     assert_eq!(l.snapshot(1), before);
 }
@@ -325,7 +325,7 @@ fn a_wrong_lane_whose_cursors_are_ahead_refuses_the_hello_before_reading_anythin
     drop((a1, b1));
     let (_ini, hello) = Initiator::start(l.ep(0, I, CatchUp::NONE)).unwrap();
     let before = l.snapshot(1);
-    let r = Responder::accept(l.ep(1, R, CatchUp::NONE), &hello);
+    let r = plain(Responder::accept(l.ep(1, R, CatchUp::NONE), &hello));
     assert!(matches!(r, Err(TransportError::OutOfStep { .. })), "{r:?}");
     assert_eq!(l.snapshot(1), before);
 }
