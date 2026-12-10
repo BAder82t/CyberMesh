@@ -220,6 +220,9 @@ In the adversarial runs every refused resync is checked to leave the pool files 
   * a forged hello, reply or finished message leaves the pool files unchanged;
   * a reopen of the same pools burns more than 0 and at most one lease of each send pool.
 
+  With the unsync removed from `HandshakeError::new` by hand, 5 of the 8 tests in
+  `session::refusal_tests` fail.
+
   In `adversary_tests`, the random runs of section 5 keep the endpoint handed back after every
   refusal and check that it is unsynced; with the unsync removed from `HandshakeError` by hand, runs
   of 60 seeds failed on that check in both modes (first at seed 4 with witness faults, 16 without).
@@ -245,21 +248,12 @@ In the adversarial runs every refused resync is checked to leave the pool files 
 
 ## 9. What an independent review would need to check
 
-1. That the supported scenarios of section 1 are the right ones for the intended deployments, and that
-   the refusals in section 6 are acceptable as the response to everything else.
-2. The ordering of witness, cursor and bytes in `Pool::reserve` and the burn at `Pool::open`
-   (`crates/cybermesh-entropy/src/lib.rs`, `witness.rs`), including torn writes and `fsync` semantics on
-   the target platforms.
-3. That every use of pool material in the transport goes through a logged site
-   (`hello_slot`, `pad_slot`, the record pads on both sides, and the sync response: the answerer's slot
-   when it answers, the requester's copy once its resync has burned past it), so that the oracle of
-   section 5 sees every use.
-4. The TLA+ switches of section 4 against the code they stand for.
-5. Whether a witness that cannot be rolled back with the pool (hardware or remote) can be provided for
-   the target platform, which is what closing #1 needs.
-6. That every failing handshake step hands its endpoint back unsynced (`step` and `HandshakeError` in
-   `session.rs`), so that each handshake attempt on one endpoint after a failure costs a sync the peer
-   answers.
+The questions are in `review-pad-consumption.md`, section 6, the review package for #1 and #2 (Part B
+of `review.md`), with the code each one concerns. They include the six this section listed before:
+the supported scenarios and refusals (question 1), the order of witness, cursor and bytes and the burn
+at open (2), the logged sites the oracle reads (5), every failing handshake step handing its endpoint
+back unsynced (8), the TLA+ switches against the code (12), and a witness that a rollback cannot reach
+(13).
 
 ## 10. Classification
 

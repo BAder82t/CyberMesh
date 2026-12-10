@@ -3,13 +3,14 @@
 Status: experimental, unaudited. The first three issues are **Critical**: until they are closed,
 nothing in the Trust Fabric should protect real traffic, and none of it has been tagged or
 released. Severity and status in the first three columns are the reviewer's classification; the
-other columns say what the repository does today and what would close the item.
+other columns say what the repository does today and what would close the item. The package prepared
+for an independent review of #1, #2 and #3 starts at `review.md`; no such review has taken place.
 
 | # | Issue | Severity | Status | What exists now | What would close it |
 |---|---|---|---|---|---|
 | 1 | Complete entropy-pool backup restoration can resurrect consumed secrets | Critical | Partly mitigated for witnessed pools | See below | An external monotonic counter or witness that survives the pool being restored, or a policy and tooling that make restores impossible |
 | 2 | Secret-resource synchronisation between peers | Critical | Unresolved | See below | Authenticated, multiplexed agreement on pool offsets, with a defined recovery when parties disagree |
-| 3 | Information-theoretic authenticated handshake | Critical | Not demonstrated | A MAC-based handshake with transcript binding (`transport-protocol.md`); a written security statement with a proof sketch, unreviewed (`security-statement.md`), whose forgery bound is machine-checked in Lean for a model of the checks of one direction (`proofs-lean.md`); a symbolic Tamarin model of the protocol, with perfect tags, unreviewed (`proofs-tamarin.md`); Kani harnesses, within stated bounds, for the injectivity of the encoders and the offset arithmetic, unreviewed (`proofs-kani.md`); the package prepared for an independent review is `review-transport.md` | A composable security statement and proof for the whole protocol, and a machine-checked model |
+| 3 | Information-theoretic authenticated handshake | Critical | Not demonstrated | A MAC-based handshake with transcript binding (`transport-protocol.md`); a written security statement with a proof sketch, unreviewed (`security-statement.md`), whose forgery bound is machine-checked in Lean for a model of the checks of one direction (`proofs-lean.md`); a symbolic Tamarin model of the protocol, with perfect tags, unreviewed (`proofs-tamarin.md`); Kani harnesses, within stated bounds, for the injectivity of the encoders and the offset arithmetic, unreviewed (`proofs-kani.md`); the package prepared for an independent review is `review.md` (for this issue, `review-transport.md`) | A composable security statement and proof for the whole protocol, and a machine-checked model |
 | 4 | Independent verification of entropy provenance | High | Operator-declared | `Provenance` is a label the operator sets; pools refuse pseudorandom and public declarations | Nothing in software can verify it: needs an out-of-band provisioning ceremony and attestation |
 | 5 | Secure erasure on SSDs and snapshot-based storage | High | Best effort | Consumed regions are overwritten with zeros and synced | Storage that guarantees erasure (or encrypted-at-rest pools with key destruction) and snapshot discipline |
 | 6 | Distributed identity and authentication | High | Pairwise MAC only | Pairwise MACs; an in-memory registry and policy (`trust-policy.md`) | A way to bind identities to pairwise material across many parties and agree on membership |
@@ -96,7 +97,9 @@ not verify spends nothing on the receiver, so a forged message no longer moves i
 (`cybermesh-transport`, `session/verify_first_tests.rs`). A receiver follows a hello that is ahead
 of it, once the hello has verified and within bounds given when the endpoint is built, so the next
 handshake heals a lost message; a handshake that gets no answer can be given up without losing the
-endpoint (`design-catch-up.md`, `session/catch_up_tests.rs`). This needs all four pools witnessed: an
+endpoint (`design-catch-up.md`, `session/catch_up_tests.rs`), and a handshake step that fails hands the
+endpoint back unsynced (`HandshakeError`), so the next attempt needs a fresh sync and nothing is
+reopened (`session/refusal_tests.rs`). This needs all four pools witnessed: an
 unwitnessed receiver rolled back under a live endpoint would follow and reuse its own send material,
 so unwitnessed endpoints follow nothing (and the transport no longer builds them). Divergence, replay,
 reordering, partitions, interrupted resyncs and catch-ups, and repeated crashes during a sync are
@@ -131,10 +134,10 @@ disagreement ends in a forward burn or a refusal. Not built or open:
 
 The protocol (hello, hello, finished, with the MAC covering both hellos) has unit,
 mutation and property tests, and its limits are written down. A bounded TLA+ model covers pool
-cursors and resynchronisation only (`formal-model.md`). It has **no formal model of the handshake
-itself, no checked composable security proof, no analysis of the whole protocol against an active
-adversary, and no independent review**. Until it does, "information-theoretically secure handshake" is
-a design intention, not a result.
+cursors and resynchronisation only (`formal-model.md`). The handshake has the statement, proofs and
+models described below, each of a part of the protocol or in a symbolic setting, but **no checked
+composable security proof of the whole protocol and no independent review**. Until it has both,
+"information-theoretically secure handshake" is a design intention, not a result.
 
 A written statement with a proof sketch exists (`security-statement.md`). It rests one session's
 authentication on Portmann's composable theorem for Wegman-Carter tags under one hash key (read in
@@ -196,5 +199,5 @@ Swanson and Stinson. For #7, Kocher 1996 and Bernstein 2005.
 This is the list the review raised. The limits of each crate are in `limitations.md`,
 `authentication.md`, `transport-protocol.md`, `trust-policy.md`, `secure-routing.md` and
 `private-computation.md`. A first verified literature review is in `literature-review.md` (74 records; read its section 1 for what
-the verification levels do and do not show). A bounded TLA+ model of pool cursors and resynchronisation exists (`formal-model.md`); no model of the handshake and no paper have been written, and no
+the verification levels do and do not show). A bounded TLA+ model of pool cursors and resynchronisation exists (`formal-model.md`), and a symbolic Tamarin model of the handshake (`proofs-tamarin.md`); no paper has been written, and no
 benchmarks of the real protocol code exist yet (`simulation.md` covers the routing and budget model only).
