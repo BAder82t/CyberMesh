@@ -89,7 +89,21 @@ impl Lanes {
             Role::Responder => (RI_ENC, RI_AUTH, IR_ENC, IR_AUTH),
         };
         let p = |t| self.pool(lane, role, t);
-        Endpoint::new(IT, role, p(se), p(sa), p(re), p(ra), cu)
+        self.build(role, [p(se), p(sa), p(re), p(ra)], cu)
+    }
+
+    /// `Endpoint::new` for witnessed lanes; unwitnessed lanes need the test-only constructor.
+    fn build(
+        &self,
+        role: Role,
+        [a, b, c, d]: [Pool; 4],
+        cu: CatchUp,
+    ) -> Result<Endpoint, TransportError> {
+        if self.wi.is_some() {
+            Endpoint::new(IT, role, a, b, c, d, cu)
+        } else {
+            Endpoint::new_unwitnessed(IT, role, a, b, c, d, cu)
+        }
     }
 
     /// An endpoint whose owner has already applied a fresh sync response.
@@ -194,7 +208,7 @@ fn a_pool_shared_with_another_lane_is_refused_while_that_lane_is_open() {
     for (k, name) in POOL_NAMES.into_iter().enumerate() {
         let mixed = || {
             let p = |i: usize| l.pool(if i == k { 0 } else { 1 }, I, tags[i]);
-            Endpoint::new(IT, I, p(0), p(1), p(2), p(3), CatchUp::NONE)
+            l.build(I, [p(0), p(1), p(2), p(3)], CatchUp::NONE)
         };
         let lane0 = l.ep(0, I, CatchUp::NONE);
         in_use(mixed(), name);

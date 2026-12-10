@@ -44,9 +44,17 @@ CONSTANTS
                  \* (docs/trust-fabric/design-peer-sync.md). FALSE: as the code does today
     Junk,        \* TRUE: the adversary delivers messages with the right offsets and a bad tag
     CatchUp,     \* TRUE: a synced receiver follows an authentic hello that is ahead of it
-    RestartOnRestore \* TRUE: a restore is a restart of the process, so the party is unsynced again
+    RestartOnRestore, \* TRUE: a restore is a restart of the process, so the party is unsynced again
                  \* and forgets its pending nonce. FALSE: the endpoint stays in memory while its disk is
                  \* rolled back, so it keeps its synced flag and its pending nonce
+    WitnessRollback, \* TRUE (with Witness): a restore also rolls the witness back to its floor at the
+                 \* time of the backup, as a whole-disk or virtual-machine rollback does to a file witness.
+                 \* Outside the design's assumption: the reuse is expected to be found
+    WitnessFaults \* TRUE (with Witness): a witness may fail (missing, corrupt, unreadable, held by another
+                 \* handle), and the party then stops for good, as Pool::open refuses; the witness may be
+                 \* rolled back on its own to its floor at the last backup (the pool refuses to open if a
+                 \* cursor is past it, and burns forward to it otherwise); and a crash may fall between
+                 \* the witness write and the cursor write (the floor rises, the cursor does not)
 
 Parties == {"A", "B"}
 Peer(p) == IF p = "A" THEN "B" ELSE "A"
@@ -69,9 +77,11 @@ VARIABLES
     wfloor,     \* wfloor[p] = [sa, se, ra, re]: p's witness floor, at least cur[p] in every field
     pending,    \* pending[p]: the nonce p is waiting for a sync to answer (0 = none)
     nonces,     \* nonces issued so far (a nonce is never reused, even after a restore)
-    skipped     \* a receiver has caught up from a hello that was ahead of it
+    skipped,    \* a receiver has caught up from a hello that was ahead of it
+    wbackup,    \* wbackup[p] = p's witness floor when backup[p] was taken
+    stopped     \* stopped[p]: p's witness failed or is behind its pool, so p refuses to open its pools
 
-vars == <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, pending, nonces, skipped>>
+vars == <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, pending, nonces, skipped, wbackup, stopped>>
 
 Zero == [sa |-> 0, se |-> 0, ra |-> 0, re |-> 0]
 
@@ -100,13 +110,15 @@ Init ==
     /\ pending = [p \in Parties |-> 0]
     /\ nonces = 0
     /\ skipped = FALSE
+    /\ wbackup = [p \in Parties |-> Zero]
+    /\ stopped = [p \in Parties |-> FALSE]
 
 CanSpeak(p) == ~(Discipline /\ quarantine[p])
 
 (* --- honest sending ------------------------------------------------------ *)
 
 SendRecord(p) ==
-    /\ CanSpeak(p) /\ sends < MaxSends
+    /\ ~stopped[p] /\ CanSpeak(p) /\ sends < MaxSends
     /\ cur[p].sa < MaxC /\ cur[p].se < MaxC
     /\ LET c == cur[p]
            m == [kind |-> "rec", from |-> p, off |-> c.sa, eoff |-> c.se, id |-> sends + 1]
@@ -116,12 +128,12 @@ SendRecord(p) ==
           /\ uses' = uses \cup {<<p, c.sa, sends + 1>>}
           /\ encUses' = encUses \cup {<<p, c.se, sends + 1>>}
           /\ sends' = sends + 1
-    /\ UNCHANGED <<backup, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped>>
+    /\ UNCHANGED <<backup, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped, wbackup, stopped>>
 
 \* A hello (or finished) message: spends authentication material, not encryption material.
 \* The sender spends BEFORE it knows whether the peer's cursors agree.
 SendHello(p) ==
-    /\ CanSpeak(p) /\ sends < MaxSends
+    /\ ~stopped[p] /\ CanSpeak(p) /\ sends < MaxSends
     /\ cur[p].sa < MaxC
     /\ LET c == cur[p]
            m == [kind |-> "hello", from |-> p, off |-> c.sa, eoff |-> c.se, id |-> sends + 1]
@@ -130,13 +142,13 @@ SendHello(p) ==
           /\ net' = net \cup {m}
           /\ uses' = uses \cup {<<p, c.sa, sends + 1>>}
           /\ sends' = sends + 1
-    /\ UNCHANGED <<backup, encUses, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped>>
+    /\ UNCHANGED <<backup, encUses, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped, wbackup, stopped>>
 
 \* The sync message: spends one authentication slot, reports its cursors AFTER spending.
 \* Under Fresh the message answers a nonce the peer issued (n is public: the adversary can relay it);
 \* otherwise it is unsolicited (nonce 0) as in the shipped protocol.
 SendSync(p, n) ==
-    /\ (CanSpeak(p) \/ p \in Answerers) /\ sends < MaxSends
+    /\ ~stopped[p] /\ (CanSpeak(p) \/ p \in Answerers) /\ sends < MaxSends
     /\ cur[p].sa < MaxC
     /\ IF Fresh THEN n \in 1..nonces ELSE n = 0
     /\ LET c == cur[p]
@@ -147,7 +159,7 @@ SendSync(p, n) ==
           /\ net' = net \cup {m}
           /\ uses' = uses \cup {<<p, c.sa, sends + 1>>}
           /\ sends' = sends + 1
-    /\ UNCHANGED <<backup, encUses, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped>>
+    /\ UNCHANGED <<backup, encUses, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped, wbackup, stopped>>
 
 (* --- delivery ------------------------------------------------------------ *)
 
@@ -159,23 +171,23 @@ Ahead(q, m) ==
     /\ m.off >= cur[q].ra /\ m.eoff >= cur[q].re
 
 RecvData(q, m) ==
-    /\ m \in net /\ m.from = Peer(q) /\ m.kind \in {"rec", "hello"}
+    /\ ~stopped[q] /\ m \in net /\ m.from = Peer(q) /\ m.kind \in {"rec", "hello"}
     /\ (m.off = cur[q].ra /\ m.eoff = cur[q].re) \/ Ahead(q, m)
     /\ ~(GateRecv /\ Discipline /\ quarantine[q])
     /\ cur' = [cur EXCEPT ![q].ra = m.off + 1,
                           ![q].re = IF m.kind = "rec" THEN m.eoff + 1 ELSE m.eoff]
     /\ wfloor' = Raise(q, cur'[q])
     /\ skipped' = (skipped \/ m.off > cur[q].ra \/ m.eoff > cur[q].re)
-    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces>>
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces, wbackup, stopped>>
 
 \* A message with a bad tag reaches q. A receiver that spends the authentication slot before
 \* verifying moves its copy forward; one that verifies first changes nothing (so no step).
 BadMessage(q) ==
-    /\ Junk /\ ~VerifyFirst /\ cur[q].ra < MaxC
+    /\ ~stopped[q] /\ Junk /\ ~VerifyFirst /\ cur[q].ra < MaxC
     /\ ~(GateRecv /\ Discipline /\ quarantine[q])
     /\ cur' = [cur EXCEPT ![q].ra = cur[q].ra + 1]
     /\ wfloor' = Raise(q, cur'[q])
-    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped>>
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, pending, nonces, skipped, wbackup, stopped>>
 
 \* Burn forward to the larger cursor in all four directions of pool use.
 Burn(q, csa, cse, cra, cre) ==
@@ -184,7 +196,7 @@ Burn(q, csa, cse, cra, cre) ==
 
 \* A genuine sync is refused as stale if its slot is below the receiver's copy (already spent).
 RecvSync(q, m) ==
-    /\ m \in net /\ m.from = Peer(q) /\ m.kind = "sync"
+    /\ ~stopped[q] /\ m \in net /\ m.from = Peer(q) /\ m.kind = "sync"
     /\ m.off >= cur[q].ra
     /\ (Fresh => (pending[q] # 0 /\ m.nonce = pending[q]))
     /\ cur' = [cur EXCEPT ![q] = Burn(q, m.csa, m.cse, m.cra, m.cre)]
@@ -192,7 +204,7 @@ RecvSync(q, m) ==
     /\ synced' = TRUE
     /\ quarantine' = [quarantine EXCEPT ![q] = FALSE]
     /\ pending' = [pending EXCEPT ![q] = 0]
-    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, lost, forgedOk, nonces, skipped>>
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, lost, forgedOk, nonces, skipped, wbackup, stopped>>
 
 Reused(d, o) ==
     \E u1 \in uses : \E u2 \in uses :
@@ -201,6 +213,7 @@ Reused(d, o) ==
 \* The adversary builds a sync message of its own choosing and delivers it. It is accepted only if
 \* the sync carries no MAC (AuthSync = FALSE) or the adversary knows the slot's key and pad.
 ForgedSync(q) ==
+    /\ ~stopped[q]
     /\ \E off \in 0..MaxC : \E csa \in 0..MaxC : \E cse \in 0..MaxC :
        \E cra \in 0..MaxC : \E cre \in 0..MaxC :
          /\ off >= cur[q].ra
@@ -209,46 +222,94 @@ ForgedSync(q) ==
          /\ cur'[q] # cur[q]
          /\ wfloor' = Raise(q, cur'[q])
     /\ forgedOk' = TRUE
-    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, pending, nonces, skipped>>
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, restores, quarantine, lost, synced, pending, nonces, skipped, wbackup, stopped>>
 
 \* A party chooses a nonce no earlier request used. Choosing one spends no pool material.
 Request(p) ==
-    /\ Fresh /\ nonces < MaxNonce
+    /\ ~stopped[p] /\ Fresh /\ nonces < MaxNonce
     /\ nonces' = nonces + 1
     /\ pending' = [pending EXCEPT ![p] = nonces + 1]
-    /\ UNCHANGED <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, skipped>>
+    /\ UNCHANGED <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, skipped, wbackup, stopped>>
 
 Lose(m) ==
     /\ ~NoLoss /\ m \in net
     /\ net' = net \ {m}
     /\ lost' = TRUE
-    /\ UNCHANGED <<cur, backup, uses, encUses, sends, restores, quarantine, synced, forgedOk, wfloor, pending, nonces, skipped>>
+    /\ UNCHANGED <<cur, backup, uses, encUses, sends, restores, quarantine, synced, forgedOk, wfloor, pending, nonces, skipped, wbackup, stopped>>
 
 (* --- backup and restore -------------------------------------------------- *)
 
 TakeBackup(p) ==
     /\ Restore /\ backup[p] # cur[p]
     /\ backup' = [backup EXCEPT ![p] = cur[p]]
-    /\ UNCHANGED <<cur, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, pending, nonces, skipped>>
+    /\ wbackup' = [wbackup EXCEPT ![p] = wfloor[p]]
+    /\ UNCHANGED <<cur, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, pending, nonces, skipped, stopped>>
 
 RestoreOne(p) ==
-    /\ Restore /\ restores < MaxRestores /\ backup[p] # cur[p]
+    /\ ~stopped[p] /\ Restore /\ restores < MaxRestores /\ backup[p] # cur[p]
     /\ (InStepOnly => (cur[p].sa = cur[Peer(p)].ra /\ cur[p].se = cur[Peer(p)].re))
     \* With a witness, the restored party burns every cursor forward to its floor (nothing it spent
     \* is offered again); the floor itself is not rolled back. Without one, the cursors go back.
-    /\ cur' = [cur EXCEPT ![p] = IF Witness
-                                 THEN [sa |-> Max(backup[p].sa, wfloor[p].sa), se |-> Max(backup[p].se, wfloor[p].se),
-                                       ra |-> Max(backup[p].ra, wfloor[p].ra), re |-> Max(backup[p].re, wfloor[p].re)]
-                                 ELSE backup[p]]
+    \* With WitnessRollback the witness goes back too, to its floor at the time of the backup.
+    /\ LET f == IF WitnessRollback THEN wbackup[p] ELSE wfloor[p]
+       IN /\ cur' = [cur EXCEPT ![p] = IF Witness
+                                       THEN [sa |-> Max(backup[p].sa, f.sa), se |-> Max(backup[p].se, f.se),
+                                             ra |-> Max(backup[p].ra, f.ra), re |-> Max(backup[p].re, f.re)]
+                                       ELSE backup[p]]
+          /\ wfloor' = IF Witness /\ WitnessRollback THEN [wfloor EXCEPT ![p] = f] ELSE wfloor
     /\ quarantine' = IF RestartOnRestore THEN [quarantine EXCEPT ![p] = TRUE] ELSE quarantine
     \* a restart is a new process: a nonce it was waiting for is forgotten (not so if only the disk
     \* was rolled back)
     /\ pending' = IF RestartOnRestore THEN [pending EXCEPT ![p] = 0] ELSE pending
     /\ restores' = restores + 1
-    /\ UNCHANGED <<backup, net, uses, encUses, sends, lost, synced, forgedOk, wfloor, nonces, skipped>>
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, lost, synced, forgedOk, nonces, skipped, wbackup, stopped>>
+
+(* --- witness faults (WitnessFaults) ---------------------------------------- *)
+
+\* The witness is missing, corrupt, unreadable or held by another handle: Pool::open refuses, so the
+\* party stops for good. Nothing it holds is spent again.
+WitnessFail(p) ==
+    /\ WitnessFaults /\ Witness /\ ~stopped[p]
+    /\ stopped' = [stopped EXCEPT ![p] = TRUE]
+    /\ UNCHANGED <<cur, backup, net, uses, encUses, sends, restores, quarantine, lost, synced, forgedOk, wfloor, pending, nonces, skipped, wbackup>>
+
+\* The witness alone is rolled back to its floor at the last backup, and the party restarts. If a
+\* cursor is past that floor the pool refuses to open (the party stops); otherwise it burns forward to
+\* the old floor. A floor rises only when a cursor passes it, so a floor that differs from the one at
+\* the backup was raised by a cursor now past the old one: in this model the second branch is not
+\* reached and the action is a refusal (counted as a restart against MaxRestores).
+Below(c, f) == c.sa <= f.sa /\ c.se <= f.se /\ c.ra <= f.ra /\ c.re <= f.re
+WitnessBehind(p) ==
+    /\ WitnessFaults /\ Witness /\ ~stopped[p] /\ wbackup[p] # wfloor[p]
+    /\ restores < MaxRestores
+    /\ IF Below(cur[p], wbackup[p])
+       THEN /\ wfloor' = [wfloor EXCEPT ![p] = wbackup[p]]
+            /\ cur' = [cur EXCEPT ![p] = wbackup[p]]
+            /\ stopped' = stopped
+       ELSE /\ stopped' = [stopped EXCEPT ![p] = TRUE]
+            /\ UNCHANGED <<cur, wfloor>>
+    /\ restores' = restores + 1
+    /\ quarantine' = IF RestartOnRestore THEN [quarantine EXCEPT ![p] = TRUE] ELSE quarantine
+    /\ pending' = IF RestartOnRestore THEN [pending EXCEPT ![p] = 0] ELSE pending
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, lost, synced, forgedOk, nonces, skipped, wbackup>>
+
+\* A crash between the witness write and the cursor write of a send reservation, then a restart: the
+\* floor has risen and the cursor has not, and opening burns every cursor forward to its floor.
+RaiseOnly(p) ==
+    /\ WitnessFaults /\ Witness /\ ~stopped[p] /\ restores < MaxRestores
+    /\ \E fld \in {"sa", "se"} :
+         /\ cur[p][fld] < MaxC
+         /\ LET wf == [wfloor[p] EXCEPT ![fld] = Rise(cur[p][fld] + 1, wfloor[p][fld])]
+            IN /\ wfloor' = [wfloor EXCEPT ![p] = wf]
+               /\ cur' = [cur EXCEPT ![p] = wf]
+    /\ quarantine' = IF RestartOnRestore THEN [quarantine EXCEPT ![p] = TRUE] ELSE quarantine
+    /\ pending' = IF RestartOnRestore THEN [pending EXCEPT ![p] = 0] ELSE pending
+    /\ restores' = restores + 1
+    /\ UNCHANGED <<backup, net, uses, encUses, sends, lost, synced, forgedOk, nonces, skipped, wbackup, stopped>>
 
 Next ==
     \/ \E p \in Parties : SendRecord(p) \/ SendHello(p) \/ (\E n \in 0..MaxNonce : SendSync(p, n)) \/ Request(p)
+    \/ \E p \in Parties : WitnessFail(p) \/ WitnessBehind(p) \/ RaiseOnly(p)
     \/ \E q \in Parties : \E m \in net : RecvData(q, m) \/ RecvSync(q, m)
     \/ \E q \in Parties : ForgedSync(q) \/ BadMessage(q)
     \/ \E m \in net : Lose(m)

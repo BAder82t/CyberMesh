@@ -24,8 +24,15 @@ forward to it when opened and when it sees its files rolled back under it. Teste
 reissued after a restore of the pool files, including with a record lost in flight and with both
 parties restored (`cybermesh-entropy`, `witness_tests.rs`; `cybermesh-transport`,
 `resync/witness_tests.rs`). It protects **only against what does not roll the witness back too**: the
-only backend is a file, which a whole-disk rollback or a virtual-machine snapshot takes with it. The
-rest of this section describes **unwitnessed** pools.
+only backend is a file, which a whole-disk rollback or a virtual-machine snapshot takes with it.
+
+**The transport fails closed on unwitnessed pools.** `Endpoint::new` refuses a lane unless all four
+pools are witnessed (`TransportError::Unwitnessed`), because nothing local can tell that an unwitnessed
+pool was restored. Combined adversarial runs (restores, crashes, witness faults and a hostile network)
+found no reuse with an intact witness, and found reuse when the witness was rolled back with the
+pool; the scenarios, the refusals and the recovery procedures are in
+`evidence-pad-consumption.md`. The rest of this section describes **unwitnessed** pools, which the
+transport now refuses and the tests still use to show why.
 
 A complete copy of a pool directory brings back the cursor **and** the unerased material.
 Tested (`cybermesh-transport`, `resync/tests.rs`):
@@ -91,7 +98,10 @@ of it, once the hello has verified and within bounds given when the endpoint is 
 handshake heals a lost message; a handshake that gets no answer can be given up without losing the
 endpoint (`design-catch-up.md`, `session/catch_up_tests.rs`). This needs all four pools witnessed: an
 unwitnessed receiver rolled back under a live endpoint would follow and reuse its own send material,
-so unwitnessed endpoints follow nothing. Not built or open:
+so unwitnessed endpoints follow nothing (and the transport no longer builds them). Divergence, replay,
+reordering, partitions, interrupted resyncs and catch-ups, and repeated crashes during a sync are
+exercised together, with restores, in `evidence-pad-consumption.md`: no reuse was found, and every
+disagreement ends in a forward burn or a refusal. Not built or open:
 
 * **The sync response is authenticated and fresh.** It carries a one-time MAC made from 32 fresh
   bytes the responder spends from its send authentication pool, covering the nonce of the request it

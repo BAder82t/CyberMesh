@@ -12,11 +12,12 @@ fast=0; only=" "
 for a in "$@"; do
   case "$a" in --fast) fast=1 ;; -*) echo "unknown option $a" >&2; exit 2 ;; *) only="$only$a " ;; esac
 done
-# Configurations that took more than 3 minutes of wall time, run alone on an otherwise idle 14-core
-# machine: junk_verify_first 410 s and catchup_safe 470 s. Every other configuration took 172 s or
-# less. Timings are in docs/trust-fabric/formal-model.md, "Checked in CI". The weekly and manual CI
-# runs check these two; --fast leaves them out.
-SLOW=" junk_verify_first catchup_safe "
+# Configurations that took more than 3 minutes of wall time on a 14-core machine: junk_verify_first
+# 410 s and catchup_safe 470 s (run alone, idle), startup_both_witness_faults 551 s and
+# startup_both_catchup_witness_faults 441 s (both measured while other jobs ran). Every other configuration took
+# 172 s or less. Timings are in docs/trust-fabric/formal-model.md, "Checked in CI". The weekly and manual CI
+# runs check them; --fast leaves them out.
+SLOW=" junk_verify_first catchup_safe startup_both_witness_faults startup_both_catchup_witness_faults "
 seen=" "; ran=0
 # config:expectation   (pass, or the name of the invariant that must be violated)
 for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthReuse \
@@ -38,7 +39,9 @@ for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthRe
             junk_consume_first:NoOverrun junk_verify_first:pass catchup_safe:pass \
             catchup_heals:NotCaughtUp startup_both_catchup_safe:pass \
             startup_both_catchup_witness_loss:pass startup_both_catchup_witness_bothrestored:pass \
-            startup_both_catchup_loss_pad:pass startup_both_catchup_loss_forgery:NoForgery; do
+            startup_both_catchup_loss_pad:pass startup_both_catchup_loss_forgery:NoForgery \
+            startup_both_witness_rollback_auth:NoAuthReuse \
+            startup_both_witness_faults:pass startup_both_catchup_witness_faults:pass; do
   cfg="${item%%:*}"; want="${item#*:}"
   seen="$seen$cfg "
   [ "$only" = " " ] || case "$only" in *" $cfg "*) ;; *) continue ;; esac
@@ -52,7 +55,8 @@ for item in safe:pass unauth:NoForgery unauth_overrun:NoOverrun restore:NoAuthRe
     grep -q "Invariant $want is violated" "$out" && r=ok || r=WRONG
   fi
   ran=$((ran + 1))
-  printf '%-16s expect %-12s %s\n' "$cfg" "$want" "$r"
+  states="$(grep -Eo '[0-9,]+ distinct states found' "$out" | tail -n 1)"
+  printf '%-16s expect %-12s %s  (%s)\n' "$cfg" "$want" "$r" "${states:-no count}"
   if [ "$r" != ok ]; then fail=1; echo "--- last 40 lines of the TLC output for $cfg ---"; tail -n 40 "$out"; echo "---"; fi
 done
 # Every .cfg file must be listed above, so that none is left unchecked.

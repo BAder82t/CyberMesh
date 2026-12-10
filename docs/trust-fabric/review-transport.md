@@ -37,12 +37,14 @@ The evidence behind each guarantee is the table in `transport-protocol.md`, sect
 10. `known-issues.md`: the register; the issues in section 3 below.
 11. `design-handshake-proof.md`: the plan this package belongs to, and which steps are done.
 12. `literature-review.md`: what was read in the sources the statement uses.
+13. `evidence-pad-consumption.md`: restores and synchronisation (issues #1 and #2): the supported
+    scenarios, the refusals and the adversarial tests. Context for A1 and A3, not part of the claim.
 
 ## 3. Assumptions and the known issues they depend on
 
 | # | Assumption | Known issue |
 |---|---|---|
-| A1 | No pool is restored to an earlier state | #1 (restore; open, Critical). Nothing is claimed after a restore |
+| A1 | No pool is restored to an earlier state | #1 (restore; open, Critical). Nothing is claimed after a restore. A1 is unchanged; the code now refuses unwitnessed pools at `Endpoint::new`, and what is tested for restores with an intact witness, and what remains, is in `evidence-pad-consumption.md` (not part of the claim) |
 | A2 | Pool bytes are uniform, secret, known only to the two parties and independent across pools and batches, apart from the refusal of all-zero 8-byte words (paid for by `W / 2^64`) | #4 (provenance of the material) |
 | A3 | Position discipline: the sender uses each position of its send pools at most once, in one role | built into the pools and cursors; checked by a bounded TLA+ model and by the Tamarin model in positions (`no_auth_reuse`, `no_enc_reuse`, `recv_matches_send`); keeping cursors in step is known issue #2, still open |
 | A4 | `GF(2^128)` with `x^128 + x^7 + x^2 + x + 1` is a field and the code multiplies in it | the code is checked by tests only |

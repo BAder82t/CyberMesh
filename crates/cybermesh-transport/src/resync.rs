@@ -207,6 +207,12 @@ impl Endpoint {
             .try_into()
             .map_err(|_| TransportError::BadSync)?;
         let slot = self.pools()[1].1.reserve_slot()?;
+        #[cfg(test)]
+        crate::session::spend_log::record(
+            self.pools()[1].1.id(),
+            slot.offset(),
+            cybermesh_entropy::AUTH_SLOT_LEN as u64,
+        );
         let mut m = Zeroizing::new([0u8; ONE_TIME_MATERIAL_LEN]);
         m.copy_from_slice(slot.as_bytes());
         let mut body = sync_body(self.role() as u8, nonce, self.cursors()?.as_array()).to_vec();
@@ -352,11 +358,46 @@ impl Endpoint {
             } else {
                 plan[i]
             };
+            #[cfg(test)]
+            crash::hit(i)?;
         }
+        // The response's slot is now consumed on this side too (verified, then burned past).
+        #[cfg(test)]
+        crate::session::spend_log::record(
+            self.pools()[AUTH].1.id(),
+            offset,
+            ONE_TIME_MATERIAL_LEN as u64,
+        );
         request.used = true;
         // A fresh, authenticated response has been applied: this endpoint may now handshake.
         self.mark_synced();
         Ok(ResyncReport { burned })
+    }
+}
+
+/// Test hook: stops a resync after it has burned the pool at index `after` (in the order of
+/// [`Endpoint::pools`]) and before the next, as a crash there would, by failing the call with
+/// [`TransportError::BadEndpoint`]`("injected crash")`. What was written to the pools stays.
+#[cfg(test)]
+pub(crate) mod crash {
+    use std::cell::Cell;
+
+    use crate::TransportError;
+
+    thread_local! {
+        static AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(after: usize) {
+        AFTER.with(|a| a.set(Some(after)));
+    }
+
+    pub(super) fn hit(i: usize) -> Result<(), TransportError> {
+        if AFTER.with(Cell::get) == Some(i) {
+            AFTER.with(|a| a.set(None));
+            return Err(TransportError::BadEndpoint("injected crash"));
+        }
+        Ok(())
     }
 }
 

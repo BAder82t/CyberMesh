@@ -906,7 +906,7 @@ fn following_needs_every_pool_witnessed() {
         Witnessing::Unwitnessed,
     )
     .unwrap();
-    let r = Endpoint::new(
+    let r = Endpoint::new_unwitnessed(
         IT,
         I,
         plain,
@@ -917,6 +917,61 @@ fn following_needs_every_pool_witnessed() {
     );
     assert!(matches!(r, Err(TransportError::BadEndpoint(_))), "{r:?}");
     w.endpoint(I, FOLLOW).unwrap();
+}
+
+#[test]
+fn an_endpoint_refuses_any_unwitnessed_pool_and_claims_and_spends_nothing() {
+    // All four unwitnessed: the first is named.
+    let rig = big();
+    let p = |t| rig.pool(I, t);
+    let r = Endpoint::new(
+        IT,
+        I,
+        p(IR_ENC),
+        p(IR_AUTH),
+        p(RI_ENC),
+        p(RI_AUTH),
+        CatchUp::NONE,
+    );
+    assert!(
+        matches!(
+            r,
+            Err(TransportError::Unwitnessed {
+                pool: "send encryption"
+            })
+        ),
+        "{r:?}"
+    );
+    // One unwitnessed pool in each of the four places among witnessed ones, with and without
+    // following.
+    for cu in [CatchUp::NONE, FOLLOW] {
+        for (k, name) in POOL_NAMES.into_iter().enumerate() {
+            let w = wbig();
+            let mut pools = TAGS
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| if i == k { rig.pool(I, t) } else { w.pool(I, t) });
+            let mut next = || pools.next().unwrap();
+            let r = Endpoint::new(IT, I, next(), next(), next(), next(), cu);
+            assert!(
+                matches!(r, Err(TransportError::Unwitnessed { pool }) if pool == name),
+                "{r:?}"
+            );
+            // Nothing was claimed or spent: the witnessed lane opens, at zero.
+            let ep = w.endpoint(I, cu).unwrap();
+            assert_eq!(
+                ep.cursors().unwrap(),
+                crate::Cursors {
+                    send_enc: 0,
+                    send_auth: 0,
+                    recv_enc: 0,
+                    recv_auth: 0
+                }
+            );
+        }
+    }
+    // The unwitnessed pools were not claimed either.
+    rig.endpoint(I, CatchUp::NONE).unwrap();
 }
 
 #[test]
