@@ -77,12 +77,12 @@ Both applications were evaluated using held-out data. The method for the CT eval
 | What does a worker cost its host? | 0.03–0.28 % of one CPU core and 9–14 MiB of memory | [evaluation.md](docs/evaluation.md) |
 | Lexical engine: phishing domains no feed had listed yet | 4.7 % get an advisory warning, at a 0.026 % false-positive rate | [evaluation.md](docs/evaluation.md) |
 | CT monitoring: all confirmed phishing hosts | 2.1 % flagged at warn level before confirmation (80 of 3,809) | [ct-evaluation.md](docs/ct-evaluation.md) |
-| CT monitoring: confirmed hosts that carry a protected brand's own name | 80 of 83 (96.4 %) flagged at signal level | [ct-evaluation.md](docs/ct-evaluation.md) |
+| CT monitoring: confirmed hosts of protected brands whose own host name was in a certificate | 80 of 83 (96.4 %) flagged at signal level | [ct-evaluation.md](docs/ct-evaluation.md) |
 | How early is a CT flag? | Median 22.9 h before a feed confirms the host (warn level). The scan runs a median of 10 s after the log entry | [ct-evaluation.md](docs/ct-evaluation.md) |
 | Against phishunt, a free CT-based detector | phishunt caught more of the same hosts: 256 against 80 at warn level | [ct-evaluation.md](docs/ct-evaluation.md) |
 | Does distributing the work make it faster? | No, not for lexical analysis. One server does the same. Following every public tiled CT log (about 243 million entries a day) takes roughly 20–30 workers at a 1 % CPU budget, or one dedicated server | [evaluation.md](docs/evaluation.md), [ct-monitoring.md](docs/ct-monitoring.md) |
 
-The numbers show that CyberMesh is not enough of a phishing detector on its own. The part that is working is the verification. CT monitoring has found 80 out of 83 confirmed hosts that carried a protected brand's own name. Most of what it is flagging at that level is not confirmed to be phishing. The report is for a security team to investigate and not for blocking.
+The numbers show that CyberMesh is not enough of a phishing detector on its own. The part that is working is the verification. CT monitoring has found 80 out of 83 confirmed hosts of protected brands whose own host name was in a certificate. Most of what it is flagging at that level is not confirmed to be phishing. The report is for a security team to investigate and not for blocking.
 
 ## How the network works
 
