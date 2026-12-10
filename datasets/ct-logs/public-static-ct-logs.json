@@ -19,5 +19,26 @@
     "monitoring_url": "https://storage.googleapis.com/parcelyard2027h1.prod.certificate.transparency.goog/",
     "origin": "parcelyard2027h1.prod.certificate.transparency.goog",
     "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEX7i7gYwmBxpiLXAlM/VLk4BFzspJRmZA86iReO7NVRlwGL1KWb/Dv5DRXJNBZd+9uREkNUTee5yBy2dRdRGa0w=="
+  },
+  {
+    "log_id": "letsencrypt-willow-2027h2",
+    "description": "Let's Encrypt Willow 2027h2 (static CT API). Listed in Google's CT log list v3 on 2026-12-10 (log list v99.6); key and origin from that list. Takes certificates that expire from 2027-06-17 until before 2027-12-15.",
+    "monitoring_url": "https://mon.willow.ct.letsencrypt.org/2027h2/",
+    "origin": "log.willow.ct.letsencrypt.org/2027h2",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYbMDg0qQEEYjsTttdDlouTKhg3fRiMJYNE+Epr/2bXyeQdQOHKQNKv5sbIKxjtE/5Vqo9YjQbnaOeH4Wm4PhdQ=="
+  },
+  {
+    "log_id": "letsencrypt-sycamore-2027h2",
+    "description": "Let's Encrypt Sycamore 2027h2 (static CT API). Listed in Google's CT log list v3 on 2026-12-10 (log list v99.6); key and origin from that list. Takes certificates that expire from 2027-06-18 until before 2027-12-16.",
+    "monitoring_url": "https://mon.sycamore.ct.letsencrypt.org/2027h2/",
+    "origin": "log.sycamore.ct.letsencrypt.org/2027h2",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEK+2zy2UWRMIyC2jU46+rj8UsyMjLsQIr1Y/6ClbdpWGthUb8y3Maf4zfAZTWW+AH9wAWPLRL5vmtz7Zkh2f2nA=="
+  },
+  {
+    "log_id": "google-parcelyard-2027h2",
+    "description": "Google ParcelYard 2027h2 (static CT API). Listed in Google's CT log list v3 on 2026-12-10 (log list v99.6); key and origin from that list. Takes certificates that expire from 2027-07-01 until before 2028-01-01.",
+    "monitoring_url": "https://storage.googleapis.com/parcelyard2027h2.prod.certificate.transparency.goog/",
+    "origin": "parcelyard2027h2.prod.certificate.transparency.goog",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+CTFsoroxXi53eLT+x2T4gsMKOcqzYEhqSLjyF6uVfdgF8yBeyA2cDWsu6nmhKGhqyoohwLh3PPgXdltfPP3BA=="
   }
 ]

@@ -85,8 +85,8 @@ pub struct BrandWatchArgs {
     /// An extra brand token: at least 3 characters of `a-z` and `0-9`. Repeat for several.
     #[arg(long = "brand-token")]
     pub tokens: Vec<String>,
-    /// CT log list, in the format of `datasets/ct-logs/*.json`. Default: the three public
-    /// static logs the CT evaluation followed.
+    /// CT log list, in the format of `datasets/ct-logs/*.json`. Default: the 2027h1 and 2027h2
+    /// shards of Let's Encrypt Willow and Sycamore and Google ParcelYard (static CT API).
     #[arg(long)]
     pub logs: Option<PathBuf>,
     /// Follow only this log id from the list. Repeat for several.
@@ -1382,7 +1382,16 @@ mod tests {
     #[test]
     fn log_selection_refuses_duplicates_and_unknown_ids() {
         let all = select_logs(None, &[]).unwrap();
-        assert_eq!(all.len(), 3);
+        let ids: BTreeSet<&str> = all.iter().map(|l| l.log_id.as_str()).collect();
+        let expected: BTreeSet<String> = [
+            "letsencrypt-willow",
+            "letsencrypt-sycamore",
+            "google-parcelyard",
+        ]
+        .iter()
+        .flat_map(|log| ["2027h1", "2027h2"].map(|half| format!("{log}-{half}")))
+        .collect();
+        assert_eq!(ids, expected.iter().map(String::as_str).collect());
         for l in &all {
             l.validate().unwrap();
         }

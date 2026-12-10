@@ -8,7 +8,7 @@ cybermesh brand-watch --domain example.com --domain example.co.uk --brand-token 
   --webhook https://hooks.example.net/ct --out /var/lib/brand-watch
 ```
 
-A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the end of each default log and gave three alerts. The first name contains the brand in a longer name. The other two contain `paypay`, one letter away from `paypal`. PayPay is a real payments brand so these two are false alarms of the kind counted at the CT evaluation's signal level.
+A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the end of each of the three 2027h1 logs (the default logs then) and gave three alerts. The first name contains the brand in a longer name. The other two contain `paypay`, one letter away from `paypal`. PayPay is a real payments brand so these two are false alarms of the kind counted at the CT evaluation's signal level.
 
 ```
 2026-12-09 23:39:20Z LOOKALIKE expresspaypalo.com www.expresspaypalo.com (issuer YE2, logged as certificate in letsencrypt-sycamore-2027h1)
@@ -45,12 +45,14 @@ All checkpoints need to be signed with the log's pinned key and need to be recen
 
 ## Cost
 
-The three default logs are growing at about 800 entries a second. Following these logs downloads about 645 bytes per entry using gzip. This adds up to about 45 GB a day. The scan needs about 0.03 of one CPU core ([ct-evaluation.md](ct-evaluation.md) §8.2, [ct-monitoring.md](ct-monitoring.md) §4). This would work better for a small server rather than a laptop on a home connection. The fewer logs are followed the less it will cost and cover. `--log` picks logs from the list.
+In the CT evaluation the three 2027h1 logs were growing at about 800 entries a second. Following these logs downloads about 645 bytes per entry using gzip. This adds up to about 45 GB a day. The scan needs about 0.03 of one CPU core ([ct-evaluation.md](ct-evaluation.md) §8.2, [ct-monitoring.md](ct-monitoring.md) §4).
+
+On 2026-12-10 the six default logs were growing at about 695 entries a second (measured over 4 minutes). About 630 of these entries went to the 2027h1 logs and about 62 went to the 2027h2 logs. A certificate will go to the one shard of a log that covers its date of expiry. So, the 2027h2 shards will not double the cost. New entries will move from the 2027h1 shards to the 2027h2 shards during 2027. This would work better for a small server rather than a laptop on a home connection. The fewer logs are followed the less it will cost and cover. `--log` picks logs from the list.
 
 ## Limits
 
-- **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three default logs before they were confirmed. A certificate that is only found in other logs is missed. Other logs can be added through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/), which also lists 17 classic RFC 6962 logs).
-- **The default list expires.** The default logs are the 2027h1 shards. These logs will accept certificates that expire in the first half of 2027. From about April 2027 a new 90-day certificate will expire in the second half of the year and go to a later shard. So it will be missed until a new log list is given.
+- **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three 2027h1 logs before they were confirmed. A certificate that is only found in other logs is missed. Other logs can be added through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/), which also lists 17 classic RFC 6962 logs).
+- **The default list expires.** The default logs are the 2027h1 and 2027h2 shards of Willow, Sycamore and ParcelYard. Each shard will only take certificates that expire in its half of the year. The last shards will take certificates that expire before 2027-12-15 for Willow, 2027-12-16 for Sycamore and 2028-01-01 for ParcelYard. A new 90-day certificate from around September 2027 will expire after these dates. It will go to a 2028 shard. It will be missed until a new log list is given.
 - **Names only.** Matching works on names only. Lookalikes using other words would be missed as well as names hidden behind a wildcard certificate.
 - **Common words.** Short tokens or ordinary words will give many alerts. This is because all names that have this word as a part will match. A warning is printed for tokens shorter than 5 characters.
 - **One party.** No second organisation is checking these alerts. The CyberMesh network would add that check.

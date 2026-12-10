@@ -339,7 +339,7 @@ So recall is limited by the lexical approach (most phishing names carry no brand
 ```bash
 cargo build --release -p cybermesh-cli
 # eval-data/ct-evidence: the evaluation evidence (see evaluation.md) plus
-# datasets/ct-logs/public-static-ct-logs.json as its ct-logs source, then:
+# the three 2027h1 logs of datasets/ct-logs/public-static-ct-logs.json as its ct-logs source, then:
 target/release/cybermesh evidence pin --dir eval-data/ct-evidence
 scripts/ct-eval.sh start      # status | stop | history (after the run)
 scripts/ct-eval.sh history    # OpenPhish snapshots from its git history
