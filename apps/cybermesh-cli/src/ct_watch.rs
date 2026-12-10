@@ -133,9 +133,10 @@ pub struct EventRecord {
     pub detail: String,
 }
 
+/// An accepted checkpoint, as saved in state files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Head {
+pub struct Head {
     origin: String,
     size: u64,
     root: String,
@@ -143,7 +144,7 @@ struct Head {
 }
 
 impl Head {
-    fn of(cp: &Checkpoint) -> Self {
+    pub fn of(cp: &Checkpoint) -> Self {
         Self {
             origin: cp.origin.clone(),
             size: cp.size,
@@ -152,7 +153,7 @@ impl Head {
         }
     }
 
-    fn checkpoint(&self) -> Result<Checkpoint> {
+    pub fn checkpoint(&self) -> Result<Checkpoint> {
         let mut root = [0u8; 32];
         hex::decode_to_slice(&self.root, &mut root).context("state: bad root")?;
         Ok(Checkpoint {
@@ -174,7 +175,7 @@ struct WatchState {
     head: Option<Head>,
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -250,6 +251,108 @@ impl Outputs {
             polls: Jsonl::open(&dir.join("polls.jsonl"))?,
             events: Jsonl::open(&dir.join("events.jsonl"))?,
         })
+    }
+}
+
+/// Why a poll stopped before scanning everything it could. Network and log failures are
+/// recorded as events, never returned as errors: the next poll tries again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub kind: &'static str,
+    pub detail: String,
+}
+
+/// Fetches the log's checkpoint and accepts it only if the pinned key signed it and it is
+/// fresh enough for the log's API.
+pub fn fetch_checkpoint(src: &dyn TileSource, info: &CtLogInfo) -> Result<Checkpoint, Refusal> {
+    fetch_verified_checkpoint(src, info)
+        .and_then(|cp| {
+            check_fresh(&cp, now_ms() / 1000, max_checkpoint_age_secs(info)).map(|()| cp)
+        })
+        .map_err(|e| Refusal {
+            kind: "checkpoint_refused",
+            detail: e.to_string(),
+        })
+}
+
+/// Requires the authenticator's checkpoint to be no smaller than `older` and to extend it
+/// by a consistency proof, so a log that rewrites its history is refused.
+pub fn check_extends(
+    auth: &dyn cybermesh_ct::LogAuthenticator,
+    older: &Checkpoint,
+) -> Result<(), Refusal> {
+    let size = auth.checkpoint().size;
+    if size < older.size {
+        return Err(Refusal {
+            kind: "stale_checkpoint",
+            detail: format!("size {size} < accepted {}", older.size),
+        });
+    }
+    auth.prove_extends(older).map_err(|e| Refusal {
+        kind: if matches!(e, CtError::Unauthenticated(_)) {
+            "inconsistent_checkpoint"
+        } else {
+            "consistency_unavailable"
+        },
+        detail: format!("size {size} vs {}: {e}", older.size),
+    })
+}
+
+/// The entries of full tile `n`, fetched through the authenticator's source and proven
+/// against its signed checkpoint. A tile that cannot be proven is never returned.
+pub fn proven_entries(
+    auth: &dyn cybermesh_ct::LogAuthenticator,
+    n: u64,
+) -> Result<Vec<cybermesh_ct::Entry>, Refusal> {
+    let entries = match auth.source().entries(n) {
+        Ok((e, _)) => e,
+        Err(e @ (CtError::Malformed(_) | CtError::TooLarge)) => {
+            return Err(Refusal {
+                kind: "tile_unparsed",
+                detail: format!("data tile {n}: {e}"),
+            });
+        }
+        Err(e) => {
+            return Err(Refusal {
+                kind: "fetch_error",
+                detail: format!("data tile {n}: {e}"),
+            });
+        }
+    };
+    match auth.tile_root(n) {
+        Ok(proven) if proven == tile_root(&entries) => Ok(entries),
+        Ok(_) => Err(Refusal {
+            kind: "tile_root_mismatch",
+            detail: format!("data tile {n} does not match the signed tree"),
+        }),
+        Err(e) => Err(Refusal {
+            kind: "tile_unproven",
+            detail: format!("data tile {n}: {e}"),
+        }),
+    }
+}
+
+/// Sets `stop` on Ctrl-C or SIGTERM, when a Tokio runtime is running.
+pub fn stop_on_signal(stop: &Arc<AtomicBool>) {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        let s = stop.clone();
+        h.spawn(async move {
+            #[cfg(unix)]
+            {
+                let Ok(mut term) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+            s.store(true, Ordering::Relaxed);
+        });
     }
 }
 
@@ -446,36 +549,21 @@ impl<'a> Watcher<'a> {
             t_ms: now_ms(),
             ..PollRecord::default()
         };
-        let cp = match fetch_verified_checkpoint(&src, &self.info).and_then(|cp| {
-            check_fresh(&cp, now_ms() / 1000, max_checkpoint_age_secs(&self.info)).map(|()| cp)
-        }) {
+        let cp = match fetch_checkpoint(&src, &self.info) {
             Ok(cp) => cp,
-            Err(e) => {
-                self.event("checkpoint_refused", e.to_string())?;
+            Err(r) => {
+                self.event(r.kind, r.detail)?;
                 return Ok(PollOutcome::default());
             }
         };
         rec.checkpoint_size = cp.size;
         rec.checkpoint_signed_ms = cp.signed_at_ms;
         let auth = cybermesh_ct::authenticator(&src, cp.clone());
-        if let Some(head) = self.state.as_ref().and_then(|s| s.head.as_ref()) {
-            let older = head.checkpoint()?;
-            if cp.size < older.size {
-                self.event(
-                    "stale_checkpoint",
-                    format!("size {} < accepted {}", cp.size, older.size),
-                )?;
-                return Ok(PollOutcome::default());
-            }
-            if let Err(e) = auth.prove_extends(&older) {
-                let kind = if matches!(e, CtError::Unauthenticated(_)) {
-                    "inconsistent_checkpoint"
-                } else {
-                    "consistency_unavailable"
-                };
-                self.event(kind, format!("size {} vs {}: {e}", cp.size, older.size))?;
-                return Ok(PollOutcome::default());
-            }
+        if let Some(head) = self.state.as_ref().and_then(|s| s.head.as_ref())
+            && let Err(r) = check_extends(&*auth, &head.checkpoint()?)
+        {
+            self.event(r.kind, r.detail)?;
+            return Ok(PollOutcome::default());
         }
         let st = self.state.get_or_insert_with(|| WatchState {
             log_id: self.info.log_id.clone(),
@@ -493,31 +581,13 @@ impl<'a> Watcher<'a> {
             .min(self.end_tile.unwrap_or(u64::MAX));
         while self.next < end && !stop.load(Ordering::Relaxed) {
             let n = self.next;
-            let entries = match src.entries(n) {
-                Ok((e, _)) => e,
-                Err(e @ (CtError::Malformed(_) | CtError::TooLarge)) => {
-                    self.event("tile_unparsed", format!("data tile {n}: {e}"))?;
-                    break;
-                }
-                Err(e) => {
-                    self.event("fetch_error", format!("data tile {n}: {e}"))?;
+            let entries = match proven_entries(&*auth, n) {
+                Ok(e) => e,
+                Err(r) => {
+                    self.event(r.kind, r.detail)?;
                     break;
                 }
             };
-            match auth.tile_root(n) {
-                Ok(proven) if proven == tile_root(&entries) => {}
-                Ok(_) => {
-                    self.event(
-                        "tile_root_mismatch",
-                        format!("data tile {n} does not match the signed tree"),
-                    )?;
-                    break;
-                }
-                Err(e) => {
-                    self.event("tile_unproven", format!("data tile {n}: {e}"))?;
-                    break;
-                }
-            }
             self.scan(n, &entries, &mut rec)?;
             rec.tiles += 1;
             self.next = n + 1;
@@ -730,26 +800,7 @@ pub fn run(a: &WatchArgs) -> Result<()> {
         segment_tiles: SEGMENT_TILES,
     })?;
     let stop = Arc::new(AtomicBool::new(false));
-    if let Ok(h) = tokio::runtime::Handle::try_current() {
-        let s = stop.clone();
-        h.spawn(async move {
-            #[cfg(unix)]
-            {
-                let Ok(mut term) =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                else {
-                    return;
-                };
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-            s.store(true, Ordering::Relaxed);
-        });
-    }
+    stop_on_signal(&stop);
     let sources: Vec<Box<dyn TileSource>> = infos
         .iter()
         .map(|i| cybermesh_ct::http::open_log(i, Duration::from_secs(30)))

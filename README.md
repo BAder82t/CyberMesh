@@ -35,6 +35,16 @@ Each finding will have its points and reason. A result can be checked manually. 
 
 Requirements: Rust 1.98.1 (pinned via `rust-toolchain.toml`), Python 3 (helper scripts), and optionally Docker and Node 22 (browser extension). Prebuilt binaries for Linux (x86-64, arm64) and macOS (arm64) are on the [releases page](https://github.com/BAder82t/CyberMesh/releases), with checksums and signed build provenance ([docs/build-integrity.md](docs/build-integrity.md)).
 
+### Certificate alerts for one domain
+
+The brand-watch command follows public CT logs and prints all new certificates for the given domains. It also prints certificates for lookalikes of these domains. It verifies every log checkpoint and tile. It does not need any keys or network membership.
+
+```bash
+cargo run --release -p cybermesh-cli -- brand-watch --domain example.com
+```
+
+What it reports, what it costs (about 45 GB of downloads a day for the three default logs) and what it misses: [docs/brand-watch.md](docs/brand-watch.md).
+
 ### The whole network on one machine
 
 The full demonstration runs five organisations as separate processes on 127.0.0.1. One of the six workers is compromised and signs forged verdicts. The verifier recomputes the task and records the fault with proof, then quarantines the worker.
