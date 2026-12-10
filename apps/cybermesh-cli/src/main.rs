@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod anchor_cmd;
+mod brand_watch;
 mod ct_cmd;
 mod ct_evaluate;
 mod ct_gaps;
@@ -111,6 +112,9 @@ enum Cmd {
     /// Transparency log and optional anchoring.
     #[command(subcommand)]
     Anchor(anchor_cmd::AnchorCmd),
+    /// Watch public CT logs for certificates for your own domains and lookalikes of them.
+    /// Needs no keys, evidence bundle or network membership.
+    BrandWatch(brand_watch::BrandWatchArgs),
     /// Certificate Transparency monitoring.
     #[command(subcommand)]
     Ct(ct_cmd::CtCmd),
@@ -322,6 +326,7 @@ async fn main() -> Result<()> {
         Cmd::Release(c) => release_cmd::run(c),
         Cmd::Appeal(c) => release_cmd::appeal(c),
         Cmd::Anchor(c) => anchor_cmd::run(c),
+        Cmd::BrandWatch(a) => brand_watch::run(&a),
         Cmd::Ct(c) => ct_cmd::run(c),
         Cmd::Serve { dir, addr, public } => serve::serve(&dir, &addr, public),
         Cmd::Demo(c) => demo::run(c),

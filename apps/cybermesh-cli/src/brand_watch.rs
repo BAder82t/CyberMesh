@@ -1,0 +1,1411 @@
+//! `cybermesh brand-watch`: certificate alerts for one organisation's own domains.
+//!
+//! It follows public CT logs and reports two kinds of certificate:
+//! - **own**: a certificate naming one of the watched domains or a subdomain of one. Expected
+//!   for certificates the organisation requested itself; unexpected ones may mean someone else
+//!   obtained a certificate for its names.
+//! - **lookalike**: a certificate with a name the engine flags as impersonating the brand
+//!   (the brand token outside the watched domains, a near-miss spelling, or a homograph): the
+//!   same brand signals `ct watch` records, the "signal" level of the CT evaluation. Names are
+//!   also checked with the hyphens inside their labels removed, which the engine alone does
+//!   not do: `acme-corp-login.com` for the token `acmecorp`, or `acme-corp.com` when
+//!   `acmecorp.com` is watched.
+//!
+//! Every checkpoint and tile is verified exactly as in `ct watch` (pinned log key, freshness,
+//! consistency with the last accepted checkpoint, tile roots proven against it). Nothing needs
+//! keys, an evidence bundle or a CyberMesh network; the brand is built from `--domain`.
+//!
+//! Output directory (`--out`):
+//! - `alerts.jsonl`: one line per alerted certificate.
+//! - `seen.jsonl`: one key per alerted certificate (a hash of the issuer's DER name and the
+//!   serial), so a certificate is reported once, although it appears as a precertificate and a
+//!   certificate, in several logs and again after a restart. Keys of expired certificates are
+//!   dropped when the file is next opened.
+//! - `state/<log>.json`: the next tile to scan and the last accepted checkpoint. It moves past
+//!   a tile only once the tile's alerts are on disk, so a crash can repeat an alert but never
+//!   lose one.
+//! - `events.jsonl`: refused checkpoints, unproven tiles, certificates that do not parse,
+//!   and webhook failures.
+//!
+//! Webhook delivery runs on its own thread from a bounded queue, so a slow or dead endpoint
+//! never holds up the scan. It is best effort: alerts still queued when the process stops, or
+//! dropped because the queue is full, are recorded as events, and `alerts.jsonl` is the record.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use clap::Args;
+use cybermesh_analysis::features::host_parts;
+use cybermesh_analysis::{Brand, CtLogInfo, Engine, EvidenceBundle, normalize_domain, scoring};
+use cybermesh_ct::names::certificate_summary;
+use cybermesh_ct::{CtError, EntryKind, TileSource, is_brand_signal};
+use cybermesh_protocol::FindingCode;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::ct_watch::{
+    EventRecord, Head, Jsonl, Refusal, check_extends, fetch_checkpoint, now_ms, proven_entries,
+    stop_on_signal,
+};
+use crate::util::{read_json, write, write_json};
+
+/// The public static CT logs the CT evaluation followed (keys and origins from Google's log
+/// list). Used when `--logs` is not given.
+const DEFAULT_LOGS: &str = include_str!("../../../datasets/ct-logs/public-static-ct-logs.json");
+
+/// Registrable domains under which every subdomain is a separately controlled site.
+const HOSTING_PLATFORMS: &str =
+    include_str!("../../../datasets/demo/evidence/hosting-platforms.txt");
+
+/// At most this many names of one certificate are copied into an alert.
+const MAX_ALERT_NAMES: usize = 50;
+
+/// Alerts waiting for the webhook. When it is full, further alerts are not posted.
+const WEBHOOK_QUEUE: usize = 1000;
+
+/// Brand tokens shorter than this tend to match ordinary words; a warning says so.
+const SHORT_TOKEN: usize = 5;
+
+/// A seen key is kept this long after its certificate expires (seconds).
+const SEEN_GRACE_SECS: i64 = 7 * 86_400;
+
+#[derive(Args, Debug, Clone)]
+pub struct BrandWatchArgs {
+    /// A registrable domain the organisation owns, e.g. `example.com`. Repeat for several.
+    /// The label before its public suffix (without hyphens) becomes a brand token.
+    #[arg(long = "domain", required = true)]
+    pub domains: Vec<String>,
+    /// An extra brand token: at least 3 characters of `a-z` and `0-9`. Repeat for several.
+    #[arg(long = "brand-token")]
+    pub tokens: Vec<String>,
+    /// CT log list, in the format of `datasets/ct-logs/*.json`. Default: the three public
+    /// static logs the CT evaluation followed.
+    #[arg(long)]
+    pub logs: Option<PathBuf>,
+    /// Follow only this log id from the list. Repeat for several.
+    #[arg(long = "log")]
+    pub log_ids: Vec<String>,
+    /// Output and state directory (created; an existing one is resumed).
+    #[arg(long, default_value = "brand-watch")]
+    pub out: PathBuf,
+    /// On a new run, start this many full tiles (256 certificates each) before each log's
+    /// current end, instead of at the end.
+    #[arg(long, default_value_t = 0)]
+    pub backfill_tiles: u64,
+    /// Do not report certificates for the watched domains themselves.
+    #[arg(long)]
+    pub no_own: bool,
+    /// POST each alert as JSON to this URL (https, or plain http to a loopback host).
+    #[arg(long)]
+    pub webhook: Option<String>,
+    #[arg(long, default_value_t = 30)]
+    pub poll_secs: u64,
+    #[arg(long, default_value_t = 64)]
+    pub max_tiles_per_poll: u64,
+    /// Stop after this many seconds. Default: run until stopped.
+    #[arg(long)]
+    pub duration_secs: Option<u64>,
+}
+
+/// The watched organisation: its brand (tokens and legitimate domains) and owned domains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watched {
+    pub brand: Brand,
+    pub owned: BTreeSet<String>,
+}
+
+/// A brand token from a registrable label: hyphens removed, then 3+ chars of `[a-z0-9]`.
+/// Internationalised (`xn--`) labels give none: the engine compares those by their decoded
+/// form, so an ASCII-encoded token would never match.
+fn token_of(label: &str) -> Option<String> {
+    if label.starts_with("xn--") {
+        return None;
+    }
+    let t: String = label.chars().filter(|c| *c != '-').collect();
+    (t.len() >= 3
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+    .then_some(t)
+}
+
+/// `name` with the hyphens inside its labels removed (internationalised labels kept), or
+/// `None` if that changes nothing or does not give a valid name.
+fn dehyphenated(name: &str) -> Option<String> {
+    if !name.contains('-') {
+        return None;
+    }
+    let v = name
+        .split('.')
+        .map(|l| {
+            if l.starts_with("xn--") {
+                l.to_owned()
+            } else {
+                l.replace('-', "")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+    (v != name).then(|| normalize_domain(&v).ok()).flatten()
+}
+
+impl Watched {
+    pub fn new(domains: &[String], extra_tokens: &[String]) -> Result<Self> {
+        let mut owned = BTreeSet::new();
+        let mut tokens = BTreeSet::new();
+        for d in domains {
+            let n = normalize_domain(d).map_err(|e| anyhow::anyhow!("--domain {d}: {e}"))?;
+            let Some(p) = host_parts(&n) else {
+                bail!("--domain {d}: not under a public suffix");
+            };
+            if p.registrable != p.host {
+                bail!(
+                    "--domain {d}: give the registrable domain ({}); its subdomains are covered",
+                    p.registrable
+                );
+            }
+            if let Some(t) = token_of(p.registrable_label) {
+                tokens.insert(t);
+            }
+            owned.insert(p.registrable.to_owned());
+        }
+        for t in extra_tokens {
+            let t = t.trim().to_ascii_lowercase();
+            if token_of(&t).as_deref() != Some(t.as_str()) {
+                bail!("--brand-token {t}: need at least 3 characters of a-z and 0-9");
+            }
+            tokens.insert(t);
+        }
+        if tokens.is_empty() {
+            bail!(
+                "no brand token: the domains' names are shorter than 3 characters or not plain \
+                 ASCII; give one with --brand-token"
+            );
+        }
+        let name = owned.iter().next().cloned().unwrap_or_default();
+        Ok(Self {
+            brand: Brand {
+                name,
+                tokens: tokens.into_iter().collect(),
+                legitimate: owned.iter().cloned().collect(),
+            },
+            owned,
+        })
+    }
+
+    /// An engine that knows only this brand, plus the hosting-platform list.
+    pub fn engine(&self) -> Engine {
+        let hosting_platforms = HOSTING_PLATFORMS
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| normalize_domain(l).ok())
+            .collect();
+        Engine::new(EvidenceBundle {
+            brands: vec![self.brand.clone()],
+            hosting_platforms,
+            ..EvidenceBundle::default()
+        })
+    }
+
+    fn is_owned(&self, name: &str) -> bool {
+        host_parts(name).is_some_and(|p| self.owned.contains(p.registrable))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    /// Only names under the watched domains.
+    Own,
+    /// At least one name that impersonates the brand.
+    Lookalike,
+}
+
+/// One alerted certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alert {
+    pub kind: AlertKind,
+    /// One-line summary, as printed.
+    pub text: String,
+    pub lookalike_names: Vec<String>,
+    pub own_names: Vec<String>,
+    /// Every name on the certificate, at most [`MAX_ALERT_NAMES`].
+    pub names: Vec<String>,
+    pub names_total: usize,
+    pub issuer: String,
+    pub serial: String,
+    /// Identifies the certificate, whichever entry it came from: SHA-256 of the issuer's DER
+    /// name and the serial. A precertificate carries the final certificate's issuer and serial
+    /// (RFC 6962 section 3.2).
+    pub cert_key: String,
+    /// Validity, in seconds since the Unix epoch.
+    pub not_before: i64,
+    pub not_after: i64,
+    pub log: String,
+    pub index: u64,
+    pub precert: bool,
+    /// The log's timestamp for the entry (ms): when the certificate was logged.
+    pub logged_ms: u64,
+    /// When this process found it (ms).
+    pub seen_ms: u64,
+    /// Highest engine risk score among the lookalike names (basis points).
+    pub risk_score_bp: u16,
+    pub codes: Vec<FindingCode>,
+}
+
+/// Formats milliseconds since the epoch as `YYYY-MM-DD HH:MM:SSZ` (UTC).
+fn fmt_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    // Civil date from days since 1970-01-01 (H. Hinnant, "chrono-Compatible Low-Level Date
+    // Algorithms").
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// The common name of an issuer DN (`C=US, O=Let's Encrypt, CN=R11` gives `R11`), or the DN.
+fn issuer_short(dn: &str) -> &str {
+    dn.split(", ")
+        .find_map(|p| p.strip_prefix("CN="))
+        .unwrap_or(dn)
+}
+
+/// The engine's brand signal for `name`: its risk score and finding codes.
+fn brand_signal(engine: &Engine, name: &str) -> Option<(u16, Vec<FindingCode>)> {
+    let a = engine.assess(name).ok()?;
+    a.findings
+        .iter()
+        .any(|f| is_brand_signal(f.code))
+        .then(|| (a.risk_score_bp, a.findings.iter().map(|f| f.code).collect()))
+}
+
+/// Whether a name outside the watched domains impersonates the brand: the engine's brand
+/// signal for the name, or for the name with its hyphens removed. A name that becomes a
+/// watched name once its hyphens are removed (`acme-corp.com` for `acmecorp.com`) counts as a
+/// near-miss spelling.
+fn lookalike(engine: &Engine, watched: &Watched, name: &str) -> Option<(u16, Vec<FindingCode>)> {
+    if let Some(s) = brand_signal(engine, name) {
+        return Some(s);
+    }
+    let v = dehyphenated(name)?;
+    if watched.is_owned(&v) {
+        let bp = u16::try_from(scoring::BRAND_LOOKALIKE).unwrap_or(u16::MAX);
+        return Some((bp, vec![FindingCode::BrandLookalike]));
+    }
+    brand_signal(engine, &v)
+}
+
+/// Checks a certificate against the watched brand: `Ok(None)` if it names nothing of
+/// interest, an error if it does not parse.
+pub fn classify(
+    engine: &Engine,
+    watched: &Watched,
+    report_own: bool,
+    log: &str,
+    e: &cybermesh_ct::Entry,
+) -> Result<Option<Alert>, CtError> {
+    let s = certificate_summary(e)?;
+    let names: BTreeSet<String> = s
+        .names
+        .iter()
+        .filter_map(|(n, _)| normalize_domain(n).ok())
+        .collect();
+    let mut own = Vec::new();
+    let mut looks = Vec::new();
+    let mut risk = 0u16;
+    let mut codes = BTreeSet::new();
+    for n in &names {
+        if watched.is_owned(n) {
+            own.push(n.clone());
+        } else if let Some((bp, c)) = lookalike(engine, watched, n) {
+            looks.push(n.clone());
+            risk = risk.max(bp);
+            codes.extend(c);
+        }
+    }
+    let kind = if !looks.is_empty() {
+        AlertKind::Lookalike
+    } else if report_own && !own.is_empty() {
+        AlertKind::Own
+    } else {
+        return Ok(None);
+    };
+    let shown = match kind {
+        AlertKind::Lookalike => &looks,
+        AlertKind::Own => &own,
+    };
+    let more = names.len() - shown.len();
+    let text = format!(
+        "{} {} {}{} (issuer {}, logged {} in {log})",
+        fmt_utc(e.timestamp),
+        match kind {
+            AlertKind::Lookalike => "LOOKALIKE",
+            AlertKind::Own => "OWN",
+        },
+        shown.join(" "),
+        if more > 0 {
+            format!(" +{more} other names")
+        } else {
+            String::new()
+        },
+        issuer_short(&s.issuer),
+        if e.kind == EntryKind::Precert {
+            "as precertificate"
+        } else {
+            "as certificate"
+        },
+    );
+    let mut h = Sha256::new();
+    h.update(&s.issuer_der);
+    h.update(s.serial_hex.as_bytes());
+    Ok(Some(Alert {
+        kind,
+        text,
+        lookalike_names: looks,
+        own_names: own,
+        names_total: names.len(),
+        names: names.into_iter().take(MAX_ALERT_NAMES).collect(),
+        issuer: s.issuer,
+        serial: s.serial_hex,
+        cert_key: hex::encode(h.finalize()),
+        not_before: s.not_before,
+        not_after: s.not_after,
+        log: log.to_owned(),
+        index: e.index,
+        precert: e.kind == EntryKind::Precert,
+        logged_ms: e.timestamp,
+        seen_ms: now_ms(),
+        risk_score_bp: risk,
+        codes: codes.into_iter().collect(),
+    }))
+}
+
+/// Posts alerts to a webhook.
+#[derive(Debug)]
+pub struct Webhook {
+    url: String,
+    agent: ureq::Agent,
+}
+
+impl Webhook {
+    /// Accepts `https://` URLs, and plain `http://` only to a loopback address or
+    /// `localhost`. No user name or password in the URL.
+    pub fn new(s: &str) -> Result<Self> {
+        if s.bytes().any(|b| !b.is_ascii_graphic()) {
+            bail!("--webhook: malformed URL");
+        }
+        let u = url::Url::parse(s).map_err(|_| anyhow::anyhow!("--webhook: malformed URL"))?;
+        if !u.username().is_empty() || u.password().is_some() {
+            bail!("--webhook: a user name or password in the URL is not allowed");
+        }
+        match (u.scheme(), u.host()) {
+            ("https", Some(_)) => {}
+            ("http", Some(url::Host::Ipv4(ip))) if ip.is_loopback() => {}
+            ("http", Some(url::Host::Ipv6(ip))) if ip.is_loopback() => {}
+            ("http", Some(url::Host::Domain("localhost"))) => {}
+            ("http", _) => {
+                bail!("--webhook: plain http is only allowed to a loopback host; use https")
+            }
+            _ => bail!("--webhook must be an https URL"),
+        }
+        Ok(Self {
+            url: u.to_string(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(10))
+                .redirects(0)
+                .user_agent("cybermesh-brand-watch (+https://github.com/BAder82t/CyberMesh)")
+                .build(),
+        })
+    }
+
+    /// One delivery attempt; only a 2xx answer counts. The error never contains the URL,
+    /// whose path often holds the webhook's secret.
+    pub fn post_once(&self, body: &str) -> Result<(), String> {
+        match self
+            .agent
+            .post(&self.url)
+            .set("Content-Type", "application/json")
+            .send_string(body)
+        {
+            Ok(r) if (200..300).contains(&r.status()) => Ok(()),
+            Ok(r) => Err(format!("HTTP {}", r.status())),
+            Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+            Err(ureq::Error::Transport(t)) => Err(t.kind().to_string()),
+        }
+    }
+}
+
+/// Sleeps up to `d`, returning early (with `false`) once `stop` is set.
+fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < d {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+/// Delivers queued alerts until `stop` is set: three attempts each, one and two seconds
+/// apart. Alerts still queued at the stop are recorded as one event.
+fn deliver(hook: &Webhook, rx: &Receiver<Alert>, ctx: &Ctx, stop: &AtomicBool) -> Result<()> {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let left = rx.try_iter().count();
+            if left > 0 {
+                ctx.event(
+                    "webhook",
+                    "webhook_not_sent",
+                    format!("{left} queued alerts not posted at shutdown"),
+                )?;
+            }
+            return Ok(());
+        }
+        let alert = match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(a) => a,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        let body = serde_json::to_string(&alert)?;
+        let mut result = hook.post_once(&body);
+        for attempt in 1..3u64 {
+            if result.is_ok() || !sleep_unless_stopped(Duration::from_secs(attempt), stop) {
+                break;
+            }
+            result = hook.post_once(&body);
+        }
+        if let Err(e) = result {
+            ctx.event(
+                &alert.log,
+                "webhook_failed",
+                format!("certificate {}: {e}", alert.serial),
+            )?;
+        }
+    }
+}
+
+/// `seen.jsonl`: one line per alerted certificate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeenLine {
+    key: String,
+    /// The certificate's `not_after` (seconds since the epoch).
+    expires: i64,
+}
+
+/// Reads `seen.jsonl`, keeping keys of certificates that have not expired (with a grace
+/// period). Lines torn by a crash do not parse and are skipped. If anything was dropped the
+/// file is rewritten with the rest, so it does not grow without bound.
+fn load_seen(path: &Path, now_secs: i64) -> Result<HashMap<String, i64>> {
+    let mut seen = HashMap::new();
+    if !path.exists() {
+        return Ok(seen);
+    }
+    let mut dropped = 0usize;
+    let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    for line in BufReader::new(f).lines() {
+        let line = line.with_context(|| format!("read {}", path.display()))?;
+        match serde_json::from_str::<SeenLine>(&line) {
+            Ok(l) if l.expires.saturating_add(SEEN_GRACE_SECS) >= now_secs => {
+                seen.insert(l.key, l.expires);
+            }
+            _ => dropped += 1,
+        }
+    }
+    if dropped > 0 {
+        let mut out = Vec::new();
+        for (key, expires) in &seen {
+            serde_json::to_writer(
+                &mut out,
+                &SeenLine {
+                    key: key.clone(),
+                    expires: *expires,
+                },
+            )?;
+            out.push(b'\n');
+        }
+        write(path, &out)?;
+    }
+    Ok(seen)
+}
+
+/// Everything the log threads share.
+pub struct Ctx {
+    pub engine: Engine,
+    pub watched: Watched,
+    pub report_own: bool,
+    /// Keys of alerted certificates. Held while an alert is written, so no thread treats a
+    /// certificate as alerted before its alert is on disk.
+    seen: Mutex<HashMap<String, i64>>,
+    seen_file: Jsonl,
+    alerts: Jsonl,
+    events: Jsonl,
+    outbox: Option<SyncSender<Alert>>,
+    quiet: bool,
+}
+
+impl Ctx {
+    pub fn open(dir: &Path, watched: Watched, report_own: bool) -> Result<Self> {
+        fs::create_dir_all(dir.join("state"))?;
+        let seen_path = dir.join("seen.jsonl");
+        let now_secs = i64::try_from(now_ms() / 1000).unwrap_or(i64::MAX);
+        let seen = load_seen(&seen_path, now_secs)?;
+        Ok(Self {
+            engine: watched.engine(),
+            watched,
+            report_own,
+            seen: Mutex::new(seen),
+            seen_file: Jsonl::open(&seen_path)?,
+            alerts: Jsonl::open(&dir.join("alerts.jsonl"))?,
+            events: Jsonl::open(&dir.join("events.jsonl"))?,
+            outbox: None,
+            quiet: false,
+        })
+    }
+
+    /// Queues every new alert for a webhook delivery thread reading `rx`.
+    fn with_webhook_queue(mut self) -> (Self, Receiver<Alert>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(WEBHOOK_QUEUE);
+        self.outbox = Some(tx);
+        (self, rx)
+    }
+
+    #[cfg(test)]
+    fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    fn event(&self, log: &str, kind: &str, detail: String) -> Result<()> {
+        if !self.quiet {
+            eprintln!("{log}: {kind}: {detail}");
+        }
+        self.events.write(&EventRecord {
+            log: log.to_owned(),
+            t_ms: now_ms(),
+            kind: kind.to_owned(),
+            detail,
+        })
+    }
+
+    /// Records, prints and queues an alert, unless this certificate was already alerted.
+    /// Returns whether it was new.
+    pub fn report(&self, alert: &Alert) -> Result<bool> {
+        {
+            let mut seen = self
+                .seen
+                .lock()
+                .map_err(|_| anyhow::anyhow!("seen set poisoned"))?;
+            if seen.contains_key(&alert.cert_key) {
+                return Ok(false);
+            }
+            // The alert reaches disk before the key: a crash in between repeats the alert on
+            // restart rather than losing it.
+            self.alerts.write(alert)?;
+            self.alerts.sync()?;
+            self.seen_file.write(&SeenLine {
+                key: alert.cert_key.clone(),
+                expires: alert.not_after,
+            })?;
+            self.seen_file.sync()?;
+            seen.insert(alert.cert_key.clone(), alert.not_after);
+        }
+        if !self.quiet {
+            println!("{}", alert.text);
+        }
+        if let Some(tx) = &self.outbox {
+            match tx.try_send(alert.clone()) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => self.event(
+                    &alert.log,
+                    "webhook_dropped",
+                    format!("certificate {}: webhook queue full", alert.serial),
+                )?,
+                Err(TrySendError::Disconnected(_)) => self.event(
+                    &alert.log,
+                    "webhook_dropped",
+                    format!("certificate {}: webhook delivery stopped", alert.serial),
+                )?,
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// `state/<log>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FollowState {
+    log_id: String,
+    /// Every tile below this one has been scanned and its alerts recorded.
+    next: u64,
+    head: Option<Head>,
+}
+
+/// What one poll did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PollOutcome {
+    pub tiles: u64,
+    pub caught_up: bool,
+}
+
+/// Follows one log for the brand.
+pub struct Follower<'a> {
+    info: CtLogInfo,
+    src: &'a dyn TileSource,
+    ctx: &'a Ctx,
+    state_path: PathBuf,
+    state: Option<FollowState>,
+    backfill_tiles: u64,
+    max_tiles_per_poll: u64,
+}
+
+impl<'a> Follower<'a> {
+    pub fn new(
+        info: CtLogInfo,
+        src: &'a dyn TileSource,
+        ctx: &'a Ctx,
+        dir: &Path,
+        backfill_tiles: u64,
+        max_tiles_per_poll: u64,
+    ) -> Result<Self> {
+        let state_path = dir.join("state").join(format!("{}.json", info.log_id));
+        let state = if state_path.exists() {
+            let s: FollowState = read_json(&state_path)?;
+            if s.log_id != info.log_id {
+                bail!("{}: state is for log {}", state_path.display(), s.log_id);
+            }
+            Some(s)
+        } else {
+            None
+        };
+        Ok(Self {
+            info,
+            src,
+            ctx,
+            state_path,
+            state,
+            backfill_tiles,
+            max_tiles_per_poll: max_tiles_per_poll.max(1),
+        })
+    }
+
+    #[cfg(test)]
+    fn next_tile(&self) -> Option<u64> {
+        self.state.as_ref().map(|s| s.next)
+    }
+
+    fn refused(&self, r: Refusal) -> Result<()> {
+        self.ctx.event(&self.info.log_id, r.kind, r.detail)
+    }
+
+    fn persist(&self) -> Result<()> {
+        if let Some(s) = &self.state {
+            write_json(&self.state_path, s)?;
+        }
+        Ok(())
+    }
+
+    /// One poll: accept a new checkpoint, then scan up to `max_tiles_per_poll` new full tiles.
+    /// Errors are local (disk) failures; network and log failures are events.
+    pub fn poll_once(&mut self, stop: &AtomicBool) -> Result<PollOutcome> {
+        let cp = match fetch_checkpoint(self.src, &self.info) {
+            Ok(cp) => cp,
+            Err(r) => {
+                self.refused(r)?;
+                return Ok(PollOutcome::default());
+            }
+        };
+        let auth = cybermesh_ct::authenticator(self.src, cp.clone());
+        if let Some(head) = self.state.as_ref().and_then(|s| s.head.as_ref())
+            && let Err(r) = check_extends(&*auth, &head.checkpoint()?)
+        {
+            self.refused(r)?;
+            return Ok(PollOutcome::default());
+        }
+        let full = cp.full_tiles();
+        let backfill = self.backfill_tiles;
+        let st = self.state.get_or_insert_with(|| FollowState {
+            log_id: self.info.log_id.clone(),
+            next: full.saturating_sub(backfill),
+            head: None,
+        });
+        st.head = Some(Head::of(&cp));
+        let mut next = st.next;
+        self.persist()?;
+        let end = full.min(next.saturating_add(self.max_tiles_per_poll));
+        let mut tiles = 0;
+        while next < end && !stop.load(Ordering::Relaxed) {
+            let entries = match proven_entries(&*auth, next) {
+                Ok(e) => e,
+                Err(r) => {
+                    self.refused(r)?;
+                    break;
+                }
+            };
+            let mut unparsed = 0usize;
+            for e in &entries {
+                match classify(
+                    &self.ctx.engine,
+                    &self.ctx.watched,
+                    self.ctx.report_own,
+                    &self.info.log_id,
+                    e,
+                ) {
+                    Ok(Some(a)) => {
+                        self.ctx.report(&a)?;
+                    }
+                    Ok(None) => {}
+                    Err(_) => unparsed += 1,
+                }
+            }
+            if unparsed > 0 {
+                self.ctx.event(
+                    &self.info.log_id,
+                    "certificates_unparsed",
+                    format!(
+                        "data tile {next}: {unparsed} of {} entries not checked",
+                        entries.len()
+                    ),
+                )?;
+            }
+            next += 1;
+            tiles += 1;
+            if let Some(s) = self.state.as_mut() {
+                s.next = next;
+            }
+            self.persist()?;
+        }
+        Ok(PollOutcome {
+            tiles,
+            caught_up: next >= full,
+        })
+    }
+
+    /// Polls until `stop` is set.
+    pub fn run(&mut self, stop: &AtomicBool, poll: Duration) -> Result<()> {
+        while !stop.load(Ordering::Relaxed) {
+            let t = Instant::now();
+            let o = self.poll_once(stop)?;
+            if o.caught_up || o.tiles == 0 {
+                while t.elapsed() < poll && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(200).min(poll));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The logs to follow: `--logs` or the built-in list, narrowed by `--log`.
+fn select_logs(list: Option<&Path>, ids: &[String]) -> Result<Vec<CtLogInfo>> {
+    let all: Vec<CtLogInfo> = match list {
+        Some(p) => read_json(p)?,
+        None => serde_json::from_str(DEFAULT_LOGS).context("built-in log list")?,
+    };
+    let mut seen = BTreeSet::new();
+    for l in &all {
+        l.validate().map_err(|e| anyhow::anyhow!("log list: {e}"))?;
+        if !seen.insert(l.log_id.as_str()) {
+            bail!("log list: log id {} appears twice", l.log_id);
+        }
+    }
+    if ids.is_empty() {
+        if all.is_empty() {
+            bail!("the log list is empty");
+        }
+        return Ok(all);
+    }
+    let mut out: Vec<CtLogInfo> = Vec::new();
+    for id in ids {
+        if out.iter().any(|l| &l.log_id == id) {
+            continue;
+        }
+        let l = all.iter().find(|l| &l.log_id == id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--log {id} is not in the log list (available: {})",
+                all.iter()
+                    .map(|l| l.log_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+        out.push(l.clone());
+    }
+    Ok(out)
+}
+
+pub fn run(a: &BrandWatchArgs) -> Result<()> {
+    let watched = Watched::new(&a.domains, &a.tokens)?;
+    let logs = select_logs(a.logs.as_deref(), &a.log_ids)?;
+    let webhook = a.webhook.as_deref().map(Webhook::new).transpose()?;
+    let ctx = Ctx::open(&a.out, watched, !a.no_own)?;
+    let (ctx, outbox) = if webhook.is_some() {
+        let (c, rx) = ctx.with_webhook_queue();
+        (c, Some(rx))
+    } else {
+        (ctx, None)
+    };
+    eprintln!(
+        "watching {} (brand tokens: {}) in {} CT logs: {}",
+        ctx.watched
+            .owned
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        ctx.watched.brand.tokens.join(", "),
+        logs.len(),
+        logs.iter()
+            .map(|l| l.log_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for t in &ctx.watched.brand.tokens {
+        if t.len() < SHORT_TOKEN {
+            eprintln!(
+                "warning: the brand token {t} is short: every name with {t} as a word part \
+                 will be reported"
+            );
+        }
+    }
+    eprintln!(
+        "alerts are printed here and written to {}; stop with Ctrl-C",
+        a.out.join("alerts.jsonl").display()
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_on_signal(&stop);
+    let sources: Vec<Box<dyn TileSource>> = logs
+        .iter()
+        .map(|i| cybermesh_ct::http::open_log(i, Duration::from_secs(30)))
+        .collect::<Result<_, _>>()?;
+    let poll = Duration::from_secs(a.poll_secs.max(1));
+    let t0 = Instant::now();
+    std::thread::scope(|scope| -> Result<()> {
+        let delivery = match (&webhook, outbox) {
+            (Some(hook), Some(rx)) => {
+                let (ctx, stop) = (&ctx, &stop);
+                Some(scope.spawn(move || deliver(hook, &rx, ctx, stop)))
+            }
+            _ => None,
+        };
+        let mut handles = Vec::new();
+        for (info, src) in logs.iter().zip(&sources) {
+            let (ctx, stop, out) = (&ctx, &stop, &a.out);
+            let info = info.clone();
+            let (backfill, max) = (a.backfill_tiles, a.max_tiles_per_poll);
+            handles.push(scope.spawn(move || -> Result<()> {
+                let id = info.log_id.clone();
+                let r = Follower::new(info, &**src, ctx, out, backfill, max)
+                    .and_then(|mut f| f.run(stop, poll));
+                if r.is_err() {
+                    // A local failure stops every log, so the run ends in a consistent state.
+                    stop.store(true, Ordering::Relaxed);
+                }
+                r.with_context(|| format!("log {id}"))
+            }));
+        }
+        while handles.iter().any(|h| !h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(500));
+            if a.duration_secs
+                .is_some_and(|d| t0.elapsed() >= Duration::from_secs(d))
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        // Every follower has stopped, so `stop` is set and delivery ends too.
+        stop.store(true, Ordering::Relaxed);
+        let mut first_err = None;
+        let joined = handles
+            .into_iter()
+            .map(|h| h.join())
+            .chain(delivery.map(|h| h.join().map(|r| r.context("webhook delivery"))));
+        for r in joined {
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    first_err.get_or_insert(e);
+                }
+                Err(_) => {
+                    first_err.get_or_insert(anyhow::anyhow!("a thread panicked"));
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use std::sync::RwLock;
+
+    use cybermesh_ct::mock::{MockEntry, MockLog};
+
+    use super::*;
+
+    /// A mock log that tests can grow or replace between polls.
+    struct Shared(Arc<RwLock<MockLog>>);
+
+    impl TileSource for Shared {
+        fn data_tile(&self, n: u64) -> Result<Vec<u8>, CtError> {
+            self.0.read().unwrap().data_tile(n)
+        }
+        fn hash_tile(&self, level: u8, n: u64, width: Option<u8>) -> Result<Vec<u8>, CtError> {
+            self.0.read().unwrap().hash_tile(level, n, width)
+        }
+        fn checkpoint(&self) -> Result<String, CtError> {
+            self.0.read().unwrap().checkpoint()
+        }
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    /// `tiles` full tiles of unrelated names, with `extra` placed at the given indexes.
+    fn entries(tiles: usize, offset: usize, extra: &[(usize, &str)]) -> Vec<MockEntry> {
+        let mut e: Vec<MockEntry> = (0..tiles * 256)
+            .map(|i| MockEntry {
+                names: vec![format!("host{}.filler-site.org", offset + i)],
+                precert: i % 3 == 0,
+            })
+            .collect();
+        for (i, name) in extra {
+            e[*i].names = vec![(*name).to_owned()];
+        }
+        e
+    }
+
+    fn acme() -> Watched {
+        Watched::new(&s(&["acmecorp.com"]), &[]).unwrap()
+    }
+
+    fn one(name: &str) -> cybermesh_ct::Entry {
+        let log = MockLog::build("mock.example/one", &entries(1, 0, &[(3, name)])).unwrap();
+        log.entries(0).unwrap().0.swap_remove(3)
+    }
+
+    fn alerts(dir: &Path) -> Vec<Alert> {
+        fs::read_to_string(dir.join("alerts.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn events(dir: &Path) -> Vec<EventRecord> {
+        fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_brand_comes_from_the_registrable_domains() {
+        let w = Watched::new(&s(&["Acme-Corp.co.uk", "acmecorp.com"]), &[]).unwrap();
+        assert_eq!(w.brand.tokens, s(&["acmecorp"]));
+        assert_eq!(w.brand.legitimate, s(&["acme-corp.co.uk", "acmecorp.com"]));
+        assert!(w.is_owned("vpn.acme-corp.co.uk"));
+        assert!(!w.is_owned("acme-corp.co.uk.evil.net"));
+
+        let e = Watched::new(&s(&["www.acmecorp.com"]), &[]).unwrap_err();
+        assert!(e.to_string().contains("(acmecorp.com)"), "{e}");
+        let e = Watched::new(&s(&["ab.com"]), &[]).unwrap_err();
+        assert!(e.to_string().contains("--brand-token"), "{e}");
+        let w = Watched::new(&s(&["ab.com"]), &s(&["abtrade"])).unwrap();
+        assert_eq!(w.brand.tokens, s(&["abtrade"]));
+        assert!(Watched::new(&s(&["ab.com"]), &s(&["ab"])).is_err());
+        assert!(Watched::new(&s(&["ab.com"]), &s(&["a-b-c"])).is_err());
+
+        // An internationalised name gives no usable token: one must be given.
+        let e = Watched::new(&s(&["bücher.de"]), &[]).unwrap_err();
+        assert!(e.to_string().contains("--brand-token"), "{e}");
+        let w = Watched::new(&s(&["bücher.de"]), &s(&["buecher"])).unwrap();
+        assert_eq!(w.owned, BTreeSet::from(["xn--bcher-kva.de".to_owned()]));
+    }
+
+    #[test]
+    fn reports_lookalikes_and_own_certificates_and_nothing_else() {
+        let log = MockLog::build(
+            "mock.example/brand",
+            &entries(
+                1,
+                0,
+                &[
+                    (3, "acmec0rp-login.com"),
+                    (4, "vpn.acmecorp.com"),
+                    (5, "acmecorp.example.net"),
+                    (6, "unrelated.example.org"),
+                ],
+            ),
+        )
+        .unwrap();
+        let (es, _) = log.entries(0).unwrap();
+        let w = acme();
+        let eng = w.engine();
+        let got: Vec<(u64, AlertKind, Vec<String>)> = es
+            .iter()
+            .filter_map(|e| classify(&eng, &w, true, "mock", e).unwrap())
+            .map(|a| {
+                let names = match a.kind {
+                    AlertKind::Lookalike => a.lookalike_names,
+                    AlertKind::Own => a.own_names,
+                };
+                (a.index, a.kind, names)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (3, AlertKind::Lookalike, s(&["acmec0rp-login.com"])),
+                (4, AlertKind::Own, s(&["vpn.acmecorp.com"])),
+                (5, AlertKind::Lookalike, s(&["acmecorp.example.net"])),
+            ]
+        );
+        // `--no-own` drops the certificate for the organisation's own name.
+        assert!(classify(&eng, &w, false, "mock", &es[4]).unwrap().is_none());
+        assert!(classify(&eng, &w, false, "mock", &es[3]).unwrap().is_some());
+
+        let a = classify(&eng, &w, true, "mock", &es[3]).unwrap().unwrap();
+        assert!(
+            a.text.contains("LOOKALIKE acmec0rp-login.com"),
+            "{}",
+            a.text
+        );
+        assert!(a.codes.contains(&FindingCode::BrandLookalike));
+        assert!(a.risk_score_bp > 0);
+        assert_eq!(a.logged_ms, es[3].timestamp);
+        assert_eq!(a.cert_key.len(), 64);
+    }
+
+    #[test]
+    fn hyphenated_spellings_are_caught() {
+        let w = acme();
+        let eng = w.engine();
+        let flagged = |name: &str| {
+            classify(&eng, &w, true, "mock", &one(name))
+                .unwrap()
+                .filter(|a| a.kind == AlertKind::Lookalike)
+                .map(|a| a.lookalike_names)
+        };
+        // The engine alone misses these: no hyphen-separated part equals the token.
+        assert!(brand_signal(&eng, "acme-corp-login.net").is_none());
+        assert_eq!(
+            flagged("acme-corp-login.net"),
+            Some(s(&["acme-corp-login.net"]))
+        );
+        assert_eq!(
+            flagged("acme-corp.evil.net"),
+            Some(s(&["acme-corp.evil.net"]))
+        );
+        // A hyphen inserted into the watched domain itself.
+        let a = classify(&eng, &w, true, "mock", &one("acme-corp.com"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.kind, AlertKind::Lookalike);
+        assert_eq!(a.codes, vec![FindingCode::BrandLookalike]);
+        assert_eq!(
+            flagged("shop.acme-corp.com"),
+            Some(s(&["shop.acme-corp.com"]))
+        );
+        // Unrelated hyphenated names stay quiet.
+        assert_eq!(flagged("my-favourite-shop.example.org"), None);
+
+        // A hyphenated brand: its token has no hyphen, its lookalikes often do.
+        let w = Watched::new(&s(&["acme-corp.co.uk"]), &[]).unwrap();
+        let eng = w.engine();
+        let a = classify(&eng, &w, true, "mock", &one("acme-corp-secure.com"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.kind, AlertKind::Lookalike);
+        assert_eq!(
+            classify(&eng, &w, true, "mock", &one("www.acme-corp.co.uk"))
+                .unwrap()
+                .unwrap()
+                .kind,
+            AlertKind::Own
+        );
+    }
+
+    #[test]
+    fn a_certificate_is_alerted_once() {
+        let e = one("acmec0rp.net");
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        let a = classify(&ctx.engine, &ctx.watched, true, "log-a", &e)
+            .unwrap()
+            .unwrap();
+        // The same certificate seen again, here as if from another log.
+        let mut b = a.clone();
+        b.log = "log-b".into();
+        assert!(ctx.report(&a).unwrap());
+        assert!(!ctx.report(&b).unwrap());
+        drop(ctx);
+        // Also after a restart.
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        assert!(!ctx.report(&a).unwrap());
+        assert_eq!(alerts(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn seen_keys_of_expired_certificates_are_dropped_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("seen.jsonl");
+        let now = 2_000_000_000i64;
+        let line = |k: &str, exp: i64| {
+            serde_json::to_string(&SeenLine {
+                key: k.into(),
+                expires: exp,
+            })
+            .unwrap()
+        };
+        fs::write(
+            &p,
+            format!(
+                "{}\n{}\n{}\n{{\"key\":\"torn",
+                line("live", now + 86_400),
+                line("in-grace", now - 86_400),
+                line("expired", now - SEEN_GRACE_SECS - 1),
+            ),
+        )
+        .unwrap();
+        let seen = load_seen(&p, now).unwrap();
+        let mut keys: Vec<&str> = seen.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["in-grace", "live"]);
+        // The file was compacted to what was kept.
+        let again = load_seen(&p, now).unwrap();
+        assert_eq!(again, seen);
+        assert_eq!(fs::read_to_string(&p).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn follows_growth_and_resumes_without_repeating_or_losing_an_alert() {
+        let log = Arc::new(RwLock::new(
+            MockLog::build(
+                "mock.example/grow",
+                &entries(2, 0, &[(10, "acmecorp-secure.com")]),
+            )
+            .unwrap(),
+        ));
+        let info = log.read().unwrap().log_info("mock", "http://127.0.0.1:1/");
+        let src = Shared(log.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        {
+            let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+            let mut f = Follower::new(info.clone(), &src, &ctx, dir.path(), 2, 256).unwrap();
+            let o = f.poll_once(&stop).unwrap();
+            assert_eq!(o.tiles, 2);
+            assert!(o.caught_up);
+        }
+        log.write()
+            .unwrap()
+            .extend(&entries(2, 512, &[(300, "acmecorp-login.net")]))
+            .unwrap();
+        {
+            // A restart: `--backfill-tiles` applies only to a new run.
+            let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+            let mut f = Follower::new(info, &src, &ctx, dir.path(), 100, 1).unwrap();
+            assert_eq!(f.next_tile(), Some(2));
+            while !f.poll_once(&stop).unwrap().caught_up {}
+            assert_eq!(f.next_tile(), Some(4));
+        }
+        let got: Vec<(u64, Vec<String>)> = alerts(dir.path())
+            .into_iter()
+            .map(|a| (a.index, a.lookalike_names))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (10, s(&["acmecorp-secure.com"])),
+                (812, s(&["acmecorp-login.net"]))
+            ]
+        );
+        assert!(events(dir.path()).is_empty(), "{:?}", events(dir.path()));
+    }
+
+    #[test]
+    fn a_new_run_starts_at_the_end_of_the_log_by_default() {
+        let log =
+            MockLog::build("mock.example/end", &entries(2, 0, &[(10, "acmec0rp.net")])).unwrap();
+        let info = log.log_info("mock", "http://127.0.0.1:1/");
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        let mut f = Follower::new(info, &log, &ctx, dir.path(), 0, 256).unwrap();
+        let o = f.poll_once(&AtomicBool::new(false)).unwrap();
+        assert_eq!(o.tiles, 0);
+        assert!(o.caught_up);
+        assert_eq!(f.next_tile(), Some(2));
+        assert!(alerts(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_rewritten_history_is_refused_and_never_scanned() {
+        let log = Arc::new(RwLock::new(
+            MockLog::build("mock.example/fork", &entries(1, 0, &[])).unwrap(),
+        ));
+        let info = log.read().unwrap().log_info("mock", "http://127.0.0.1:1/");
+        let src = Shared(log.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        let stop = AtomicBool::new(false);
+        let mut f = Follower::new(info, &src, &ctx, dir.path(), 1, 256).unwrap();
+        assert_eq!(f.poll_once(&stop).unwrap().tiles, 1);
+
+        // A different, larger tree under the same key (mock certificates differ per build).
+        *log.write().unwrap() = MockLog::build(
+            "mock.example/fork",
+            &entries(2, 0, &[(300, "acmecorp-verify.com")]),
+        )
+        .unwrap();
+        assert_eq!(f.poll_once(&stop).unwrap().tiles, 0);
+        assert_eq!(f.next_tile(), Some(1));
+        assert_eq!(events(dir.path())[0].kind, "inconsistent_checkpoint");
+        assert!(alerts(dir.path()).is_empty());
+    }
+
+    /// A loopback server answering each request with the next status in `statuses`, and
+    /// returning the bodies it received.
+    fn hook_server(statuses: Vec<u16>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for status in statuses {
+                let mut req = server.recv().unwrap();
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                assert_eq!(req.method().to_string(), "POST");
+                bodies.push(body);
+                req.respond(tiny_http::Response::empty(status)).unwrap();
+            }
+            bodies
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn the_webhook_receives_the_alert_off_the_scan_thread() {
+        // The first attempt is refused, the retry succeeds.
+        let (port, server) = hook_server(vec![503, 200]);
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Webhook::new(&format!("http://127.0.0.1:{port}/secret-token")).unwrap();
+        let (ctx, rx) = Ctx::open(dir.path(), acme(), true)
+            .unwrap()
+            .quiet()
+            .with_webhook_queue();
+        let a = classify(
+            &ctx.engine,
+            &ctx.watched,
+            true,
+            "mock",
+            &one("acmec0rp.net"),
+        )
+        .unwrap()
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (c, st) = (&ctx, &stop);
+            let d = scope.spawn(move || deliver(&hook, &rx, c, st));
+            assert!(ctx.report(&a).unwrap());
+            let bodies = server.join().unwrap();
+            assert_eq!(bodies.len(), 2);
+            let posted: Alert = serde_json::from_str(&bodies[1]).unwrap();
+            assert_eq!(posted, a);
+            stop.store(true, Ordering::Relaxed);
+            d.join().unwrap().unwrap();
+        });
+        assert!(events(dir.path()).is_empty(), "{:?}", events(dir.path()));
+    }
+
+    #[test]
+    fn webhook_failures_are_events_without_the_url() {
+        let (port, server) = hook_server(vec![500, 500, 302]);
+        let hook = Webhook::new(&format!("http://127.0.0.1:{port}/secret-token")).unwrap();
+        let body = "{}";
+        assert_eq!(hook.post_once(body).unwrap_err(), "HTTP 500");
+        assert_eq!(hook.post_once(body).unwrap_err(), "HTTP 500");
+        // A redirect is not a delivery.
+        assert_eq!(hook.post_once(body).unwrap_err(), "HTTP 302");
+        server.join().unwrap();
+        // Nothing listens any more: a transport error, also without the URL.
+        let e = hook.post_once(body).unwrap_err();
+        assert!(
+            !e.contains("secret-token") && !e.contains("127.0.0.1"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn webhook_urls_must_be_https_or_loopback() {
+        assert!(Webhook::new("https://hooks.example.com/x").is_ok());
+        assert!(Webhook::new("http://127.0.0.1:8080/x").is_ok());
+        assert!(Webhook::new("http://localhost/x").is_ok());
+        assert!(Webhook::new("http://[::1]:8080/x").is_ok());
+        assert!(Webhook::new("http://hooks.example.com/x").is_err());
+        assert!(Webhook::new("http://127.0.0.1.evil.net/x").is_err());
+        // User information would send the request elsewhere.
+        assert!(Webhook::new("http://localhost:@evil.example/x").is_err());
+        assert!(Webhook::new("http://127.0.0.1:80@evil.example/x").is_err());
+        assert!(Webhook::new("https://user:pass@hooks.example.com/x").is_err());
+        assert!(Webhook::new("ftp://example.com/").is_err());
+        assert!(Webhook::new("https://").is_err());
+        assert!(Webhook::new("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn log_selection_refuses_duplicates_and_unknown_ids() {
+        let all = select_logs(None, &[]).unwrap();
+        assert_eq!(all.len(), 3);
+        for l in &all {
+            l.validate().unwrap();
+        }
+        let id = all[0].log_id.clone();
+        let one = select_logs(None, &[id.clone(), id.clone()]).unwrap();
+        assert_eq!(one.len(), 1);
+        assert!(select_logs(None, &s(&["no-such-log"])).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("logs.json");
+        fs::write(&p, serde_json::to_vec(&[&all[0], &all[0]]).unwrap()).unwrap();
+        let e = select_logs(Some(&p), &[]).unwrap_err();
+        assert!(e.to_string().contains("appears twice"), "{e}");
+    }
+
+    #[test]
+    fn dates_are_formatted_in_utc() {
+        assert_eq!(fmt_utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(fmt_utc(951_782_400_000), "2000-02-29 00:00:00Z");
+        assert_eq!(fmt_utc(1_796_000_000_123), "2026-11-30 00:53:20Z");
+        // No overflow for any input.
+        assert!(fmt_utc(u64::MAX).ends_with('Z'));
+        assert_eq!(issuer_short("C=US, O=Let's Encrypt, CN=R11"), "R11");
+        assert_eq!(issuer_short("O=Example"), "O=Example");
+    }
+}

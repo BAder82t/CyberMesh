@@ -42,6 +42,10 @@ tiny_http.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Webhook delivery for `brand-watch` (already in the tree through cybermesh-ct).
+ureq.workspace = true
+# Parses `--webhook` URLs (already in the tree through ureq).
+url = "2.5"
 
 [dev-dependencies]
 # Test-only: deterministic test networks (not unified into the shipped binary).
