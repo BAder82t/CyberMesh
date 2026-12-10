@@ -46,8 +46,9 @@ supports more than one session at a time:
   lives. A second endpoint over any of them fails with `TransportError::PoolInUse { pool }` before
   anything is read or spent.
 * The claims travel with the endpoint through `Initiator`, `Responder` and `Session`, and through
-  `abandon` and `into_endpoint`, and are released when it is dropped on any path, a failed handshake
-  included.
+  `abandon` and `into_endpoint`, and are released when it is dropped on any path. A failed handshake
+  step hands the endpoint back in its `HandshakeError`, which holds the claims until it is dropped or
+  the endpoint is taken out of it.
 * The same rule holds for witnessed and unwitnessed pools. For witnessed pools it repeats what the
   witness lock already does.
 * **Plain `Pool` handles are not stopped.** A claim stops a second endpoint, not every second user:
@@ -149,7 +150,8 @@ lane fails at the first hello, a record from another lane is refused, and two la
 * A lane provisioned with a pool of another lane is refused while the other lane is open, naming the
   shared pool, and opens once it is closed.
 * The claims follow the endpoint through a handshake given up on both sides, a whole handshake and
-  session, `into_endpoint`, and a failed handshake, and are released at each drop.
+  session, `into_endpoint`, and a failed handshake (since `HandshakeError`, inside the error), and are
+  released at each drop.
 * Two witnessed lanes carry two sessions at once with records interleaved across them; a loss on one
   is followed at its next hello and leaves the other's cursors unchanged; one runs out while the other
   goes on.

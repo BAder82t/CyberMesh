@@ -106,14 +106,20 @@ purpose, and the oracle must find the reuse there; that shows it can see one.
 
 **Random runs** (seeds 0 to 399 per mode, 160 actions each, send leases of 1, 8, 64, 100 and 1024
 bytes in turn; `CM_ADVERSARY_RUNS=400 cargo test -p cybermesh-transport --release --lib
-adversary_tests`, 2,168 s on a 14-core machine; the default test run uses 12 seeds per mode):
+adversary_tests`, 2,076 s on a 14-core machine; the default test run uses 12 seeds per mode). A refused
+handshake step keeps the endpoint it hands back (section 8):
 
-| Mode | Runs | Actions | Restores | Crashes | Witness faults | Sessions | Records accepted | Reuse found | End of run |
-|---|---|---|---|---|---|---|---|---|---|
-| witnessed (supported) | 400 | 64,000 | 781 | 2,182 | 0 | 1,968 | 6,060 | **0** | all 400 recovered |
-| witness faults | 400 | 64,000 | 470 | 2,262 | 432 | 915 | 2,935 | **0** | 317 refused (a party stopped), 83 recovered |
-| control: unwitnessed pools | 400 | | | | | | | 202 runs | expected: the oracle sees the reuse |
-| control: witness restored with the pool | 400 | | | | | | | 178 runs | expected: the oracle sees the reuse |
+| Mode | Runs | Actions | Restores | Crashes | Witness faults | Opens | Sessions | Records accepted | Reuse found | End of run |
+|---|---|---|---|---|---|---|---|---|---|---|
+| witnessed (supported) | 400 | 64,000 | 781 | 2,182 | 0 | 2,832 | 1,970 | 6,065 | **0** | all 400 recovered |
+| witness faults | 400 | 64,000 | 470 | 2,262 | 432 | 2,120 | 919 | 2,938 | **0** | 317 refused (a party stopped), 83 recovered |
+| control: unwitnessed pools | 400 | | | | | | | | 202 runs | expected: the oracle sees the reuse |
+| control: witness restored with the pool | 400 | | | | | | | | 175 runs | expected: the oracle sees the reuse |
+
+Opens count every time a party opened its pools. Before `HandshakeError`, when a refused handshake
+step dropped the endpoint and the party reopened, the same seeds gave 3,206 opens with 1,968 sessions
+(witnessed) and 2,334 opens with 915 sessions (witness faults), with no reuse either, and the second
+control found reuse in 178 runs. Each open of a witnessed send pool burns up to one lease.
 
 Sessions count every handshake that completed (the periodic heal steps included). In the supported
 modes every refusal of a resync left the pool and witness files byte for byte unchanged. The controls do
@@ -156,7 +162,7 @@ Inconclusive: none of the scenarios above. What the runs do not cover is listed 
 
 | Refusal | Meaning | What to do |
 |---|---|---|
-| `NotSynced` | the endpoint has not applied a fresh sync response since it was opened, or a rollback was seen | `sync_request`, have the peer answer, `resync` |
+| `NotSynced` | the endpoint has not applied a fresh sync response since it was opened or since a handshake on it failed, or a rollback was seen | `sync_request`, have the peer answer, `resync` |
 | `SyncStale`, `SyncNotRequested`, `SyncAuthentication`, `BadSync` | an old, unrequested, forged or malformed sync message | nothing; ask again |
 | `ResyncExceedsPolicy`, `CatchUpExceedsPolicy`, `CatchUpBudget` | the peer is further ahead than the caller allows | raise the bound deliberately after finding out why, or retire the lane |
 | `ResyncExceedsPool` | the peer names a position beyond this side's copy: a replenishment not made here, or a faulty peer | replenish to match the peer, or retire the lane |
@@ -177,6 +183,9 @@ In the adversarial runs every refused resync is checked to leave the pool files 
 * **Restart.** Reopen the four pools with their witness and build the endpoint; it is unsynced. Ask the
   peer (`sync_request`, the peer's `sync_response`, `resync`). The peer's `max_burn` must allow at least
   one lease of each send pool, which the restart burns.
+* **A refused handshake step.** The `HandshakeError` holds the endpoint, unsynced: take it back
+  (`into_endpoint`), have the peer answer a sync (`sync_request`, `sync_response`, `resync`) and try
+  again. Do not reopen the pools for this: a reopen burns up to one lease of each send pool.
 * **Pool directory restored from a backup, witness intact.** The same as a restart. `restore_detected`
   reports it; find out why it happened. Nothing that was used is offered again.
 * **Witness missing, corrupt, unreadable, too widely readable, or behind its pool.** The pools refuse
@@ -195,13 +204,35 @@ In the adversarial runs every refused resync is checked to leave the pool files 
   rollback of the volume or image that holds it brings back used material, and the reuse is real (the
   control in section 5 and the `rollback` configurations find it). Closing #1 needs a witness that such
   a rollback cannot reach (hardware counter or remote log), which does not exist here.
-* **Availability: a refused handshake message drops the endpoint.** `Responder::accept`,
-  `Initiator::finish` and `Responder::finish` take the endpoint by value and do not return it on an
-  error (documented in `transport-protocol.md`). The application must reopen the pools, and a reopen
-  burns up to one lease of each of its two send pools. An unauthenticated message (a forged or early
-  hello, or a forged reply to an initiator) can therefore make the receiver burn up to one lease of
-  each send pool. This costs material, not safety; it is not fixed here because it changes the public
-  API.
+* **Availability: a refused handshake message dropped the endpoint (fixed since).** The four
+  handshake steps took the endpoint by value and did not return it on an error. The application had
+  to reopen the pools, a reopen burns up to one lease of each send pool, and an unauthenticated
+  message (a forged or early hello, or a forged reply) could cause it. Each step now hands the
+  endpoint back in a `HandshakeError`, **unsynced** whatever the failure, so nothing is reopened.
+  The next attempt still needs a fresh sync response from the peer, so a forged handshake message
+  can be tried against one endpoint once per sync the peer answers, as before (`design-catch-up.md`,
+  sections 5 and 7). This is not a cap on verification attempts: forged sync responses are not
+  limited (`authentication.md`). Evidence, in `session::refusal_tests`:
+  * each step hands back the endpoint it held, unsynced and still holding its pools, for the failures
+    tested: `Authentication` (a forged hello, reply and finished message), `NotSynced`, `BadEndpoint`,
+    `Malformed` and `WrongSession`;
+  * a second attempt on it is refused as `NotSynced` before the message is read;
+  * a forged hello, reply or finished message leaves the pool files unchanged;
+  * a reopen of the same pools burns more than 0 and at most one lease of each send pool.
+
+  In `adversary_tests`, the random runs of section 5 keep the endpoint handed back after every
+  refusal and check that it is unsynced; with the unsync removed from `HandshakeError` by hand, runs
+  of 60 seeds failed on that check in both modes (first at seed 4 with witness faults, 16 without).
+  `an_endpoint_kept_after_a_catch_up_fails_part_way_recovers_without_reuse` keeps the endpoint after
+  a failure at each step of a catch-up, after material was burned or spent, and checks recovery with
+  the spend-log oracle. Not tested: `Downgrade`, `OutOfStep`, the catch-up bounds and exhaustion on
+  a kept endpoint (the code path is the same `step` wrapper).
+
+  The TLA+ model needs no change. A refused message changes nothing there and the party stays synced,
+  which allows more than the code. A step that fails after spending (`Responder::accept` at its own
+  hello's slot, `Initiator::finish` at the finished message's slot) is the model receiving a message
+  and never answering. A failure between the two burns of a catch-up has no TLA+ counterpart; the
+  Tamarin argument for failures part way through a step covers it (`proofs-tamarin.md`).
 * **`Pool` still allows unwitnessed pools** (`Witnessing::Unwitnessed`) for callers other than the
   transport, such as those handing reservations to `cybermesh-trust`. No code in the repository opens
   such pools outside tests; any caller that does is outside what this ledger covers.
@@ -226,6 +257,9 @@ In the adversarial runs every refused resync is checked to leave the pool files 
 4. The TLA+ switches of section 4 against the code they stand for.
 5. Whether a witness that cannot be rolled back with the pool (hardware or remote) can be provided for
    the target platform, which is what closing #1 needs.
+6. That every failing handshake step hands its endpoint back unsynced (`step` and `HandshakeError` in
+   `session.rs`), so that each handshake attempt on one endpoint after a failure costs a sync the peer
+   answers.
 
 ## 10. Classification
 
@@ -235,7 +269,7 @@ Unchanged: #1 and #2 stay **Critical** and open. Recommended for a reviewer's de
   what remains is a rollback that reaches the witness, or a witness that is not independent of the
   pool. Closing it needs a witness with a real independence guarantee and an independent review of
   the witness ordering.
-* **#2:** no reuse was found in any of the synchronisation scenarios above, and every disagreement ends
-  in a burn forward or a refusal. What remains is availability (the lease burn above, no agreement on
-  what was lost) and an independent review. A reviewer could consider lowering its severity once the
-  review has taken place; this ledger does not.
+* **#2:** no reuse was found in any of the synchronisation scenarios above, and every disagreement
+  ends in a burn forward or a refusal. What remains is availability (no agreement on what was lost;
+  a refused handshake costs a resync) and an independent review. A reviewer could consider lowering
+  its severity once the review has taken place; this ledger does not.

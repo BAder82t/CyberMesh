@@ -1,7 +1,7 @@
 //! Restores against witnessed pools.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use crate::session::tests::{IR_AUTH, IR_ENC, IT, RI_AUTH, RI_ENC, fixture};
+use crate::session::tests::{IR_AUTH, IR_ENC, IT, RI_AUTH, RI_ENC, fixture, plain};
 use crate::{Initiator, Opened, Responder, Role, Session};
 use cybermesh_entropy::{FileWitness, Pool, PoolId, Provenance, Purpose, Witnessing};
 use std::path::Path;
@@ -225,7 +225,7 @@ fn a_rollback_under_a_live_endpoint_closes_the_gate_until_it_syncs_again() {
     assert!(ei.is_synced());
     restore(&saved);
     assert!(matches!(
-        Initiator::start(ei),
+        plain(Initiator::start(ei)),
         Err(TransportError::NotSynced)
     ));
     let ei = i.endpoint();
@@ -247,11 +247,11 @@ fn a_handshake_given_up_after_a_rollback_still_closes_the_gate() {
     restore(&saved_i);
     restore(&saved_r);
     assert!(matches!(
-        Initiator::start(ei),
+        plain(Initiator::start(ei)),
         Err(TransportError::NotSynced)
     ));
     assert!(matches!(
-        Responder::accept(er, &hello),
+        plain(Responder::accept(er, &hello)),
         Err(TransportError::NotSynced)
     ));
 }

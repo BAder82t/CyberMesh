@@ -163,7 +163,11 @@ the model covers. That is an argument for each point below, not a theorem.
   dropped and reopened, or given back by `into_endpoint`, or kept after a failed `resync`, synced or
   not; the model reaches the same state by reopening or giving the endpoint back and moving those
   cursors forward, which it allows in any endpoint state. A witnessed pool that reopens at its witness
-  floor is the same case.
+  floor is the same case. A failed handshake step hands its endpoint back unsynced, in the same epoch
+  (`HandshakeError`); the base model has no such state (the restore configuration does, through
+  `abandon`), but the endpoint given back synced in that epoch,
+  with the same cursors moved forward, can do everything it can: unsynced only refuses `start` and
+  `accept` until a resync, which the model allows at any time.
 * **Witnessed and unwitnessed pools.** The base model is witnessed (catch-up on, abandon keeps the
   endpoint synced); without a restore, an unwitnessed endpoint's behaviours are a subset. The restore
   configuration is unwitnessed. A witness itself is not modelled (the TLA+ model has one,

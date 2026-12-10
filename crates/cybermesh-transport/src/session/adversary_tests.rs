@@ -279,6 +279,9 @@ struct World {
     accepted: BTreeSet<(u8, u64)>,
     report: Report,
     trace: Vec<String>,
+    /// Keep the endpoint after an injected failure, as after any refusal, instead of dropping it as a
+    /// crash would.
+    keep_injected: bool,
 }
 
 type Check = Result<(), String>;
@@ -299,6 +302,7 @@ impl World {
             accepted: BTreeSet::new(),
             report: Report::default(),
             trace: Vec::new(),
+            keep_injected: false,
         }
     }
 
@@ -325,6 +329,23 @@ impl World {
             .unwrap_or_default()
             .to_owned();
         *self.report.refusals.entry(name).or_default() += 1;
+    }
+
+    /// A refused handshake step hands its endpoint back, unsynced, and the party keeps it: nothing
+    /// is reopened. An injected crash (a test hook) drops it, as a real crash would, unless
+    /// `keep_injected` is set.
+    fn refused_step(&mut self, p: usize, e: HandshakeError) -> Result<St, String> {
+        self.refused(e.error());
+        let (error, ep) = e.into_parts();
+        if !self.keep_injected && matches!(error, TransportError::BadEndpoint("injected crash")) {
+            return Ok(St::Down);
+        }
+        if ep.is_synced() {
+            return Err(format!(
+                "party {p}: a refused handshake step gave back a synced endpoint ({error})"
+            ));
+        }
+        Ok(St::Idle(ep))
     }
 
     /// The oracle on the spend log: no party uses a position of a pool twice.
@@ -438,10 +459,7 @@ impl World {
                     self.send(p, Kind::Hello, hello);
                     St::Init(ini)
                 }
-                Err(e) => {
-                    self.refused(&e);
-                    St::Down
-                }
+                Err(e) => self.refused_step(p, e)?,
             },
             St::Sess(mut s) => {
                 let n = self.parties[p].sent;
@@ -513,10 +531,7 @@ impl World {
                         self.send(p, Kind::Reply, reply);
                         St::Resp(res)
                     }
-                    Err(e) => {
-                        self.refused(&e);
-                        St::Down
-                    }
+                    Err(e) => self.refused_step(p, e)?,
                 }
             }
             (Kind::Reply, St::Init(ini)) => match ini.finish(&m.bytes) {
@@ -525,17 +540,11 @@ impl World {
                     self.report.sessions += 1;
                     St::Sess(s)
                 }
-                Err(e) => {
-                    self.refused(&e);
-                    St::Down
-                }
+                Err(e) => self.refused_step(p, e)?,
             },
             (Kind::Finished, St::Resp(res)) => match res.finish(&m.bytes) {
                 Ok(s) => St::Sess(s),
-                Err(e) => {
-                    self.refused(&e);
-                    St::Down
-                }
+                Err(e) => self.refused_step(p, e)?,
             },
             (Kind::Record, St::Sess(mut s)) => match s.open(&m.bytes) {
                 Ok(Opened::Data(d)) => {
@@ -751,13 +760,13 @@ impl World {
         };
         let (ei, er) = (take(self, I), take(self, R));
         spend_log::act_as(I as u8);
-        let (ini, hello) = Initiator::start(ei).map_err(|e| fail("start", e))?;
+        let (ini, hello) = Initiator::start(ei).map_err(|e| fail("start", e.into()))?;
         spend_log::act_as(R as u8);
-        let (res, reply) = Responder::accept(er, &hello).map_err(|e| fail("accept", e))?;
+        let (res, reply) = Responder::accept(er, &hello).map_err(|e| fail("accept", e.into()))?;
         spend_log::act_as(I as u8);
-        let (mut si, fin) = ini.finish(&reply).map_err(|e| fail("finish", e))?;
+        let (mut si, fin) = ini.finish(&reply).map_err(|e| fail("finish", e.into()))?;
         spend_log::act_as(R as u8);
-        let mut sr = res.finish(&fin).map_err(|e| fail("finish", e))?;
+        let mut sr = res.finish(&fin).map_err(|e| fail("finish", e.into()))?;
         self.report.sessions += 1;
         // One record each way.
         for (from, to) in [(I, R), (R, I)] {
@@ -1115,6 +1124,39 @@ fn an_interrupted_catch_up_leaves_nothing_reusable_and_the_pair_recovers() {
             catch_up_crash::clear();
             if !matches!(w.parties[R].st, St::Down) {
                 return Err(format!("{at:?}: the crash did not stop the responder"));
+            }
+            w.recover()?;
+            w.talk(1)
+        }));
+    }
+}
+
+/// A catch-up that fails part way, after material was burned or spent, with the endpoint kept as
+/// after any refusal: it comes back unsynced, and the pair recovers without reuse.
+#[test]
+fn an_endpoint_kept_after_a_catch_up_fails_part_way_recovers_without_reuse() {
+    use super::catch_up_crash::{self, Step};
+    for at in [Step::AuthBurned, Step::Burned, Step::Spent] {
+        recovered(scenario(Mode::Witnessed, 64, |w| {
+            w.keep_injected = true;
+            // A lost record leaves the responder behind; the next hello is ahead of it.
+            w.act(Act::Partition(I))?;
+            w.script(&[Act::Step(I), Act::Step(I)])?;
+            w.script(&[Act::Partition(I), Act::Abandon(I), Act::Abandon(R)])?;
+            w.act(Act::Step(I))?; // the hello
+            let before = w.parties[R].cursors();
+            catch_up_crash::set(at);
+            w.act(Act::Deliver(0))?;
+            catch_up_crash::clear();
+            if !matches!(&w.parties[R].st, St::Idle(ep) if !ep.is_synced()) {
+                return Err(format!(
+                    "{at:?}: the responder did not keep an unsynced endpoint"
+                ));
+            }
+            if w.parties[R].cursors() == before {
+                return Err(format!(
+                    "{at:?}: the failure came before anything was burned"
+                ));
             }
             w.recover()?;
             w.talk(1)

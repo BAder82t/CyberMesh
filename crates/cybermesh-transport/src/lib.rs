@@ -54,6 +54,6 @@ mod session;
 pub use profile::SecurityProfile;
 pub use resync::{Cursors, NONCE_LEN, REQUEST_LEN, ResyncReport, SYNC_LEN, SyncRequest};
 pub use session::{
-    CatchUp, Endpoint, Initiator, MAX_RECORD_DATA, Opened, PoolRole, Responder, Role, Session,
-    TransportError,
+    CatchUp, Endpoint, HandshakeError, Initiator, MAX_RECORD_DATA, Opened, PoolRole, Responder,
+    Role, Session, TransportError,
 };

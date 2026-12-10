@@ -148,15 +148,20 @@ Two bounds, given to `Endpoint::new` as `CatchUp { max_step, budget }`, limit wh
 party burn: `max_step` per pool and per hello (`CatchUpExceedsPolicy`), and `budget` in total over
 both receive pools since the last applied sync response (`CatchUpBudget`). `CatchUp::NONE` follows
 nothing. Both refusals come after verification, so they report where the genuine peer is. A refusal
-fails the handshake, and the endpoint is then reopened and resynced. `Session::caught_up` reports
-what a handshake burned.
+fails the handshake, and the endpoint comes back unsynced, to be resynced. `Session::caught_up`
+reports what a handshake burned.
 
 `Initiator::abandon` and `Responder::abandon` give the pools back when no answer comes, still synced
 if all four pools are witnessed, so that a lost hello or finished message is followed at the next
 attempt instead of costing a reopen and a resync. An unwitnessed endpoint comes back unsynced and
-resyncs first, as a reopened one would. A handshake that **fails** still drops the endpoint; reopening
-its pools burns up to one lease of each send pool, so an unauthenticated message that makes a handshake
-fail costs the receiver that much material (`evidence-pad-consumption.md`, section 8).
+resyncs first, as a reopened one would. A handshake step that **fails** hands its endpoint back in a
+`HandshakeError` (`into_endpoint`, `into_parts`), **unsynced** whatever the failure: the next attempt
+needs a fresh sync response from the peer, as after a reopen, so a forged handshake message can be
+tried against one endpoint once per sync the peer answers (forged sync responses are not limited:
+`authentication.md`). Nothing is reopened, so a refusal no longer
+burns the up to one lease of each send pool that a reopen burns (`design-catch-up.md`, section 5;
+`evidence-pad-consumption.md`, section 8). What the step spent before it failed stays spent, as after
+`abandon`.
 
 A hello that was never delivered can be delivered late, or replayed, once: the responder follows it
 onto material the initiator has already spent and spends one slot on its own hello, which the

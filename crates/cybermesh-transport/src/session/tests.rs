@@ -19,6 +19,12 @@ pub(crate) fn fixture(tag: u8, n: usize) -> Vec<u8> {
         .collect()
 }
 
+/// A handshake result with the endpoint of a failure dropped, as a failed step did before it handed
+/// the endpoint back: for tests about why a step fails, and for crash tests, which reopen the pools.
+pub(crate) fn plain<T>(r: Result<T, HandshakeError>) -> Result<T, TransportError> {
+    r.map_err(TransportError::from)
+}
+
 // Pool tags: initiator->responder encryption/authentication, responder->initiator ditto.
 pub(crate) const IR_ENC: u8 = 1;
 pub(crate) const IR_AUTH: u8 = 2;
@@ -429,7 +435,7 @@ fn the_handshake_refuses_downgrades_forgeries_and_out_of_step_pools() {
     let (_ini, mut hello) = Initiator::start(rig.ep(Role::Initiator)).unwrap();
     hello[2] = SecurityProfile::Standard as u8;
     assert!(matches!(
-        Responder::accept(rig.ep(Role::Responder), &hello),
+        plain(Responder::accept(rig.ep(Role::Responder), &hello)),
         Err(TransportError::Downgrade(1))
     ));
     // Tampered hello (session id).
@@ -437,7 +443,7 @@ fn the_handshake_refuses_downgrades_forgeries_and_out_of_step_pools() {
     let (_ini, mut hello) = Initiator::start(rig.ep(Role::Initiator)).unwrap();
     hello[5] ^= 1;
     assert!(matches!(
-        Responder::accept(rig.ep(Role::Responder), &hello),
+        plain(Responder::accept(rig.ep(Role::Responder), &hello)),
         Err(TransportError::Authentication)
     ));
     // Tampered responder hello: a flipped tag, a flipped session id, a flipped cursor.
@@ -446,7 +452,7 @@ fn the_handshake_refuses_downgrades_forgeries_and_out_of_step_pools() {
         let (ini, hello) = Initiator::start(rig.ep(Role::Initiator)).unwrap();
         let (_res, mut reply) = Responder::accept(rig.ep(Role::Responder), &hello).unwrap();
         reply[at] ^= 1;
-        let e = ini.finish(&reply).map(|_| ()).unwrap_err();
+        let e = plain(ini.finish(&reply)).map(|_| ()).unwrap_err();
         match (name, e) {
             ("tag", TransportError::Authentication)
             | ("session id", TransportError::WrongSession)
@@ -462,7 +468,7 @@ fn the_handshake_refuses_downgrades_forgeries_and_out_of_step_pools() {
     let (_si, mut fin) = ini.finish(&reply).unwrap();
     fin[FINISHED_BODY] ^= 1;
     assert!(matches!(
-        res.finish(&fin),
+        plain(res.finish(&fin)),
         Err(TransportError::Authentication)
     ));
     // Wrong session id in the finished message.
@@ -472,7 +478,7 @@ fn the_handshake_refuses_downgrades_forgeries_and_out_of_step_pools() {
     let (_si, mut fin) = ini.finish(&reply).unwrap();
     fin[3] ^= 1;
     assert!(matches!(
-        res.finish(&fin),
+        plain(res.finish(&fin)),
         Err(TransportError::WrongSession)
     ));
     // A recorded hello replayed against a responder whose pools have moved on.
@@ -482,7 +488,7 @@ fn the_handshake_refuses_downgrades_forgeries_and_out_of_step_pools() {
     let (_si, fin) = ini.finish(&reply).unwrap();
     res.finish(&fin).unwrap();
     assert!(matches!(
-        Responder::accept(rig.ep(Role::Responder), &hello),
+        plain(Responder::accept(rig.ep(Role::Responder), &hello)),
         Err(TransportError::OutOfStep { .. })
     ));
 }
@@ -494,7 +500,7 @@ fn out_of_step_pools_are_detected_before_anything_is_consumed() {
     // The responder's copy of the encryption pool has drifted by 8 bytes.
     open(rig.dr.path(), IR_ENC).reserve(8).unwrap();
     let auth_before = open(rig.dr.path(), IR_AUTH).stats().unwrap().consumed;
-    match Responder::accept(rig.ep(Role::Responder), &hello) {
+    match plain(Responder::accept(rig.ep(Role::Responder), &hello)) {
         Err(TransportError::OutOfStep {
             what: "encryption pool",
             ours: 8,
@@ -561,16 +567,16 @@ fn only_the_information_theoretic_profile_and_suitable_pools_are_accepted() {
     ));
     // Roles are checked.
     assert!(matches!(
-        Initiator::start(rig.ep(Role::Responder)),
+        plain(Initiator::start(rig.ep(Role::Responder))),
         Err(TransportError::BadEndpoint(_))
     ));
     assert!(matches!(
-        Responder::accept(rig.ep(Role::Initiator), &[0; HELLO_LEN]),
+        plain(Responder::accept(rig.ep(Role::Initiator), &[0; HELLO_LEN])),
         Err(TransportError::BadEndpoint(_))
     ));
     // Garbage hello.
     assert!(matches!(
-        Responder::accept(rig.ep(Role::Responder), b"nope"),
+        plain(Responder::accept(rig.ep(Role::Responder), b"nope")),
         Err(TransportError::Malformed)
     ));
 }

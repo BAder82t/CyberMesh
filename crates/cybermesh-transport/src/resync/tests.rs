@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use crate::session::tests::{IR_AUTH, IR_ENC, RI_AUTH, RI_ENC, Rig, big, open};
+use crate::session::tests::{IR_AUTH, IR_ENC, RI_AUTH, RI_ENC, Rig, big, open, plain};
 use crate::{Initiator, Opened, Responder, Role, Session};
 use proptest::prelude::*;
 
@@ -72,10 +72,10 @@ fn a_lost_record_is_healed_by_burning_the_receiver_forward() {
     assert!(!in_step(ci, cr));
     // A responder that follows nothing refuses the hello that is ahead.
     assert!(matches!(
-        Responder::accept(
+        plain(Responder::accept(
             rig.ep(Role::Responder),
             &Initiator::start(rig.ep(Role::Initiator)).unwrap().1
-        ),
+        )),
         Err(TransportError::CatchUpExceedsPolicy { .. })
     ));
     // Resync: the leader burns nothing in its send pool, the lagging receiver burns what it never read.
@@ -568,7 +568,7 @@ fn restoring_one_party_is_healed_when_the_restored_side_asks_first() {
         "same authentication offset: material reused"
     );
     assert!(matches!(
-        Responder::accept(rig.ep(Role::Responder), &hello2),
+        plain(Responder::accept(rig.ep(Role::Responder), &hello2)),
         Err(TransportError::OutOfStep { .. })
     ));
 
@@ -723,7 +723,7 @@ fn a_cold_endpoint_cannot_start_or_accept_a_handshake_until_it_has_synced() {
     assert!(!rig.cold(Role::Initiator).is_synced());
     let before = all_cursors(&rig);
     assert!(matches!(
-        Initiator::start(rig.cold(Role::Initiator)),
+        plain(Initiator::start(rig.cold(Role::Initiator))),
         Err(TransportError::NotSynced)
     ));
     // A hello from a synced initiator is still refused by a cold responder, with nothing consumed.
@@ -735,7 +735,7 @@ fn a_cold_endpoint_cannot_start_or_accept_a_handshake_until_it_has_synced() {
     );
     let responder_before = rig.cursors(Role::Responder);
     assert!(matches!(
-        Responder::accept(rig.cold(Role::Responder), &hello),
+        plain(Responder::accept(rig.cold(Role::Responder), &hello)),
         Err(TransportError::NotSynced)
     ));
     assert_eq!(rig.cursors(Role::Responder), responder_before);
@@ -814,7 +814,7 @@ fn a_restored_party_cannot_make_the_first_attempt_that_reused_material() {
     copy_files(snap.path(), rig.di.path());
     let ahead = rig.cursors(Role::Responder);
     assert!(matches!(
-        Initiator::start(rig.cold(Role::Initiator)),
+        plain(Initiator::start(rig.cold(Role::Initiator))),
         Err(TransportError::NotSynced)
     ));
     // Asking first heals it; the hello it then makes is from fresh material.
