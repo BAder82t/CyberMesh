@@ -403,6 +403,9 @@ pub fn setup_from_config(
                     cybermesh_protocol::ct::MAX_TILES_PER_TASK
                 )));
             }
+            c.policy
+                .check_brands(engine.evidence())
+                .map_err(|e| NodeError::Config(format!("ct.policy: {e}")))?;
             Some(CtSetup {
                 log,
                 first_tile: c.first_tile,

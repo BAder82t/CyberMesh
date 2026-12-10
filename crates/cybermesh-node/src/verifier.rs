@@ -168,6 +168,9 @@ pub fn setup_from_config(
     verifier_identity(&manifest, &key)?;
     cfg.policy.validate().map_err(NodeError::Config)?;
     let evidence = EvidenceBundle::load(&cfg.evidence_dir)?;
+    cfg.ct_policy
+        .check_brands(&evidence)
+        .map_err(|e| NodeError::Config(format!("ct_policy: {e}")))?;
     let witness = crate::ct_witness::setup_from_config(cfg.ct_witness.as_ref(), None, &evidence)?;
     let expect = expect_setup(cfg.ct_expect.as_ref(), witness.as_ref())?;
     Ok(VerifierSetup {

@@ -53,7 +53,7 @@ Recomputing every shard would make the workers pointless, so the verifier combin
 | **Log commitments.** Each claimed tile root must equal the log's own root for that tile, *proven against the log's signed checkpoint* (see "Trusting the log" below). A mismatch is a fault only after the verifier's own scan of that data tile matches the proven root. | A worker that did not download or process the log's real entries | A few small hash tiles per task, plus one data tile per mismatch |
 | **Spot checks.** The verifier re-scans `spot_check_tiles` tiles per task (default 2), chosen from a secret seed: one uniformly, one among tiles that some worker reported matches for. Whole tile results are compared, including the names digest. | Omitted, altered or fabricated matches; skipped parsing | 2 of 8 tiles at the default shard size |
 | **Cross-operator agreement.** Each shard goes to `replication` workers of distinct operators (default 2), and any disagreement triggers a full rescan by the verifier. | One lying operator | Only on disagreement |
-| **Confirm before publish** (only when publishing is enabled). Every tile whose matches would become a warning is re-scanned before publication. | Fabricated findings, even by colluding operators | Proportional to findings, not to volume |
+| **Confirm before publish** (only when publishing is enabled). Every tile whose matches would become a warning is re-scanned before publication. The same is done for every tile with a match for a brand in `confirm_brands`, whether publishing is on or not. | Fabricated findings, even by colluding operators | Proportional to findings, not to volume |
 
 Workers whose signed results differ from the log or from the verifier's rescan get a provable `incorrect-result` fault and are quarantined. Without access to the log, the verifier cannot settle disagreement: the task is recorded as `disputed` and nothing is published.
 
@@ -130,7 +130,7 @@ These are one-off measurements with `cargo run -p cybermesh-ct --features http -
 
 ## 5. Publication policy
 
-| Setting (`[ct.policy]`) | Default | Meaning |
+| Setting (`[ct.policy]`; `[ct_policy]` in `verifier.toml`) | Default | Meaning |
 |---|---|---|
 | `publish_warnings` | `false` | When false, CT findings appear only in `cybermesh ct report`. |
 | `publish_min_score_bp` | `7000` | When publishing, the minimum score from the verifier's own assessment. |
@@ -139,6 +139,7 @@ These are one-off measurements with `cargo run -p cybermesh-ct --features http -
 | `min_operators` | `2` | Distinct operators that must agree on a shard. |
 | `spot_check_tiles` | `2` | Tiles re-scanned per task (the first uniformly, the second among tiles that report matches). |
 | `check_log_roots` | `true` | Compare every tile root with the log's root for that tile, proven against its signed checkpoint. |
+| `confirm_brands` | `[]` | Brands from the pinned brand table whose matches this verifier confirms. Every tile with a match that its own engine attributes to one of them is re-scanned before the record is signed, so it is listed in `tiles_rescanned`. A tile that cannot be re-scanned stays unconfirmed and the task is settled as without it. Nothing is published because of it. At most 64, and only with `check_log_roots`. A verifier or coordinator with a name that is not in the table refuses to start. For verified brand alerts ([design-verified-brand-alerts.md](design-verified-brand-alerts.md)). |
 
 ## 6. Does donated capacity help here?
 

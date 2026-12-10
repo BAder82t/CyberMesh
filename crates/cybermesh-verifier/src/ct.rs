@@ -67,7 +67,21 @@ pub struct CtPolicy {
     /// When publishing: minimum score (verifier's own assessment).
     #[serde(default = "default_publish_min")]
     pub publish_min_score_bp: u16,
+    /// Brands (names in the pinned brand table) whose matches this verifier confirms: every
+    /// tile with a match that the verifier's own engine attributes to one of them is
+    /// re-scanned before the record is signed, and so appears in `tiles_rescanned`. A
+    /// re-scan that differs re-scans the whole task. A tile whose re-scan cannot be made (no
+    /// log access) stays out of `tiles_rescanned`, unconfirmed, and so does every tile when
+    /// the verifier has no engine. Nothing is published because of it. Needs
+    /// `check_log_roots`. Used for verified brand alerts
+    /// (`docs/design-verified-brand-alerts.md`).
+    #[serde(default)]
+    pub confirm_brands: Vec<String>,
 }
+
+/// At most this many brands in `confirm_brands`: each one adds re-scans, and confirming
+/// every brand of a large table would come close to re-scanning everything.
+pub const MAX_CONFIRM_BRANDS: usize = 64;
 
 fn default_publish_min() -> u16 {
     7000
@@ -94,6 +108,49 @@ impl Default for CtPolicy {
             result_grace_secs: 60,
             publish_warnings: false,
             publish_min_score_bp: default_publish_min(),
+            confirm_brands: Vec::new(),
+        }
+    }
+}
+
+impl CtPolicy {
+    /// Checks `confirm_brands`: every name is a brand of the pinned brand table (a misspelt
+    /// name would otherwise confirm nothing, silently), there are at most
+    /// [`MAX_CONFIRM_BRANDS`], and `check_log_roots` is on (a confirmation is a re-scan of
+    /// the log's own data, proven against its signed checkpoint).
+    pub fn check_brands(
+        &self,
+        evidence: &cybermesh_analysis::EvidenceBundle,
+    ) -> Result<(), String> {
+        if self.confirm_brands.is_empty() {
+            return Ok(());
+        }
+        if !self.check_log_roots {
+            return Err(
+                "confirm_brands needs check_log_roots = true: a confirmation must be proven \
+                 against the log's signed checkpoint"
+                    .into(),
+            );
+        }
+        if self.confirm_brands.len() > MAX_CONFIRM_BRANDS {
+            return Err(format!(
+                "confirm_brands lists {} brands, at most {MAX_CONFIRM_BRANDS} are allowed",
+                self.confirm_brands.len()
+            ));
+        }
+        let unknown: Vec<&str> = self
+            .confirm_brands
+            .iter()
+            .filter(|b| !evidence.brands.iter().any(|x| x.name == **b))
+            .map(String::as_str)
+            .collect();
+        if unknown.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "confirm_brands names brands that are not in the pinned brand table: {}",
+                unknown.join(", ")
+            ))
         }
     }
 }
@@ -555,7 +612,9 @@ impl CtTaskVerifier {
             })
         };
 
-        // (5) Confirm every tile that would produce a published warning.
+        // (5) Confirm every tile that would produce a published warning, and every tile with
+        // a match for a brand this verifier confirms (`confirm_brands`). Both are attributed
+        // from the verifier's own engine, never from the worker's claim.
         let mut verifier_view: BTreeMap<String, cybermesh_protocol::DomainAssessment> =
             BTreeMap::new();
         let publish = self.policy.publish_warnings;
@@ -566,8 +625,17 @@ impl CtTaskVerifier {
                 && a.risk_score_bp >= min_score
                 && publishable_signal(a)
         };
+        let confirm: BTreeSet<&str> = self
+            .policy
+            .confirm_brands
+            .iter()
+            .map(String::as_str)
+            .collect();
         if let (Some(auth), Some(e)) = (&authoritative, engine) {
+            // Tiles that would publish must be confirmed; tiles only for `confirm_brands`
+            // should be, but nothing is published from them.
             let mut need = BTreeSet::new();
+            let mut confirm_only = BTreeSet::new();
             for t in auth {
                 for m in &t.matches {
                     if let Ok(a) = e.assess(&m.name) {
@@ -577,17 +645,32 @@ impl CtTaskVerifier {
                         }
                         verifier_view.insert(m.name.clone(), a);
                     }
+                    if !confirm.is_empty()
+                        && !need.contains(&t.tile_index)
+                        && !confirm_only.contains(&t.tile_index)
+                        // A name the engine cannot read is re-scanned rather than trusted.
+                        && e.brands_signalled(&m.name)
+                            .map_or(true, |bs| bs.iter().any(|b| confirm.contains(b.as_str())))
+                    {
+                        confirm_only.insert(t.tile_index);
+                    }
                 }
             }
+            confirm_only.retain(|t| !need.contains(t));
             let mut mismatch = false;
-            for t in &need {
+            for t in need.iter().chain(&confirm_only) {
                 match rescan(*t, &mut rescanned) {
                     Some(mine) => {
                         if auth.iter().find(|x| x.tile_index == *t) != Some(&mine) {
                             mismatch = true;
                         }
                     }
-                    None => mismatch = true, // cannot confirm: do not publish from claims
+                    // Cannot confirm a tile that would publish: do not publish from claims.
+                    None if need.contains(t) => mismatch = true,
+                    // A tile only for `confirm_brands` stays unconfirmed (it is not in
+                    // `tiles_rescanned`), and the task is settled as without it: failing the
+                    // task would protect nothing, since nothing is published from it.
+                    None => {}
                 }
             }
             if mismatch {

@@ -1,6 +1,6 @@
 # Design: verified brand alerts from the network's CT scans
 
-Status: **proposed but not built.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
+Status: **step 1 is built (section 3.1), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
 
 ## 1. The gap
 
@@ -34,6 +34,8 @@ confirm_brands = ["paypal"]   # names from the pinned brand table
 ```
 
 The verifier will re-scan each tile with a match that its own engine attributes to a listed brand. It will then sign the record. This is the same code path as confirm-before-publish (step 5 in `crates/cybermesh-verifier/src/ct.rs`). However, it has a different condition. A re-scan that is different would mean a full re-scan. This would be the same as what is happening today. Nothing would be published. `publish_warnings` would not change and these matches would not be added to releases. The record format would not change as well, since `tiles_rescanned` already contains the confirmed tiles.
+
+The verifier attributes a match to a brand with `Engine::brands_signalled`, which names every brand of a name. A finding's detail stops at 200 characters, so reading the brand from it could miss one in a name stuffed with other brands' tokens. At most 64 brands can be listed. A verifier or coordinator with a name that is not in the brand table refuses to start, and `cybermesh doctor` reports it. The setting needs `check_log_roots`, so that every confirmation is proven against the log's signed checkpoint. A tile whose re-scan cannot be made, for example while the verifier has no verified checkpoint, stays out of `tiles_rescanned` and the task is settled as it would be without `confirm_brands`. Failing the task would protect nothing, since nothing is published from a confirmation, and the alert in section 3.2 needs the tile in `tiles_rescanned` anyway.
 
 Each verifier organisation will choose the brands it confirms. An organisation that wants alerts for its brand will need to ask at least `min_confirming` verifier organisations to list it. This can be done in the same way it asks the network to add the brand to the brand table.
 
@@ -117,7 +119,7 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 
 ## 9. Steps and tests
 
-1. **`confirm_brands` in the CT policy** (`cybermesh-verifier`). Tests: all tiles with a match for a listed brand will go into `tiles_rescanned`. A re-scan that differs will need a full re-scan. No matches confirmed this way will be published. A verified record would have the matches of a re-scanned tile equal to the verifier's own scan.
+1. **`confirm_brands` in the CT policy** (`cybermesh-verifier`, built). Tests: all tiles with a match for a listed brand will go into `tiles_rescanned`. A re-scan that differs will need a full re-scan. No matches confirmed this way will be published. A verified record would have the matches of a re-scanned tile equal to the verifier's own scan.
 2. **brand-watch network mode** (sections 3.2 and 3.3). Tests: a worker that invents a match will not give an alert. Records from fewer than `min_confirming` operators will not give an alert. A record where the `tiles_rescanned` does not have the tile will not count. A record where the signer is not the named verifier will be refused. A restart will neither lose an alert nor repeat a certificate.
 3. **Hidden matches.** If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
 4. **Same alerts as standalone.** In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.

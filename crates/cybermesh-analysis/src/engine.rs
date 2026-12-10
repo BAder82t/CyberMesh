@@ -99,6 +99,19 @@ fn truncate(mut s: String) -> String {
     s
 }
 
+/// What the brand and script checks found in one name, in brand-table order.
+#[derive(Default)]
+struct BrandChecks<'e> {
+    /// Brands whose token appears outside their legitimate domains.
+    impersonated: Vec<&'e str>,
+    /// `(part, brand)`: a part that is a near-miss spelling of the brand's token.
+    lookalikes: Vec<(String, &'e str)>,
+    /// Brands an internationalised label renders like.
+    homographs: Vec<&'e str>,
+    /// An internationalised label mixes Latin with Cyrillic, Greek or Armenian letters.
+    mixed_script: bool,
+}
+
 /// The deterministic domain risk engine bound to one evidence bundle.
 #[derive(Debug, Clone)]
 pub struct Engine {
@@ -204,12 +217,7 @@ impl Engine {
                 )),
             });
         }
-        // On user-content hosting platforms each subdomain is a separately controlled site:
-        // the platform's popularity says nothing about a customer's site.
-        let customer_site = self.evidence.hosting_platforms.contains(parts.registrable)
-            && !parts.subdomain_labels.is_empty()
-            && parts.subdomain_labels != ["www"];
-        let popular = !customer_site && self.evidence.popular.contains(parts.registrable);
+        let popular = self.is_popular(&parts);
         if popular {
             findings.push(Finding {
                 code: FindingCode::PopularDomain,
@@ -259,7 +267,50 @@ impl Engine {
         })
     }
 
-    fn lexical_findings(&self, p: &HostParts<'_>, out: &mut Vec<Finding>) {
+    /// True if the registrable domain is on the popularity list and the name is not a
+    /// customer's site on a hosting platform. A popular name gets no lexical findings.
+    fn is_popular(&self, parts: &HostParts<'_>) -> bool {
+        // On user-content hosting platforms each subdomain is a separately controlled site:
+        // the platform's popularity says nothing about a customer's site.
+        let customer_site = self.evidence.hosting_platforms.contains(parts.registrable)
+            && !parts.subdomain_labels.is_empty()
+            && parts.subdomain_labels != ["www"];
+        !customer_site && self.evidence.popular.contains(parts.registrable)
+    }
+
+    /// The protected brands that a name's brand findings name (`brand-impersonation`,
+    /// `brand-lookalike` and `idn-homograph`), by brand name, sorted and without repeats.
+    ///
+    /// The rules are those of [`Engine::assess`], which uses the same checks: a brand's own
+    /// domains and popular names give none. Unlike reading a finding's detail, which stops at
+    /// 200 characters, this names every brand, so a name stuffed with other brands' tokens
+    /// cannot hide one.
+    pub fn brands_signalled(&self, domain: &str) -> Result<Vec<String>, AnalysisError> {
+        if !is_normalized_domain(domain) {
+            return Err(AnalysisError::InvalidDomain(domain.to_owned()));
+        }
+        let Some(parts) = host_parts(domain) else {
+            return Ok(Vec::new());
+        };
+        if self.is_popular(&parts) {
+            return Ok(Vec::new());
+        }
+        let c = self.brand_checks(&parts);
+        let mut out: Vec<String> = c
+            .impersonated
+            .iter()
+            .chain(c.lookalikes.iter().map(|(_, b)| b))
+            .chain(c.homographs.iter())
+            .map(|b| (*b).to_owned())
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The brand and script checks of a name's labels, shared by the findings of
+    /// [`Engine::assess`] and by [`Engine::brands_signalled`].
+    fn brand_checks<'e>(&'e self, p: &HostParts<'_>) -> BrandChecks<'e> {
         // Labels that a registrant controls (everything left of the public suffix).
         // Punycode (xn--) labels are analysed separately in decoded form below; their ASCII
         // encoding carries no meaningful lexical signal.
@@ -272,37 +323,16 @@ impl Engine {
             .collect();
         let parts: Vec<&str> = labels.iter().flat_map(|l| l.split('-')).collect();
 
-        let mut impersonated = Vec::new();
-        let mut lookalikes = Vec::new();
+        let mut c = BrandChecks::default();
         for brand in &self.evidence.brands {
             if is_legitimate(brand, p.registrable) {
                 continue;
             }
             if brand_tokens_in(brand, &labels, &parts) {
-                impersonated.push(brand.name.as_str());
+                c.impersonated.push(brand.name.as_str());
             } else if let Some(part) = lookalike_part(brand, &parts) {
-                lookalikes.push(format!("{part}~{}", brand.name));
+                c.lookalikes.push((part.to_owned(), brand.name.as_str()));
             }
-        }
-        if !impersonated.is_empty() {
-            out.push(Finding {
-                code: FindingCode::BrandImpersonation,
-                points: scoring::BRAND_IMPERSONATION,
-                detail: truncate(format!(
-                    "brand name outside its legitimate domains: {}",
-                    impersonated.join(", ")
-                )),
-            });
-        }
-        if !lookalikes.is_empty() {
-            out.push(Finding {
-                code: FindingCode::BrandLookalike,
-                points: scoring::BRAND_LOOKALIKE,
-                detail: truncate(format!(
-                    "near-miss spelling of brand: {}",
-                    lookalikes.join(", ")
-                )),
-            });
         }
 
         // Internationalised labels: mixed scripts and homographs of protected brands.
@@ -311,13 +341,7 @@ impl Engine {
             let ulabels: Vec<&str> = unicode.split('.').collect();
             let controlled = ulabels.len().saturating_sub(p.suffix.split('.').count());
             let ulabels = &ulabels[..controlled];
-            if ulabels.iter().any(|l| is_mixed_script(l)) {
-                out.push(Finding {
-                    code: FindingCode::MixedScript,
-                    points: scoring::MIXED_SCRIPT,
-                    detail: "label mixes Latin with Cyrillic, Greek or Armenian letters".into(),
-                });
-            }
+            c.mixed_script = ulabels.iter().any(|l| is_mixed_script(l));
             let skel: Vec<String> = ulabels
                 .iter()
                 .filter(|l| !l.is_ascii())
@@ -326,7 +350,6 @@ impl Engine {
             if !skel.is_empty() {
                 let skel_refs: Vec<&str> = skel.iter().map(String::as_str).collect();
                 let skel_parts: Vec<&str> = skel_refs.iter().flat_map(|l| l.split('-')).collect();
-                let mut homographs = Vec::new();
                 for brand in &self.evidence.brands {
                     if is_legitimate(brand, p.registrable) {
                         continue;
@@ -336,21 +359,63 @@ impl Engine {
                             .iter()
                             .any(|s| brand.tokens.iter().any(|t| deleet(s) == *t))
                     {
-                        homographs.push(brand.name.as_str());
+                        c.homographs.push(brand.name.as_str());
                     }
-                }
-                if !homographs.is_empty() {
-                    out.push(Finding {
-                        code: FindingCode::IdnHomograph,
-                        points: scoring::IDN_HOMOGRAPH,
-                        detail: truncate(format!(
-                            "internationalised name renders like: {}",
-                            homographs.join(", ")
-                        )),
-                    });
                 }
             }
         }
+        c
+    }
+
+    fn lexical_findings(&self, p: &HostParts<'_>, out: &mut Vec<Finding>) {
+        let c = self.brand_checks(p);
+        if !c.impersonated.is_empty() {
+            out.push(Finding {
+                code: FindingCode::BrandImpersonation,
+                points: scoring::BRAND_IMPERSONATION,
+                detail: truncate(format!(
+                    "brand name outside its legitimate domains: {}",
+                    c.impersonated.join(", ")
+                )),
+            });
+        }
+        if !c.lookalikes.is_empty() {
+            let lookalikes: Vec<String> = c
+                .lookalikes
+                .iter()
+                .map(|(part, brand)| format!("{part}~{brand}"))
+                .collect();
+            out.push(Finding {
+                code: FindingCode::BrandLookalike,
+                points: scoring::BRAND_LOOKALIKE,
+                detail: truncate(format!(
+                    "near-miss spelling of brand: {}",
+                    lookalikes.join(", ")
+                )),
+            });
+        }
+        if c.mixed_script {
+            out.push(Finding {
+                code: FindingCode::MixedScript,
+                points: scoring::MIXED_SCRIPT,
+                detail: "label mixes Latin with Cyrillic, Greek or Armenian letters".into(),
+            });
+        }
+        if !c.homographs.is_empty() {
+            out.push(Finding {
+                code: FindingCode::IdnHomograph,
+                points: scoring::IDN_HOMOGRAPH,
+                detail: truncate(format!(
+                    "internationalised name renders like: {}",
+                    c.homographs.join(", ")
+                )),
+            });
+        }
+
+        // The labels a registrant controls, without punycode labels (as in `brand_checks`).
+        let mut labels: Vec<&str> = p.subdomain_labels.clone();
+        labels.push(p.registrable_label);
+        labels.retain(|l| !l.starts_with("xn--"));
 
         let joined = labels.join(".");
         let mut kws: Vec<&str> = scoring::KEYWORDS
@@ -754,5 +819,128 @@ mod tests {
         let e = test_engine();
         assert!(e.assess("Example.COM").is_err());
         assert!(e.assess("1.2.3.4").is_err());
+    }
+
+    /// The brands named in the brand-signal findings of `assess` (detail after `: `, a
+    /// lookalike written `part~brand`), for comparison with `brands_signalled`.
+    fn brands_in_findings(e: &Engine, d: &str) -> Vec<String> {
+        let mut out: Vec<String> = e
+            .assess(d)
+            .unwrap()
+            .findings
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.code,
+                    FindingCode::BrandImpersonation
+                        | FindingCode::BrandLookalike
+                        | FindingCode::IdnHomograph
+                )
+            })
+            .flat_map(|f| {
+                f.detail
+                    .rsplit(": ")
+                    .next()
+                    .unwrap_or("")
+                    .split(", ")
+                    .map(|b| b.split('~').next_back().unwrap_or(b).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn brands_signalled_names_the_brands_of_the_brand_findings() {
+        let e = test_engine();
+        for (d, want) in [
+            (
+                "examplebank-account-verify.example.net",
+                &["examplebank"][..],
+            ),
+            ("paypa1-secure.com", &["paypal"]),
+            ("xn--pypal-4ve.com", &["paypal"]),
+            ("paypal-icloud-login.example.org", &["apple", "paypal"]),
+            ("www.paypal.com", &[]),   // the brand's own domain
+            ("drive.google.com", &[]), // popular: no lexical findings at all
+            ("apple-pie-recipes.com", &["apple"]),
+            ("secure-login-account-update.example.com", &[]),
+            ("x7kq9zr2mw4tplv.top", &[]),
+            // A customer's site on a hosting platform is not covered by the platform's
+            // popularity.
+            ("paypal-login.weebly.com", &["paypal"]),
+            // Impersonation and a homograph of the same brand: named once.
+            ("paypal.xn--pypal-4ve.com", &["paypal"]),
+        ] {
+            let got = e.brands_signalled(d).unwrap();
+            assert_eq!(got, want, "{d}");
+            assert_eq!(got, brands_in_findings(&e, d), "{d}: same as the findings");
+        }
+        assert!(e.brands_signalled("Example.COM").is_err());
+        // The corpus of the golden vectors.
+        for d in [
+            "examplebank-secure-login.phish.localhost",
+            "examplebank-account-verify.phish.localhost",
+            "drive.google.com",
+            "xn--pypal-4ve.com",
+            "xn--bcher-kva.de",
+            "paypa1-secure.com",
+            "x7kq9zr2mw4tplv.top",
+            "a.b.c.d.e.example.com",
+            "secure-login-account-update.example.com",
+            "evil.github.io",
+            "www.example.co.uk",
+            "apple-pie-recipes.com",
+            "evil-login.weebly.com",
+        ] {
+            assert_eq!(
+                e.brands_signalled(d).unwrap(),
+                brands_in_findings(&e, d),
+                "{d}"
+            );
+        }
+    }
+
+    /// A finding's detail stops at 200 characters, so a name carrying many brand tokens can
+    /// push a brand out of the detail text. `brands_signalled` must still name it: otherwise
+    /// a name stuffed with other brands' tokens could hide the one a verifier confirms.
+    #[test]
+    fn brands_signalled_is_not_cut_by_the_detail_limit() {
+        let names: Vec<String> = (0..30u8)
+            .map(|i| {
+                format!(
+                    "brand{}{}",
+                    char::from(b'a' + i / 26),
+                    char::from(b'a' + i % 26)
+                )
+            })
+            .collect();
+        let mut ev = test_engine().evidence().clone();
+        ev.brands = names
+            .iter()
+            .map(|n| Brand {
+                name: n.clone(),
+                tokens: vec![n.clone()],
+                legitimate: vec![format!("{n}.com")],
+            })
+            .collect();
+        let e = Engine::new(ev);
+        // Seven 7-character tokens per label keeps each label under 63 characters.
+        let host = format!(
+            "{}.example.net",
+            names
+                .chunks(7)
+                .map(|c| c.join("-"))
+                .collect::<Vec<_>>()
+                .join(".")
+        );
+        let last = names.last().unwrap();
+        assert!(
+            !brands_in_findings(&e, &host).contains(last),
+            "the detail must actually be cut for this test to mean anything"
+        );
+        assert_eq!(e.brands_signalled(&host).unwrap(), names);
     }
 }
