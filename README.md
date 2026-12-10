@@ -43,7 +43,7 @@ The brand-watch command follows public CT logs and prints all new certificates f
 cargo run --release -p cybermesh-cli -- brand-watch --domain example.com
 ```
 
-What it reports, what it costs (about 45 GB of downloads a day for the three default logs) and what it misses: [docs/brand-watch.md](docs/brand-watch.md).
+What it reports, what it costs (about 45 GB of downloads a day for the default logs) and what it misses: [docs/brand-watch.md](docs/brand-watch.md).
 
 ### The whole network on one machine
 
