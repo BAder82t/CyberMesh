@@ -40,7 +40,9 @@ message, and cannot make a tag without the key and pad it is made from.
   used.
 * **Restore** (switch `RESTORE`). A backup records a party's cursors; a restore puts them back and
   reopens the endpoint. Pools are then unwitnessed: catch-up is off and an abandoned handshake leaves
-  the endpoint unsynced, as in the code.
+  the endpoint unsynced, as in the code's unwitnessed endpoints. `Endpoint::new` now refuses
+  unwitnessed pools (`evidence-pad-consumption.md`), so this configuration models the attack that
+  refusal prevents; only test code can still build such an endpoint.
 
 ## 2. What is proved
 

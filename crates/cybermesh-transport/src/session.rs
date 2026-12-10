@@ -138,6 +138,11 @@ pub enum TransportError {
     CatchUpBudget { gap: u64, left: u64 },
     #[error("the {pool} pool is claimed by another holder, such as another endpoint")]
     PoolInUse { pool: &'static str },
+    #[error(
+        "the {pool} pool has no restore witness: a restore of it could not be detected, so it \
+         cannot be used (docs/trust-fabric/design-restore-witness.md)"
+    )]
+    Unwitnessed { pool: &'static str },
 }
 
 /// The names of an endpoint's four pools, in the order of [`Endpoint::pool_ids`].
@@ -225,16 +230,22 @@ impl core::fmt::Debug for Endpoint {
 impl Endpoint {
     /// Check and take the four pools: encryption pools must have purpose `Encryption`,
     /// authentication pools `SlottedAuthentication`, all must be shared-secret provenance (local
-    /// randomness is refused) and all four must be distinct. `catch_up` bounds how far this side
-    /// follows a peer whose hello is ahead of it; [`CatchUp::NONE`] follows nothing. Following
-    /// needs all four pools witnessed: an unwitnessed receiver whose pools were rolled back under
-    /// it would take the loss of its own state for a peer that is ahead, follow it, and then spend
-    /// send material it has used before (`docs/trust-fabric/design-catch-up.md`, section 3).
+    /// randomness is refused), all four must be distinct, and **all four must be witnessed**, the
+    /// receive pools with a lease of 1. `catch_up` bounds how far this side follows a peer whose
+    /// hello is ahead of it; [`CatchUp::NONE`] follows nothing.
+    ///
+    /// An unwitnessed pool is refused because nothing local can tell it was restored from an older
+    /// copy: a restored unwitnessed pool hands out pad and authentication material it has already
+    /// used, and no exchange with the peer can tell for a message that was lost or in flight
+    /// (`docs/trust-fabric/known-issues.md`, #1). A witness only protects against what does not
+    /// roll it back too (`docs/trust-fabric/design-restore-witness.md`, section 4), and this check
+    /// trusts whatever `Witness` the pool was opened with: `FileWitness` is the only implementation
+    /// provided, and a custom one that keeps its records where the pool is restored voids it.
     ///
     /// # Errors
-    /// [`TransportError::BadEndpoint`]; [`TransportError::PoolInUse`] if another holder has claimed
-    /// one of the pools (`docs/trust-fabric/design-lanes.md`); entropy errors from claiming them, such
-    /// as a missing or unsafe claim file.
+    /// [`TransportError::BadEndpoint`]; [`TransportError::Unwitnessed`]; [`TransportError::PoolInUse`]
+    /// if another holder has claimed one of the pools (`docs/trust-fabric/design-lanes.md`); entropy
+    /// errors from claiming them, such as a missing or unsafe claim file.
     pub fn new(
         profile: SecurityProfile,
         role: Role,
@@ -243,6 +254,44 @@ impl Endpoint {
         recv_enc: Pool,
         recv_auth: Pool,
         catch_up: CatchUp,
+    ) -> Result<Self, TransportError> {
+        Self::build(
+            profile,
+            role,
+            [send_enc, send_auth, recv_enc, recv_auth],
+            catch_up,
+            true,
+        )
+    }
+
+    /// As [`Endpoint::new`], but accepting unwitnessed pools. Test code only: it keeps the tests of
+    /// the protocol logic and the demonstrations of the restore attacks on unwitnessed pools
+    /// (`resync/tests.rs`) running. Following a peer still needs every pool witnessed.
+    #[cfg(test)]
+    pub(crate) fn new_unwitnessed(
+        profile: SecurityProfile,
+        role: Role,
+        send_enc: Pool,
+        send_auth: Pool,
+        recv_enc: Pool,
+        recv_auth: Pool,
+        catch_up: CatchUp,
+    ) -> Result<Self, TransportError> {
+        Self::build(
+            profile,
+            role,
+            [send_enc, send_auth, recv_enc, recv_auth],
+            catch_up,
+            false,
+        )
+    }
+
+    fn build(
+        profile: SecurityProfile,
+        role: Role,
+        [send_enc, send_auth, recv_enc, recv_auth]: [Pool; 4],
+        catch_up: CatchUp,
+        require_witness: bool,
     ) -> Result<Self, TransportError> {
         if profile != SecurityProfile::InformationTheoretic {
             return Err(TransportError::ProfileUnsupported(profile));
@@ -283,6 +332,16 @@ impl Endpoint {
             return Err(TransportError::BadEndpoint(
                 "receive pools must use a witness lease of 1",
             ));
+        }
+        // Fail closed: without a witness, a restore of the pool cannot be detected and its
+        // material may be used a second time.
+        if require_witness
+            && let Some((pool, _)) = POOL_NAMES
+                .into_iter()
+                .zip(all)
+                .find(|(_, p)| p.witness_lease().is_none())
+        {
+            return Err(TransportError::Unwitnessed { pool });
         }
         if catch_up.follows() && all.iter().any(|p| p.witness_lease().is_none()) {
             return Err(TransportError::BadEndpoint(
@@ -527,6 +586,8 @@ fn parse_hello(b: &[u8], want_role: Role) -> Result<Hello, TransportError> {
 fn hello_slot(p: &Pool) -> Result<(u64, MacKey, Reservation), TransportError> {
     let slot = p.reserve_slot()?;
     let at = slot.offset();
+    #[cfg(test)]
+    spend_log::record(p.id(), at, AUTH_SLOT_LEN as u64);
     let (key, pad) = slot.into_halves();
     Ok((at, MacKey::from_reservation(key)?, pad))
 }
@@ -534,7 +595,10 @@ fn hello_slot(p: &Pool) -> Result<(u64, MacKey, Reservation), TransportError> {
 /// Spend the next slot for a message under the session key. Only the pad half is used; the key
 /// half is dropped unused, so that no byte a peer might read as a key was ever a pad.
 fn pad_slot(p: &Pool) -> Result<Reservation, TransportError> {
-    Ok(p.reserve_slot()?.into_halves().1)
+    let slot = p.reserve_slot()?;
+    #[cfg(test)]
+    spend_log::record(p.id(), slot.offset(), AUTH_SLOT_LEN as u64);
+    Ok(slot.into_halves().1)
 }
 
 /// The bytes spent must be the bytes that were checked.
@@ -784,6 +848,60 @@ fn peek_next_slot(pool: &Pool) -> Result<(u64, Zeroizing<Vec<u8>>), TransportErr
         }
         .into()),
         other => Ok((at, other?)),
+    }
+}
+
+/// Test hook: a log of every position a message used, as `(party, pool, offset, length)`, so that
+/// a test can check that no party ever uses a position of a pool twice, across restarts and
+/// restores. Burned material is not logged: it is never used. Off unless a test names the party
+/// it is acting as.
+#[cfg(test)]
+pub(crate) mod spend_log {
+    use std::cell::{Cell, RefCell};
+
+    use cybermesh_entropy::PoolId;
+
+    /// One use of pool material by one party.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Use {
+        pub(crate) party: u8,
+        pub(crate) pool: PoolId,
+        pub(crate) at: u64,
+        pub(crate) len: u64,
+    }
+
+    thread_local! {
+        static PARTY: Cell<Option<u8>> = const { Cell::new(None) };
+        static LOG: RefCell<Vec<Use>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Attribute what follows on this thread to `party`, and start logging.
+    pub(crate) fn act_as(party: u8) {
+        PARTY.with(|p| p.set(Some(party)));
+    }
+
+    /// Return what was logged on this thread so far, and clear it.
+    pub(crate) fn take() -> Vec<Use> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    /// Stop logging on this thread.
+    pub(crate) fn stop() {
+        PARTY.with(|p| p.set(None));
+        LOG.with(|l| l.borrow_mut().clear());
+    }
+
+    pub(crate) fn record(pool: PoolId, at: u64, len: u64) {
+        if let Some(party) = PARTY.with(Cell::get) {
+            LOG.with(|l| {
+                l.borrow_mut().push(Use {
+                    party,
+                    pool,
+                    at,
+                    len,
+                });
+            });
+        }
     }
 }
 
@@ -1176,7 +1294,11 @@ impl Session {
         frame[1..5].copy_from_slice(&(data.len() as u32).to_be_bytes());
         frame[5..5 + data.len()].copy_from_slice(data);
         let pad = match self.ep.send_enc.reserve(frame_len) {
-            Ok(p) => p.into_secret(),
+            Ok(p) => {
+                #[cfg(test)]
+                spend_log::record(self.ep.send_enc.id(), p.offset(), frame_len as u64);
+                p.into_secret()
+            }
             Err(e) => return self.kill(e.into()),
         };
         for (c, p) in frame.iter_mut().zip(pad.iter()) {
@@ -1284,7 +1406,10 @@ impl Session {
             .verify(&msg, &tag, auth_pad)
             .map_err(|_| TransportError::Authentication)?;
         // Authentic: now (and only now) spend the encryption pad.
-        let pad = self.ep.recv_enc.reserve(frame_len)?.into_secret();
+        let pad = self.ep.recv_enc.reserve(frame_len)?;
+        #[cfg(test)]
+        spend_log::record(self.ep.recv_enc.id(), pad.offset(), frame_len as u64);
+        let pad = pad.into_secret();
         let mut frame = signed[REC_HEADER..].to_vec();
         for (c, p) in frame.iter_mut().zip(pad.iter()) {
             *c ^= p;
@@ -1324,6 +1449,8 @@ fn frame_contents(frame: &[u8]) -> Result<(u8, usize), TransportError> {
     Ok((kind, len))
 }
 
+#[cfg(test)]
+mod adversary_tests;
 #[cfg(test)]
 mod catch_up_tests;
 #[cfg(test)]

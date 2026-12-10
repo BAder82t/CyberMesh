@@ -169,7 +169,7 @@ impl Rig {
             Role::Responder => (RI_ENC, RI_AUTH, IR_ENC, IR_AUTH),
         };
         let p = |t| self.pool(role, t);
-        Endpoint::new(IT, role, p(se), p(sa), p(re), p(ra), catch_up)
+        Endpoint::new_unwitnessed(IT, role, p(se), p(sa), p(re), p(ra), catch_up)
     }
     pub(crate) fn connect(&self) -> (Session, Session) {
         let (ini, hello) = Initiator::start(self.ep(Role::Initiator)).unwrap();

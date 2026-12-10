@@ -85,7 +85,8 @@ choice that matters.
 Whichever is used, the witness being missing or unreadable for a pool that has one must **fail closed**
 (no `reserve`, no silent fall back to "no witness"): this follows the standing rule against silent
 downgrades. A pool created without a witness stays an explicit, recorded mode that reports itself as
-unwitnessed.
+unwitnessed, and the transport refuses it: `Endpoint::new` builds an endpoint only from four witnessed
+pools (`TransportError::Unwitnessed`), because a restore of an unwitnessed pool cannot be detected.
 
 ## 4. What this does not close
 
@@ -104,7 +105,7 @@ unwitnessed.
 | Where | What |
 |---|---|
 | `cybermesh-entropy` | `Witness` and `WitnessClaim` traits, `FileWitness`; every `Pool::create` and `open` states `Witnessing::Unwitnessed` or `Witnessed { witness, lease }`. A pool created with a witness cannot be opened without it, and one created without cannot gain one. A missing, corrupt, busy or rolled-back witness stops the pool. A witness inside the pool directory is refused. |
-| `cybermesh-transport` | receive pools need a lease of 1; `Endpoint::restore_detected`; a restore seen under a live endpoint closes the handshake gate until the next resync; resync may follow a peer to the end of a pool across a gap shorter than a reservation. Message formats and `VERSION` are unchanged. |
+| `cybermesh-transport` | every pool of an endpoint must be witnessed (`Unwitnessed` otherwise; `evidence-pad-consumption.md`); receive pools need a lease of 1; `Endpoint::restore_detected`; a restore seen under a live endpoint closes the handshake gate until the next resync; resync may follow a peer to the end of a pool across a gap shorter than a reservation. Message formats and `VERSION` are unchanged. |
 | `cybermesh-node` | nothing: the node does not use the pools. |
 
 Operational limits of the file witness:

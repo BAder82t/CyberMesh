@@ -136,11 +136,13 @@ copies of the sender's two pools forward to those cursors and spends the hello's
 followed, so one handshake heals both directions. Records are not: a lost record still ends the
 session.
 
-Following needs all four pools **witnessed**; `Endpoint::new` refuses bounds that can follow anything
-otherwise. A receiver cannot tell a loss on the wire from a rollback of its own pools: an unwitnessed
-one rolled back under a live endpoint would follow the next hello and answer with send material it has
-already used. A witnessed pool notices such a rollback and closes the gate first (`NotSynced`), also at
-the initiator's `finish`. Unwitnessed endpoints follow nothing and resync after every loss.
+Following needs all four pools **witnessed**. `Endpoint::new` refuses unwitnessed pools altogether
+(`Unwitnessed`): a restore of such a pool cannot be detected (`known-issues.md` #1,
+`evidence-pad-consumption.md`). A receiver cannot tell a loss on the wire from a rollback of its own
+pools: an unwitnessed one rolled back under a live endpoint would follow the next hello and answer with
+send material it has already used. A witnessed pool notices such a rollback and closes the gate first
+(`NotSynced`), also at the initiator's `finish`. Unwitnessed endpoints, which only test code can still
+build, follow nothing and resync after every loss.
 
 Two bounds, given to `Endpoint::new` as `CatchUp { max_step, budget }`, limit what hellos can make a
 party burn: `max_step` per pool and per hello (`CatchUpExceedsPolicy`), and `budget` in total over
@@ -152,7 +154,9 @@ what a handshake burned.
 `Initiator::abandon` and `Responder::abandon` give the pools back when no answer comes, still synced
 if all four pools are witnessed, so that a lost hello or finished message is followed at the next
 attempt instead of costing a reopen and a resync. An unwitnessed endpoint comes back unsynced and
-resyncs first, as a reopened one would. A handshake that **fails** still drops the endpoint.
+resyncs first, as a reopened one would. A handshake that **fails** still drops the endpoint; reopening
+its pools burns up to one lease of each send pool, so an unauthenticated message that makes a handshake
+fail costs the receiver that much material (`evidence-pad-consumption.md`, section 8).
 
 A hello that was never delivered can be delivered late, or replayed, once: the responder follows it
 onto material the initiator has already spent and spends one slot on its own hello, which the
