@@ -50,7 +50,8 @@ another: `safe` 47 s, `startup_both_loss_pad` 172 s, `startup_both_catchup_loss_
 `startup_both_witness_keepflag` 36 s, `startup_both_witness_bothrestored` 91 s,
 `startup_both_catchup_witness_loss` 44 s and `startup_both_catchup_witness_bothrestored` 72 s. A
 hosted runner has 4 vCPUs and is expected to be 3 to 5 times slower, so the per-PR job has a
-90-minute limit. Its first hosted run, on PR #100, took 51 minutes for 44 configurations.
+90-minute limit. Its first hosted run, on PR #100, took 51 minutes for 44 configurations. A local run
+of `run.sh --fast` on the 14-core machine, with the 45 configurations of PR #103, took 918 s.
 
 ## What is modelled
 

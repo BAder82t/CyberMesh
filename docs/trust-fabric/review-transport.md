@@ -6,7 +6,9 @@ claims a result beyond what the documents it points to state.
 
 This page is for an outside reviewer. It lists what is claimed, what to read and in which order, what
 the claim assumes, every machine check with its command, what the checks do not show, and the places
-where an argument is new and has not been read by anyone outside the project.
+where an argument is new and has not been read by anyone outside the project. It is Part A of the
+outside review package: `review.md` gives the review target, the scope and how to report, and Part B,
+`review-pad-consumption.md`, covers restores and synchronisation (#1 and #2).
 
 ## 1. The claim
 
@@ -38,7 +40,8 @@ The evidence behind each guarantee is the table in `transport-protocol.md`, sect
 11. `design-handshake-proof.md`: the plan this package belongs to, and which steps are done.
 12. `literature-review.md`: what was read in the sources the statement uses.
 13. `evidence-pad-consumption.md`: restores and synchronisation (issues #1 and #2): the supported
-    scenarios, the refusals and the adversarial tests. Context for A1 and A3, not part of the claim.
+    scenarios, the refusals and the adversarial tests. Context for A1 and A3, not part of the claim;
+    Part B (`review-pad-consumption.md`) is the review package for them.
 
 ## 3. Assumptions and the known issues they depend on
 
@@ -64,9 +67,9 @@ report any difference.
 | Lean proofs | `cd formal/lean && lake exe cache get && ./check.sh` | builds; `leanchecker` replays every declaration; statements, definitions and axioms equal `pins.expected`; every theorem depends only on `propext`, `Classical.choice`, `Quot.sound`; no `sorry`, `native_decide` or new axioms; exit status 0 | not recorded in the sources. `lake exe cache get` downloads several gigabytes. CI (`.github/workflows/lean.yml`) allows 60 minutes |
 | Tamarin model | `cd formal/tamarin && ./check.sh` (after `gen/build.sh` if `gen/` changed; `Transport.oracle` needs `python3`) | every configuration in `expected.txt` gives the outcome listed there (the 21 base lemmas verified, the existence lemmas found, the restore and mutation attacks found where `expected.txt` says so); no wellformedness warning; exit status 0 | not recorded in the sources. Single runs that ended without a result took 17 to 46 minutes before running out of memory (the configurations the documents list as not found or inconclusive). CI (`.github/workflows/tamarin.yml`) allows 240 minutes |
 | One Tamarin lemma | `cd formal/tamarin && tamarin-prover --prove=NAME -D=SWITCH Transport.spthy` | as in `expected.txt` | per lemma; see above |
-| TLA+ model | `TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh` | each configuration gives its expected result (`formal-model.md`); bounds: 3 slots per pool, 4 messages, one restore (some configurations use other bounds, listed there) | not recorded for the whole run. One configuration at `MaxSends = 3` was stopped after about 5 hours (documented as not shown for larger bounds) |
+| TLA+ model | `TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh` (all 49 configurations); `--fast` leaves out the four slowest, as CI does on pull requests | each configuration gives its expected result (`formal-model.md`); bounds: 3 slots per pool, 4 messages, one restore (some configurations use other bounds, listed there) | `--fast`: 918 s on a 14-core laptop, 51 minutes for 44 configurations on a hosted runner; the four slowest took 410 to 551 s each; not recorded for the whole run. One configuration at `MaxSends = 3` was stopped after about 5 hours (documented as not shown for larger bounds) |
 | Kani harnesses | `cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup && cargo kani -p cybermesh-transport` | 16 successfully verified harnesses, 0 failures | one run on an Apple silicon laptop: 4 min 21 s, peak resident set 6.1 GB (`proofs-kani.md`, section 2); a runner needs memory of about 8 GB |
-| Rust tests | `cargo test --workspace --all-features`; for the transport alone `cargo test -p cybermesh-transport -p cybermesh-entropy -p cybermesh-trust` | all tests pass | not recorded in the sources |
+| Rust tests | `cargo test --workspace --all-features`; for the transport alone `cargo test -p cybermesh-transport -p cybermesh-entropy -p cybermesh-trust` | all tests pass | 268 s for the workspace on a 14-core laptop, measured when the package was prepared |
 
 What a pass means: the Lean theorems follow from the Lean definitions; the Tamarin lemmas follow from
 the symbolic model; TLC found no violation in a small bounded space; the tests pass in the cases they
@@ -160,8 +163,9 @@ questions follow from that list.
 7. P7: does agreement on the handshake follow from the tagged hellos, given the two inconclusive
    mutation runs (`MUT_NO_TRANSCRIPT`, `MUT_NO_SEQ`)? Is there an attack the symbolic model cannot
    express because tags are perfect?
-8. P5 and P8: ending and abandoning a session, and sync responses tagged with a whole slot: are all
-   their checks among those counted in P4?
+8. P5 and P8: ending and abandoning a session, a handshake step that fails (which hands the endpoint
+   back unsynced, in a `HandshakeError`), and sync responses tagged with a whole slot: are all their
+   checks among those counted in P4?
 9. The mapping in `security-statement.md` section 5 and the Evidence table in `transport-protocol.md`:
    does any row claim more than its evidence shows?
 10. Does the Tamarin model (`proofs-tamarin.md`, section 4, lists where it differs from the code) omit
