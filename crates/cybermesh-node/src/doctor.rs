@@ -184,6 +184,8 @@ struct Node {
     control_dir: Option<PathBuf>,
     domains_file: Option<PathBuf>,
     resources: Option<ResourcePolicy>,
+    /// CT policies with their section name (`ct_policy`, `ct.policy`), for `confirm_brands`.
+    ct_policies: Vec<(&'static str, cybermesh_verifier::ct::CtPolicy)>,
 }
 
 fn load_node(path: &Path, kind: Option<NodeKind>) -> Result<Node, String> {
@@ -209,6 +211,7 @@ fn load_node(path: &Path, kind: Option<NodeKind>) -> Result<Node, String> {
                 control_dir: Some(c.control_dir),
                 domains_file: None,
                 resources: Some(c.resources),
+                ct_policies: Vec::new(),
             }
         }
         NodeKind::Verifier => {
@@ -226,6 +229,7 @@ fn load_node(path: &Path, kind: Option<NodeKind>) -> Result<Node, String> {
                 control_dir: None,
                 domains_file: None,
                 resources: None,
+                ct_policies: vec![("ct_policy", c.ct_policy)],
             }
         }
         NodeKind::Coordinator => {
@@ -246,6 +250,11 @@ fn load_node(path: &Path, kind: Option<NodeKind>) -> Result<Node, String> {
                 control_dir: None,
                 domains_file: Some(c.domains_file),
                 resources: None,
+                ct_policies: c
+                    .ct
+                    .map(|ct| ("ct.policy", ct.policy))
+                    .into_iter()
+                    .collect(),
             }
         }
     })
@@ -478,13 +487,37 @@ fn check_enrolment(node: &Node, keys: &[LoadedKey], m: &TrustManifest, checks: &
 
 fn check_evidence(node: &Node, checks: &mut Vec<Check>) {
     match cybermesh_analysis::EvidenceBundle::load(&node.evidence_dir) {
-        Ok(_) => checks.push(Check::ok(
-            "evidence",
-            format!(
-                "{} loads and every file matches its pinned digest",
-                node.evidence_dir.display()
-            ),
-        )),
+        Ok(ev) => {
+            checks.push(Check::ok(
+                "evidence",
+                format!(
+                    "{} loads and every file matches its pinned digest",
+                    node.evidence_dir.display()
+                ),
+            ));
+            for (section, p) in &node.ct_policies {
+                if p.confirm_brands.is_empty() {
+                    continue;
+                }
+                checks.push(match p.check_brands(&ev) {
+                    Ok(()) => Check::ok(
+                        "confirm_brands",
+                        format!(
+                            "{section}: {} brand(s), all in the pinned brand table",
+                            p.confirm_brands
+                                .iter()
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .len()
+                        ),
+                    ),
+                    Err(e) => Check::fail(
+                        "confirm_brands",
+                        format!("{section}: {e}"),
+                        "use brand names exactly as in the evidence's brands.json",
+                    ),
+                });
+            }
+        }
         Err(e) => checks.push(Check::fail(
             "evidence",
             format!("{}: {e}", node.evidence_dir.display()),
@@ -953,6 +986,49 @@ mod tests {
         );
         assert_eq!(NodeKind::detect("name = \"x\"\n"), None);
         assert_eq!(NodeKind::detect("not toml ==="), None);
+    }
+
+    #[test]
+    fn confirm_brands_must_be_brands_of_the_pinned_table() {
+        let f = Fixture::new();
+        f.net
+            .verifier
+            .write_to_file(&f.path("verifier.key.json"))
+            .unwrap();
+        let evidence = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../datasets/demo/evidence");
+        for (brands, ok) in [
+            ("\"paypal\", \"examplebank\"", true),
+            ("\"paypal\", \"paypa1\"", false),
+        ] {
+            std::fs::write(
+                f.path("verifier.toml"),
+                format!(
+                    "network_id = \"cybermesh-test\"\nkey = \"verifier.key.json\"\nmanifest = \"manifest.json\"\n\
+                     governance_root = \"governance-root.json\"\nevidence_dir = \"{}\"\nstate_dir = \"state\"\n\
+                     listen = [\"/ip4/127.0.0.1/tcp/{}\"]\n[ct_policy]\nconfirm_brands = [{brands}]\n",
+                    evidence.display(),
+                    free_port()
+                ),
+            )
+            .unwrap();
+            let r = run(
+                &f.path("verifier.toml"),
+                None,
+                &Options {
+                    now: NOW + 60,
+                    probe: false,
+                    probe_timeout: Duration::from_secs(2),
+                },
+            );
+            assert_eq!(r.kind, Some(NodeKind::Verifier));
+            let c = check(&r, "confirm_brands");
+            if ok {
+                assert_eq!(c.status, Status::Ok, "{}", r.render());
+            } else {
+                assert_eq!(c.status, Status::Fail, "{}", r.render());
+                assert!(c.detail.contains("paypa1"), "{}", c.detail);
+            }
+        }
     }
 
     #[test]

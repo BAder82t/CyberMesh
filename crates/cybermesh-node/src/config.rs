@@ -353,6 +353,17 @@ mod tests {
     }
 
     #[test]
+    fn ct_policy_confirm_brands_parses_and_is_empty_by_default() {
+        let c: CtScanConfig = toml::from_str(
+            "log_id = \"x\"\ntile_count = 8\n[policy]\nconfirm_brands = [\"paypal\", \"examplebank\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.policy.confirm_brands, vec!["paypal", "examplebank"]);
+        let d: CtScanConfig = toml::from_str("log_id = \"x\"\ntile_count = 8\n").unwrap();
+        assert!(d.policy.confirm_brands.is_empty());
+    }
+
+    #[test]
     fn partial_ct_policy_table_uses_defaults() {
         let c: CtScanConfig =
             toml::from_str("log_id = \"x\"\ntile_count = 8\n[policy]\npublish_warnings = true\n")

@@ -537,3 +537,299 @@ fn unanchored_tiles_leave_the_task_insufficient_and_fault_nobody() {
     assert_eq!(rec.status, TaskStatus::Insufficient);
     assert!(rec.outcomes.is_empty());
 }
+
+// ---- Confirming chosen brands (`confirm_brands`, docs/design-verified-brand-alerts.md) ----
+
+fn confirming(f: &Fx, spot: usize, brands: &[&str]) -> CtTaskVerifier {
+    CtTaskVerifier::new(
+        f.task.clone(),
+        f.digest,
+        vid(),
+        CtPolicy {
+            spot_check_tiles: spot,
+            confirm_brands: brands.iter().map(|b| (*b).to_owned()).collect(),
+            ..CtPolicy::default()
+        },
+        Policy::default(),
+        Limits::default(),
+    )
+    .unwrap()
+}
+
+/// A match for `examplebank` in tile 0, where the log has none (a name the engine flags:
+/// not under a popular domain such as `example.com`).
+fn fabricated() -> CtMatch {
+    CtMatch {
+        index: 10,
+        name: "examplebank-login-portal.net".into(),
+        risk_score_bp: 6000,
+        verdict: Verdict::Suspicious,
+        codes: vec![FindingCode::BrandImpersonation],
+    }
+}
+
+/// The record's matches that fall in `tile`.
+fn matches_in(ct: &cybermesh_verifier::ct::CtScanDetail, tile: u64) -> Vec<CtMatch> {
+    let range = tile * 256..(tile + 1) * 256;
+    ct.matches
+        .iter()
+        .filter(|m| range.contains(&m.index))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn tiles_with_a_match_for_a_confirmed_brand_are_rescanned_and_nothing_is_published() {
+    let f = fx(&[0, 1]);
+    // Tile 1 holds two `examplebank` names, tile 3 a `paypal` lookalike; spot checks are off,
+    // so every re-scan below comes from the confirmation.
+    for (brands, want) in [
+        (&[][..], vec![]),
+        (&["examplebank"][..], vec![1u64]),
+        (&["paypal"][..], vec![3]),
+        (&["examplebank", "paypal"][..], vec![1, 3]),
+        (&["apple"][..], vec![]),
+    ] {
+        let mut v = confirming(&f, 0, brands);
+        for w in [0, 1] {
+            assert_eq!(
+                v.submit(&f.result(w, f.honest.clone()), &f.net.manifest, NOW + 2),
+                SubmitOutcome::Accepted
+            );
+        }
+        let rec = v.finalize(Some(&f.engine), Some(&f.oracle()), b"seed", NOW + 3);
+        assert_eq!(rec.status, TaskStatus::Verified, "{brands:?}");
+        assert!(rec.faults.is_empty(), "{brands:?}");
+        let ct = rec.ct.as_ref().unwrap();
+        assert_eq!(ct.tiles_rescanned, want, "{brands:?}");
+        assert!(rec.recomputed == !want.is_empty(), "{brands:?}");
+        // `publish_warnings` is off: confirming a brand never turns a match into a warning.
+        assert!(rec.outcomes.is_empty(), "{brands:?}");
+        for t in &want {
+            assert_eq!(matches_in(ct, *t), f.honest[*t as usize].matches);
+        }
+    }
+}
+
+#[test]
+fn a_fabricated_match_for_a_confirmed_brand_is_caught_by_the_confirmation() {
+    let f = fx(&[0, 1]);
+    let mut lie = f.honest.clone();
+    lie[0].matches.push(fabricated());
+    // Without the brand listed (and spot checks off) two colluding operators that sign the
+    // same fabricated match are verified: nothing re-scans tile 0.
+    let mut v = confirming(&f, 0, &[]);
+    for w in [0, 1] {
+        v.submit(&f.result(w, lie.clone()), &f.net.manifest, NOW + 2);
+    }
+    let rec = v.finalize(Some(&f.engine), Some(&f.oracle()), b"seed", NOW + 3);
+    assert_eq!(rec.status, TaskStatus::Verified);
+    assert!(rec.ct.unwrap().matches.contains(&fabricated()));
+
+    // With the brand listed, the confirmation re-scans tile 0, finds no such match, re-scans
+    // the whole task and faults both workers.
+    let mut v = confirming(&f, 0, &["examplebank"]);
+    for w in [0, 1] {
+        v.submit(&f.result(w, lie.clone()), &f.net.manifest, NOW + 2);
+    }
+    let rec = v.finalize(Some(&f.engine), Some(&f.oracle()), b"seed", NOW + 3);
+    assert_ne!(rec.status, TaskStatus::Verified);
+    assert_eq!(rec.faults.len(), 2);
+    assert!(
+        rec.faults
+            .iter()
+            .all(|x| x.kind == FaultKind::IncorrectResult)
+    );
+    let ct = rec.ct.unwrap();
+    assert_eq!(
+        ct.tiles_rescanned,
+        vec![0, 1, 2, 3],
+        "a differing re-scan re-scans the task"
+    );
+    assert!(!ct.matches.contains(&fabricated()));
+}
+
+/// A tile that is only there for `confirm_brands` and cannot be re-scanned stays unconfirmed
+/// (out of `tiles_rescanned`), and the task is settled exactly as without `confirm_brands`:
+/// failing it would protect nothing, since nothing is published from a confirmation.
+#[test]
+fn a_confirmation_that_cannot_be_made_leaves_the_tile_unconfirmed_and_the_task_as_before() {
+    let f = fx(&[0, 1]);
+    /// The log's roots are available, its data tiles are not.
+    struct RootsOnly<'a>(Oracle<'a>);
+    impl CtOracle for RootsOnly<'_> {
+        fn tile_root(&self, log: &str, tile: u64) -> Option<Digest> {
+            self.0.tile_root(log, tile)
+        }
+        fn rescan(&self, _: &str, _: u64) -> Option<TileScanResult> {
+            None
+        }
+    }
+    let roots_only = RootsOnly(f.oracle());
+    // No log access at all (the node's checkpoint is stale, or the log showed a split view),
+    // then roots but no data tiles.
+    for oracle in [None, Some(&roots_only as &dyn CtOracle)] {
+        let mut status = Vec::new();
+        for brands in [&[][..], &["examplebank"][..]] {
+            let mut v = confirming(&f, 0, brands);
+            for w in [0, 1] {
+                v.submit(&f.result(w, f.honest.clone()), &f.net.manifest, NOW + 2);
+            }
+            let rec = v.finalize(Some(&f.engine), oracle, b"seed", NOW + 3);
+            assert!(rec.ct.as_ref().unwrap().tiles_rescanned.is_empty());
+            assert!(rec.faults.is_empty());
+            status.push(rec.status);
+        }
+        assert_eq!(status[0], TaskStatus::Verified, "control run");
+        assert_eq!(status[1], status[0], "confirm_brands changes nothing here");
+    }
+}
+
+/// Without an engine the verifier cannot attribute a match to a brand, so nothing is
+/// confirmed; the alerting node requires a confirmation, so it raises no alert from this.
+#[test]
+fn without_an_engine_nothing_is_confirmed() {
+    let f = fx(&[0, 1]);
+    let mut v = confirming(&f, 0, &["examplebank"]);
+    for w in [0, 1] {
+        v.submit(&f.result(w, f.honest.clone()), &f.net.manifest, NOW + 2);
+    }
+    let rec = v.finalize(None, Some(&f.oracle()), b"seed", NOW + 3);
+    assert!(rec.ct.unwrap().tiles_rescanned.is_empty());
+}
+
+/// The property the alerting node relies on (design section 2): in a `verified` record, the
+/// matches of every tile in `tiles_rescanned` are the verifier's own scan of that tile, never
+/// a worker's claim. Checked over lies by one, two or all three operators and many
+/// spot-check seeds. When all of them sign the same lie, only the spot check and the
+/// confirmation stand between it and a verified record.
+#[test]
+fn in_a_verified_record_every_rescanned_tile_holds_the_verifiers_own_scan() {
+    let f = fx(&[0, 1, 2]);
+    type Lie = fn(&mut Vec<TileScanResult>);
+    // (what, lie, whether a record that verifies it with all three workers lying is a bug)
+    let lies: [(&str, Lie, bool); 6] = [
+        ("honest", |_| {}, false),
+        (
+            "fabricated confirmed-brand match",
+            |t| t[0].matches.push(fabricated()),
+            true,
+        ),
+        (
+            "omitted one of a tile's confirmed-brand matches",
+            |t| t[1].matches.retain(|m| m.name != LOOKALIKE),
+            true,
+        ),
+        // The weak point of the design (section 5): a tile whose confirmed-brand matches are
+        // all hidden has none left to confirm, so only a spot check of that tile catches it.
+        (
+            "omitted all of a tile's confirmed-brand matches",
+            |t| t[1].matches.retain(|m| !m.name.starts_with("examplebank")),
+            false,
+        ),
+        ("omitted other-brand match", |t| t[3].matches.clear(), false),
+        (
+            "skipped parsing",
+            |t| t[2].names_digest = Digest::of(b"skipped"),
+            false,
+        ),
+    ];
+    let mut verified = 0;
+    let mut verified_with_all_lying = 0;
+    for (what, lie, bug_if_verified) in lies {
+        for liars in [&[0usize][..], &[0, 1], &[0, 1, 2]] {
+            for seed in 0..16u8 {
+                let mut v = confirming(&f, 1, &["examplebank"]);
+                for w in [0, 1, 2] {
+                    let mut tiles = f.honest.clone();
+                    if liars.contains(&w) {
+                        lie(&mut tiles);
+                    }
+                    v.submit(&f.result(w, tiles), &f.net.manifest, NOW + 2);
+                }
+                let rec = v.finalize(Some(&f.engine), Some(&f.oracle()), &[seed], NOW + 3);
+                if rec.status != TaskStatus::Verified {
+                    continue;
+                }
+                verified += 1;
+                if liars.len() == 3 && what != "honest" {
+                    verified_with_all_lying += 1;
+                    assert!(
+                        !bug_if_verified,
+                        "{what}, seed {seed}: verified although all workers lied"
+                    );
+                }
+                let ct = rec.ct.unwrap();
+                for t in 0..4u64 {
+                    let confirmed_brand = matches_in(&ct, t).iter().any(|m| {
+                        f.engine
+                            .brands_signalled(&m.name)
+                            .unwrap()
+                            .contains(&"examplebank".to_owned())
+                    });
+                    assert!(
+                        !confirmed_brand || ct.tiles_rescanned.contains(&t),
+                        "{what}, liars {liars:?}, seed {seed}: tile {t} has a confirmed-brand \
+                         match but was not re-scanned"
+                    );
+                }
+                for t in &ct.tiles_rescanned {
+                    assert_eq!(
+                        matches_in(&ct, *t),
+                        f.honest[*t as usize].matches,
+                        "{what}, liars {liars:?}, seed {seed}, tile {t}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(verified >= 48, "only {verified} verified runs");
+    // Lies about tiles nobody confirms survive the seeds that do not spot-check their tile,
+    // so the property is exercised on records that verified a lie.
+    assert!(
+        verified_with_all_lying > 0,
+        "no verified run with all workers lying"
+    );
+}
+
+#[test]
+fn confirm_brands_must_name_brands_of_the_pinned_table() {
+    let f = fx(&[0, 1]);
+    let ok = CtPolicy {
+        confirm_brands: vec!["paypal".into(), "examplebank".into()],
+        ..CtPolicy::default()
+    };
+    assert!(ok.check_brands(f.engine.evidence()).is_ok());
+    let bad = CtPolicy {
+        confirm_brands: vec!["paypal".into(), "paypa1".into()],
+        ..CtPolicy::default()
+    };
+    let e = bad.check_brands(f.engine.evidence()).unwrap_err();
+    assert!(e.contains("paypa1"), "{e}");
+    assert!(
+        CtPolicy::default()
+            .check_brands(f.engine.evidence())
+            .is_ok()
+    );
+    let too_many = CtPolicy {
+        confirm_brands: vec!["paypal".into(); cybermesh_verifier::ct::MAX_CONFIRM_BRANDS + 1],
+        ..CtPolicy::default()
+    };
+    let e = too_many.check_brands(f.engine.evidence()).unwrap_err();
+    assert!(e.contains("at most 64"), "{e}");
+    // A confirmation is a re-scan proven against the log: it needs `check_log_roots`.
+    let unproven = CtPolicy {
+        check_log_roots: false,
+        ..ok.clone()
+    };
+    let e = unproven.check_brands(f.engine.evidence()).unwrap_err();
+    assert!(e.contains("check_log_roots"), "{e}");
+    let off = CtPolicy {
+        check_log_roots: false,
+        ..CtPolicy::default()
+    };
+    assert!(
+        off.check_brands(f.engine.evidence()).is_ok(),
+        "no brands, no rule"
+    );
+}
