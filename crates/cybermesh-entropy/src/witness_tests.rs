@@ -34,7 +34,7 @@ impl Rig {
         r
     }
     fn witness(&self) -> FileWitness {
-        FileWitness::open(self.witness.path()).unwrap()
+        FileWitness::open_on_pool_file_system(self.witness.path()).unwrap()
     }
     fn try_open(&self, lease: u64) -> Result<Pool, EntropyError> {
         let w = self.witness();
@@ -254,7 +254,7 @@ fn a_witness_inside_the_pool_directory_is_refused() {
     let inner = d.path().join("w");
     std::fs::create_dir(&inner).unwrap();
     for dir in [d.path(), inner.as_path()] {
-        let w = FileWitness::open(dir).unwrap();
+        let w = FileWitness::open_on_pool_file_system(dir).unwrap();
         let made = Pool::create(
             d.path(),
             ID,
@@ -268,6 +268,75 @@ fn a_witness_inside_the_pool_directory_is_refused() {
         );
         assert!(matches!(made, Err(EntropyError::WitnessInsidePool)));
     }
+}
+
+/// Two temporary directories share a file system: a snapshot of it would take pool and witness
+/// together, so the pool refuses the witness, before it creates anything and before it reads
+/// anything when opened.
+#[test]
+fn a_witness_on_the_pools_file_system_is_refused() {
+    let (pool, witness) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let w = FileWitness::open(witness.path()).unwrap();
+    let create = |w: &FileWitness| {
+        Pool::create(
+            pool.path(),
+            ID,
+            Purpose::Encryption,
+            Provenance::ProvisionedShared,
+            &material(64),
+            Witnessing::Witnessed {
+                witness: w,
+                lease: 1,
+            },
+        )
+    };
+    let made = create(&w);
+    assert!(
+        matches!(made, Err(EntropyError::WitnessOnPoolFileSystem)),
+        "{made:?}"
+    );
+    assert_eq!(std::fs::read_dir(pool.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(witness.path()).unwrap().count(), 0);
+
+    // Made with the test-only witness, then opened with a checked one.
+    let test_only = FileWitness::open_on_pool_file_system(witness.path()).unwrap();
+    create(&test_only).unwrap().reserve(8).unwrap();
+    let opened = Pool::open(
+        pool.path(),
+        ID,
+        Witnessing::Witnessed {
+            witness: &w,
+            lease: 1,
+        },
+    );
+    assert!(
+        matches!(opened, Err(EntropyError::WitnessOnPoolFileSystem)),
+        "{opened:?}"
+    );
+    assert_eq!(Pool::recorded_stats(pool.path(), ID).unwrap().consumed, 8);
+}
+
+#[test]
+fn whether_a_witness_shares_a_file_system_is_read_from_the_device_and_fails_closed() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let w = FileWitness::open(a.path()).unwrap();
+    assert!(w.shares_file_system_with(b.path()));
+    assert!(
+        w.shares_file_system_with(&b.path().join("missing")),
+        "a path that cannot be read is taken to share the file system"
+    );
+    assert!(
+        !FileWitness::open_on_pool_file_system(a.path())
+            .unwrap()
+            .shares_file_system_with(b.path())
+    );
+    // `/dev` is a file system of its own on Linux and on macOS.
+    #[cfg(unix)]
+    assert!(
+        !FileWitness::open(Path::new("/dev"))
+            .unwrap()
+            .shares_file_system_with(b.path())
+    );
 }
 
 #[test]
@@ -408,6 +477,12 @@ struct CountingClaim {
 impl Witness for Counting {
     fn enroll(&self, pool: PoolId) -> Result<(), WitnessError> {
         self.inner.enroll(pool)
+    }
+    fn lies_within(&self, dir: &Path) -> bool {
+        self.inner.lies_within(dir)
+    }
+    fn shares_file_system_with(&self, dir: &Path) -> bool {
+        self.inner.shares_file_system_with(dir)
     }
     fn claim(&self, pool: PoolId) -> Result<Box<dyn WitnessClaim>, WitnessError> {
         Ok(Box::new(CountingClaim {

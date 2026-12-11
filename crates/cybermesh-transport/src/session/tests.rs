@@ -43,7 +43,7 @@ fn make(
     } else {
         (Purpose::SlottedAuthentication, auth)
     };
-    let w = witness.map(|w| FileWitness::open(w).unwrap());
+    let w = witness.map(|w| FileWitness::open_on_pool_file_system(w).unwrap());
     let witnessing = match &w {
         Some(w) => Witnessing::Witnessed {
             witness: w,
@@ -68,7 +68,7 @@ pub(crate) fn open(dir: &Path, tag: u8) -> Pool {
 
 /// Open a pool, through its witness if it has one (with a lease of 1).
 pub(crate) fn open_in(dir: &Path, witness: Option<&Path>, tag: u8) -> Pool {
-    let w = witness.map(|w| FileWitness::open(w).unwrap());
+    let w = witness.map(|w| FileWitness::open_on_pool_file_system(w).unwrap());
     let witnessing = match &w {
         Some(w) => Witnessing::Witnessed {
             witness: w,

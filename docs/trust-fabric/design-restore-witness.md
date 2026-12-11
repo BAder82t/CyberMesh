@@ -90,8 +90,10 @@ pools (`TransportError::Unwitnessed`), because a restore of an unwitnessed pool 
 
 ## 4. What this does not close
 
-* A **witness that is rolled back together with the pool** (same volume, same image). Then the
-  design adds nothing, and the documentation must say so for the file backend.
+* A **witness that is rolled back together with the pool** (the same image, or another file system
+  of the same disk or virtual machine). Then the design adds nothing, and the documentation must say so
+  for the file backend. A witness on the pool's own file system is refused, so a snapshot of that one
+  file system cannot take both.
 * A **lying or compromised witness**, or an attacker who can lower it.
 * **Availability.** A broken witness stops all spending (by design). A lost hardware witness burns
   the pools.
@@ -104,7 +106,7 @@ pools (`TransportError::Unwitnessed`), because a restore of an unwitnessed pool 
 
 | Where | What |
 |---|---|
-| `cybermesh-entropy` | `Witness` and `WitnessClaim` traits, `FileWitness`; every `Pool::create` and `open` states `Witnessing::Unwitnessed` or `Witnessed { witness, lease }`. A pool created with a witness cannot be opened without it, and one created without cannot gain one. A missing, corrupt, busy or rolled-back witness stops the pool. A witness inside the pool directory is refused. |
+| `cybermesh-entropy` | `Witness` and `WitnessClaim` traits, `FileWitness`; every `Pool::create` and `open` states `Witnessed { witness, lease }`, or `Witnessing::Unwitnessed`, which exists only in tests and with the `unprotected-pools` feature. A pool created with a witness cannot be opened without it, and one created without cannot gain one. A missing, corrupt, busy or rolled-back witness stops the pool. A witness inside the pool directory or on the pool's file system is refused (`WitnessOnPoolFileSystem`; where the file system cannot be told, as on platforms other than Unix, too). Every `Witness` must answer both checks; `FileWitness::open_on_pool_file_system`, for tests, skips the second. |
 | `cybermesh-transport` | every pool of an endpoint must be witnessed (`Unwitnessed` otherwise; `evidence-pad-consumption.md`); receive pools need a lease of 1; `Endpoint::restore_detected`; a restore seen under a live endpoint closes the handshake gate until the next resync; resync may follow a peer to the end of a pool across a gap shorter than a reservation. Message formats and `VERSION` are unchanged. |
 | `cybermesh-node` | nothing: the node does not use the pools. |
 

@@ -16,6 +16,8 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Unwitnessed pools, for tests only.
+cybermesh-entropy = { workspace = true, features = ["unprotected-pools"] }
 proptest.workspace = true
 tempfile.workspace = true
 

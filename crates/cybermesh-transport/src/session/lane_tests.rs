@@ -51,7 +51,7 @@ impl Lanes {
     fn add(&self, lane: u8, enc: usize, auth: usize) {
         for side in [I, R] {
             let (d, w) = self.dirs(side);
-            let w = w.map(|w| FileWitness::open(w).unwrap());
+            let w = w.map(|w| FileWitness::open_on_pool_file_system(w).unwrap());
             for t in TAGS {
                 let (purpose, n) = if t == IR_ENC || t == RI_ENC {
                     (Purpose::Encryption, enc)
@@ -181,7 +181,7 @@ fn over_witnessed_pools_a_second_endpoint_cannot_even_open_them() {
     l.add(0, 1 << 12, 1 << 12);
     let first = l.ep(0, I, CatchUp::NONE);
     let (d, w) = l.dirs(I);
-    let w = FileWitness::open(w.unwrap()).unwrap();
+    let w = FileWitness::open_on_pool_file_system(w.unwrap()).unwrap();
     let r = Pool::open(
         d,
         PoolId([id(0, IR_ENC); 16]),

@@ -25,7 +25,11 @@ forward to it when opened and when it sees its files rolled back under it. Teste
 reissued after a restore of the pool files, including with a record lost in flight and with both
 parties restored (`cybermesh-entropy`, `witness_tests.rs`; `cybermesh-transport`,
 `resync/witness_tests.rs`). It protects **only against what does not roll the witness back too**: the
-only backend is a file, which a whole-disk rollback or a virtual-machine snapshot takes with it.
+only backend is a file, which a whole-disk rollback or a virtual-machine snapshot takes with it. A
+witness on the pool's own file system is refused, so a snapshot of that file system alone cannot take
+both; nothing checks that the witness's file system is not rolled back with the pool's by other means
+(a different device does not prove it: volumes of one disk or container, btrfs subvolumes and ZFS
+datasets can be snapshotted together).
 
 **The transport fails closed on unwitnessed pools.** `Endpoint::new` refuses a lane unless all four
 pools are witnessed (`TransportError::Unwitnessed`), because nothing local can tell that an unwitnessed

@@ -25,15 +25,16 @@ received. Burned material (skipped without being used) does not count as a use.
 | Network partitions and asymmetric connectivity | yes | as above: a sender is only ever ahead, and catch-up or resync burns the receiver forward |
 | A witness record missing, corrupt, of another pool, readable by others, held by another handle, or rolled back on its own behind its pool | refused | `Pool::open` refuses, so no endpoint can be built (fail closed) |
 | Unwitnessed pools in the transport | refused | `Endpoint::new` returns `TransportError::Unwitnessed` (new, section 3) |
-| A rollback that also rolls back the witness (whole-disk image, virtual-machine snapshot, a file-system snapshot that holds both, anyone who can write the witness) | **no** | undetectable by the code; reuse follows (section 5); the file witness is the only backend |
+| A witness on the pool's own file system | refused | `Pool::create` and `Pool::open` return `WitnessOnPoolFileSystem` before anything is created or read; where the file system cannot be told (a path that cannot be read, a platform other than Unix) the witness is refused too (section 3) |
+| A rollback that also rolls back the witness (whole-disk image, virtual-machine snapshot, a snapshot taken of both file systems together, anyone who can write the witness) | **no** | undetectable by the code; reuse follows (section 5); the file witness is the only backend |
 | A witness that lies, or a peer that lies about its cursors | **no** | outside the threat model of the witness; a lying peer is bounded by the catch-up budget and `max_burn` only |
-| A custom `Witness` implementation that keeps its records where the pool is restored | **no** | the trait is public; `FileWitness` is the only implementation provided, and only containment in the pool directory is checked (the default `lies_within` of the trait says `false`) |
+| A custom `Witness` implementation that keeps its records where the pool is restored | **no** | the trait is public; `FileWitness` is the only implementation provided. Every implementation must answer `lies_within` and `shares_file_system_with` (neither has a default), and the pool trusts the answers |
 
 ## 2. Paths by which used material could become available again (Unit A, steps 1 to 4)
 
 | # | Path | Control | Evidence | Status |
 |---|---|---|---|---|
-| R1 | Restore of an **unwitnessed** pool directory | `Endpoint::new` refuses unwitnessed pools (new) | `an_endpoint_refuses_any_unwitnessed_pool_and_claims_and_spends_nothing`; the reuse the refusal prevents: `resync::restoring_both_parties_is_not_detected_and_reuses_the_pad`, `a_restored_side_that_speaks_first_is_refused_as_stale_and_reuses_authentication_material`, the unwitnessed control of section 5 | refused by the transport; `Pool` still allows unwitnessed pools for other callers (section 8) |
+| R1 | Restore of an **unwitnessed** pool directory | `Endpoint::new` refuses unwitnessed pools (new) | `an_endpoint_refuses_any_unwitnessed_pool_and_claims_and_spends_nothing`; the reuse the refusal prevents: `resync::restoring_both_parties_is_not_detected_and_reuses_the_pad`, `a_restored_side_that_speaks_first_is_refused_as_stale_and_reuses_authentication_material`, the unwitnessed control of section 5 | refused by the transport; `Pool` opens unwitnessed pools only in tests and with the `unprotected-pools` feature (section 8) |
 | R2 | Restore of a **witnessed** pool directory | burn to the witness floor at open | entropy `a_restored_pool_never_offers_spent_bytes_and_says_so`, `no_offset_is_issued_twice_across_random_restarts_and_restores`; transport `a_restored_party_never_reuses_material_of_a_message_that_was_lost`, `restoring_both_parties_reuses_nothing`; section 5; TLA+ `startup_both_witness_*` | supported |
 | R3 | Rollback of the pool files under a live process | the handle remembers its cursor; a lower one on disk burns to the floor and closes the handshake gate | entropy `a_rollback_under_a_live_handle_is_caught_at_the_next_use`, `peeking_after_a_live_rollback_refuses_spent_offsets`; transport `a_rollback_under_a_live_endpoint_closes_the_gate_until_it_syncs_again`, `a_rollback_between_start_and_finish_is_refused_before_anything_is_spent`; TLA+ `startup_both_witness_keepflag` | supported |
 | R4 | Crash between the witness write and the cursor write | the floor is written first, so the gap is burned | entropy `a_crash_after_the_witness_write_burns_and_is_not_called_a_restore`; TLA+ `RaiseOnly` in `*_witness_faults` (new) | supported |
@@ -49,9 +50,14 @@ Witness assumptions checked against the code (`crates/cybermesh-entropy/src/witn
 bound to its pool by a SHA-256 check over the pool id, a sequence number and the mark, so a record copied
 from another pool reads as corrupt; two slots alternate so a torn write leaves the previous record; the
 record is locked exclusively while a handle holds it; group and other permission bits are refused; a
-record is never lowered through the API. **Not checked:** anything about where the witness directory
-lives. Only containment in the pool directory is refused; a witness on the same volume or disk image as
-the pool is accepted and is rolled back with it (R9).
+record is never lowered through the API. Where the witness directory lives is checked twice: a witness
+inside the pool directory is refused (`WitnessInsidePool`), and so is one on the pool's file system, the
+same device by `st_dev` (`WitnessOnPoolFileSystem`; where that cannot be read, or on a platform other than
+Unix, the witness is refused). **Not checked:** whether the witness's file system is rolled back together
+with the pool's. A different device does not prove that: a witness on another partition or volume of the
+same disk or container (APFS, LVM), on another btrfs subvolume, on another ZFS dataset under a recursive
+snapshot, or on another disk of the same virtual machine, is accepted and is rolled back with the pool by
+a snapshot or image of the whole (R9).
 
 ## 3. What was added in this milestone
 
@@ -221,24 +227,36 @@ In the adversarial runs every refused resync is checked to leave the pool files 
   * a reopen of the same pools burns more than 0 and at most one lease of each send pool.
 
   With the unsync removed from `HandshakeError::new` by hand, 5 of the 8 tests in
-  `session::refusal_tests` fail.
+  `session::refusal_tests` fail; with the tests added later in this section, 12 of 16 fail (the four
+  that pass test a reopen, an unsynced start, the claims held, and the oracle itself).
 
   In `adversary_tests`, the random runs of section 5 keep the endpoint handed back after every
   refusal and check that it is unsynced; with the unsync removed from `HandshakeError` by hand, runs
   of 60 seeds failed on that check in both modes (first at seed 4 with witness faults, 16 without).
   `an_endpoint_kept_after_a_catch_up_fails_part_way_recovers_without_reuse` keeps the endpoint after
   a failure at each step of a catch-up, after material was burned or spent, and checks recovery with
-  the spend-log oracle. Not tested: `Downgrade`, `OutOfStep`, the catch-up bounds and exhaustion on
-  a kept endpoint (the code path is the same `step` wrapper).
+  the spend-log oracle. Each other refusal of a handshake step is tested on a kept endpoint too, with
+  the same oracle (`session/refusal_tests.rs`): `Downgrade` and `OutOfStep` at `Responder::accept` and
+  `Initiator::finish`, `CatchUpExceedsPolicy` at both, `CatchUpBudget`, exhaustion of a send pool at
+  `Initiator::start` and of a receive pool at `Responder::accept`, and exhaustion at `Initiator::finish`
+  after the responder's hello was spent. Each checks that the endpoint comes back unsynced with its
+  pools, that the refused step spent nothing (in memory and on disk) except what that last test
+  expects, that the same message is then refused as `NotSynced`, and that after a fresh sync the pair
+  goes on with no position used twice. With the unsync removed from `HandshakeError::new` by hand, all
+  seven fail. A further test checks that the oracle catches a position used twice by one party.
 
   The TLA+ model needs no change. A refused message changes nothing there and the party stays synced,
   which allows more than the code. A step that fails after spending (`Responder::accept` at its own
   hello's slot, `Initiator::finish` at the finished message's slot) is the model receiving a message
   and never answering. A failure between the two burns of a catch-up has no TLA+ counterpart; the
   Tamarin argument for failures part way through a step covers it (`proofs-tamarin.md`).
-* **`Pool` still allows unwitnessed pools** (`Witnessing::Unwitnessed`) for callers other than the
-  transport, such as those handing reservations to `cybermesh-trust`. No code in the repository opens
-  such pools outside tests; any caller that does is outside what this ledger covers.
+* **Unwitnessed pools are test-only.** `Witnessing::Unwitnessed`, and `FileWitness::open_on_pool_file_system`
+  (a witness that may share its pool's file system), exist only in the crate's own tests and with the
+  `unprotected-pools` feature of `cybermesh-entropy`, which only the dev-dependencies of
+  `cybermesh-entropy`, `cybermesh-transport` and `cybermesh-trust` turn on; a crate that leaves it off
+  cannot name either (checked by building a crate outside the workspace that tries). CI runs the tests
+  with `--all-features`, so the feature is on there. A plain `Pool` handle is still not stopped by an
+  endpoint's claim (section 2, R7).
 * **Bounds.** The random runs are bounded (two parties, one lane, pools of 64 KiB and 16 KiB, a fixed
   number of actions); the TLA+ model is bounded (3 slots, 3 messages). Neither is a proof.
 * **The model is not the code.** The TLA+ switches model the design; the code is checked by its tests.

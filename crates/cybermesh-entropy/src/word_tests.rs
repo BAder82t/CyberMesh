@@ -242,7 +242,7 @@ fn a_record_off_a_word_boundary_is_corrupt() {
 fn a_witness_floor_stays_on_a_word_whatever_the_lease() {
     for lease in [1u64, 3, 7, 12, 100, 4096] {
         let (d, w) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let witness = FileWitness::open(w.path()).unwrap();
+        let witness = FileWitness::open_on_pool_file_system(w.path()).unwrap();
         let on = Witnessing::Witnessed {
             witness: &witness,
             lease,
@@ -350,7 +350,7 @@ fn material_starts_where_sectors_and_pages_start_a_slot() {
 #[test]
 fn a_witness_floor_off_a_word_is_refused_before_anything_is_written() {
     let (d, w) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let witness = FileWitness::open(w.path()).unwrap();
+    let witness = FileWitness::open_on_pool_file_system(w.path()).unwrap();
     let on = Witnessing::Witnessed {
         witness: &witness,
         lease: 8,
