@@ -85,7 +85,7 @@ A record will only count if it is not more than 30 days old and not dated in the
 
 `state/network.json` keeps the accepted checkpoints and the matches, capped tiles, and gaps that are settled. The records are read again after a restart. An alert is written before its match is marked as settled and each certificate is alerted once. A restart will neither lose nor repeat an alert, except that a crash while an alert is being written can repeat it, as in standalone mode. The manifest and evidence are read when the command starts. A new one would need a restart.
 
-Network mode needs verifiers that list the brand in `confirm_brands` ([ct-monitoring.md](ct-monitoring.md) §5). At least `--min-confirming` verifier organisations need to be asked to list it. It misses what workers do not report: certificates for the organisation's own names and lookalikes separated by hyphens. Collusion between two worker operators that hide the same match can only be caught through a uniform spot check by a verifier. Sections 5 and 7 of the design give the numbers.
+Network mode needs verifiers that list the brand in `confirm_brands` ([ct-monitoring.md](ct-monitoring.md) §5). At least `--min-confirming` verifier organisations need to be asked to list it. It misses what workers do not report: certificates for the organisation's own names and lookalikes separated by hyphens. Collusion between two worker operators that hide the same match can only be caught through a uniform spot check by a verifier. Sections 5 and 7 of the design give the numbers. On 256 tiles of a live log, network mode gave every alert that standalone gave for six brands except one hyphen-split name (section 10 of the design).
 
 ## Limits
 

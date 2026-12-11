@@ -1,6 +1,6 @@
 # Design: verified brand alerts from the network's CT scans
 
-Status: **steps 1 to 3 are built (sections 3.1 to 3.3, and the measurements in section 5), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
+Status: **steps 1 to 4 are built (sections 3.1 to 3.3, the measurements in section 5 and the comparison in section 10), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
 
 ## 1. The gap
 
@@ -74,7 +74,7 @@ A silent alert stream needs to say why it is silent. Network mode writes three k
 
 ## 4. Cost
 
-**Verifiers.** A verifier that confirms a brand would need to re-scan one data tile for each tile that has a match for this brand. In the 90-second `paypal.com` run in [brand-watch.md](brand-watch.md), brand-watch scanned about 350 to 400 tiles (40 backfilled for each log and the new ones). Brand-watch alerted 3 certificates. If this rate is kept, confirming one brand of this size would re-scan less than 1 % of all tiles. This is just an estimate from one short run and needs to be measured. The cost would increase with each confirmed brand. With every brand of the table confirmed it would be close to a full re-scan. This is due to the fact that on real data most tiles have some brand match ([ct-monitoring.md](ct-monitoring.md) §4).
+**Verifiers.** A verifier that confirms a brand would need to re-scan one data tile for each tile that has a match for this brand. In the 90-second `paypal.com` run in [brand-watch.md](brand-watch.md), brand-watch scanned about 350 to 400 tiles (40 backfilled for each log and the new ones). Brand-watch alerted 3 certificates. If this rate is kept, confirming one brand of this size would re-scan less than 1 % of all tiles. This is just an estimate from one short run and needs to be measured. The cost would increase with each confirmed brand. With every brand of the table confirmed it would be close to a full re-scan. This is due to the fact that on real data most tiles have some brand match ([ct-monitoring.md](ct-monitoring.md) §4). Section 10 measured six brands on a live log: the coordinator's verifier re-scanned 80 % of the tiles, most of it for one brand under an active campaign.
 
 **The subscriber.** It only downloads one data tile and a few hash tiles for each confirmed match and each truncated tile. It does not download all tiles. At 1 % of tiles it would be about 0.5 GB per day and not 45 GB for the default logs. It also runs an independent verifier that downloads hash tiles for each task as well as the tiles it re-scans ([ct-monitoring.md](ct-monitoring.md) §6).
 
@@ -126,6 +126,22 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 1. **`confirm_brands` in the CT policy** (`cybermesh-verifier`, built). Tests: all tiles with a match for a listed brand will go into `tiles_rescanned`. A re-scan that differs will need a full re-scan. No matches confirmed this way will be published. A verified record would have the matches of a re-scanned tile equal to the verifier's own scan.
 2. **brand-watch network mode** (sections 3.2 and 3.3, built). Tests: a worker that invents a match will not give an alert. Records from fewer than `min_confirming` operators will not give an alert. A record where the `tiles_rescanned` does not have the tile will not count. A record where the signer is not the named verifier will be refused. A restart will neither lose an alert nor repeat a certificate.
 3. **Hidden matches** (built, section 5). If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
-4. **Same alerts as standalone.** In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.
+4. **Same alerts as standalone** (built, section 10). In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.
 5. **Measurements.** Confirmations per brand per hour, the amount downloaded per day by the subscriber, the time it takes from the log's timestamp to the alert, and how often tiles are truncated.
 6. **Then decide** from the measurements if the confirm list would go into the evidence (section 6). Also decide if the engine change for hyphen-split names should start.
+
+## 10. Network mode against standalone (step 4)
+
+`scripts/brand-alerts-compare.sh` runs both modes on the same fixed range of a live log. On 2026-12-11 it took the 256 most recent full tiles of Let's Encrypt Willow 2027h1 (65,536 entries). It has also taken six brands of the pinned table: coinbase, metamask, binance, facebook, amazon, and apple. The local network had a coordinator, 5 workers from 4 organisations, and one independent verifier. There were 8 tiles for each task. Both verifier operators have confirmed the six brands. It verified all 32 tasks without any faults. A standalone brand-watch was run once for each brand using the table's legitimate domains and tokens.
+
+Standalone has given 362 `LOOKALIKE` alerts in the range. Network mode has given 361. All network alerts are also standalone alerts. Both verifier operators have confirmed each one. The one standalone alert that network mode did not give is `red-web-pr-2997.corp.pre.k-cloud.io` for apple. After removing the hyphens, `kcloud` is one letter away from the token `icloud`. The engine does not remove hyphens, so no worker has reported this name. This is the hyphen-split difference that section 7 expects. There was no other difference.
+
+Two tiles had capped matches. Network mode scanned them itself and found no further alert. It also reported that the two other pinned logs were not covered for each brand. This is due to the network only scanning Willow.
+
+This run also shows what it costs to confirm. 186 out of 256 tiles had an alert for one of the six brands. So, the coordinator's verifier has re-scanned 205 tiles (80 %), where spot checks alone re-scan at most 64 tiles. Each verifier has downloaded about 75 MB and the five workers together about 185 MB. Most of this has come from facebook: 269 out of 271 alerts were names such as `facebook--account-verification.ph`, in 160 tiles. A brand under an active campaign costs much more to confirm than the 1 % section 4 estimated.
+
+To reproduce (needs an evidence bundle that pins the live log, as for `scripts/ct-cost.sh`):
+
+```bash
+scripts/brand-alerts-compare.sh letsencrypt-willow-2027h1 256 coinbase metamask binance facebook amazon apple
+```
