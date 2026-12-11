@@ -140,7 +140,7 @@ Two tiles had capped matches. Network mode scanned them itself and found no furt
 
 This run also shows what it costs to confirm. 186 out of 256 tiles had an alert for one of the six brands. So, the coordinator's verifier has re-scanned 205 tiles (80 %), where spot checks alone re-scan at most 64 tiles. Each verifier has downloaded about 75 MB and the five workers together about 185 MB. Most of this has come from facebook: 269 out of 271 alerts were names such as `facebook--account-verification.ph`, in 160 tiles. A brand under an active campaign costs much more to confirm than the 1 % section 4 estimated.
 
-To reproduce (needs an evidence bundle that pins the live log, as for `scripts/ct-cost.sh`):
+To reproduce (needs an evidence bundle that pins the live log, as for `scripts/ct-cost.sh`, and an idle machine, since worker nodes pause while the machine is busy):
 
 ```bash
 scripts/brand-alerts-compare.sh letsencrypt-willow-2027h1 256 coinbase metamask binance facebook amazon apple
