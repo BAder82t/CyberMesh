@@ -4,6 +4,7 @@
 
 mod anchor_cmd;
 mod brand_watch;
+mod brand_watch_network;
 mod ct_cmd;
 mod ct_evaluate;
 mod ct_gaps;
