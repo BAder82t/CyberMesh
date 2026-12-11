@@ -188,7 +188,7 @@ publish_warnings = false # investigation report only (recommended)
   - A validly signed checkpoint that does not extend the previous one means the log rewrote its history, or is showing different trees to different viewers. It is counted (`ct_log_inconsistencies`) and logged, and the coordinator keeps the old head and schedules nothing from it.
   - After 3 such checkpoints in a row, following **halts** (`ct_follow_halted`). A bounded run then ends and `coordinator run` exits with an error. After investigating, `cybermesh ct follow-reset --state <state_dir>/ct-follow.json` clears the saved head while keeping the resume point.
   - A smaller, older checkpoint (a lagging mirror) is only treated as stale.
-  - Pending tasks are verified against a checkpoint that must itself extend the followed head, never against a forked view.
+  - Pending tasks are verified against a checkpoint that must itself extend the followed head, never against a forked view. If the log then serves a checkpoint older than the head, the head itself is used, as long as it is within the age limit.
 - **Backlog limits.** At most `max_tiles_per_poll` tiles are scheduled per poll, and none while `4 × max_inflight` CT batches are already waiting. The rest wait for later polls (`ct_lag_tiles` in the report).
 - **Restarts and failures.** Progress is kept in `state_dir/ct-follow.json`: the last accepted signed head and the first tile not yet **verified**. A restart resumes there and checks the next checkpoint against the saved head.
   - Batches that were abandoned (too few workers) or not verified after their attempts are scheduled again on later polls, up to 3 times.

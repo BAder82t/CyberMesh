@@ -583,6 +583,38 @@ impl CtOracle for LogOracle<'_> {
 /// CT verifications finalizing at once (each may fetch and re-scan tiles from the log).
 pub(crate) const MAX_CT_FINALIZING: usize = 2;
 
+/// The checkpoint a CT task is settled against: the log's current one, which must be fresh
+/// and, given `anchor` (the coordinator's accepted head), provably extend it.
+///
+/// A lagging mirror or CDN can serve a checkpoint older than the head, which the poller
+/// already treats as stale rather than as a rewrite. The head is then used instead, if it is
+/// still fresh: it was verified when it was accepted and covers every tile issued, so the
+/// task keeps its spot checks and confirmations instead of settling without log access.
+fn settling_checkpoint(
+    src: &dyn cybermesh_ct::TileSource,
+    log: &CtLogInfo,
+    now: u64,
+    anchor: Option<&cybermesh_ct::Checkpoint>,
+) -> Result<cybermesh_ct::Checkpoint, cybermesh_ct::CtError> {
+    let cp = fetch_verified_checkpoint(src, log)?;
+    let max_age = max_checkpoint_age_secs(log);
+    match anchor {
+        Some(a) if cp.size < a.size => {
+            cybermesh_ct::checkpoint::check_fresh(a, now, max_age)?;
+            Ok(a.clone())
+        }
+        Some(a) => {
+            cybermesh_ct::checkpoint::check_fresh(&cp, now, max_age)?;
+            cybermesh_ct::authenticator(src, cp.clone()).prove_extends(a)?;
+            Ok(cp)
+        }
+        None => {
+            cybermesh_ct::checkpoint::check_fresh(&cp, now, max_age)?;
+            Ok(cp)
+        }
+    }
+}
+
 /// Settles a CT task against the log. Blocking: fetches the checkpoint, hash tiles and any
 /// data tiles it must re-scan. Runs on a blocking thread, never on the event loop.
 /// `log` is the pinned log the task names (None: no log access, so disagreement is
@@ -601,13 +633,7 @@ pub(crate) fn finalize_ct(
     // Without a checkpoint signed by the pinned key there is no trusted log access: the task
     // is then settled as without log access (disagreement disputed, nothing confirmed).
     let auth = match (&src, log) {
-        (Some(s), Some(l)) => match fetch_verified_checkpoint(&**s, l).and_then(|cp| {
-            cybermesh_ct::checkpoint::check_fresh(&cp, now, max_checkpoint_age_secs(l))?;
-            if let Some(a) = anchor {
-                cybermesh_ct::authenticator(&**s, cp.clone()).prove_extends(a)?;
-            }
-            Ok(cp)
-        }) {
+        (Some(s), Some(l)) => match settling_checkpoint(&**s, l, now, anchor) {
             Ok(cp) => Some(cybermesh_ct::authenticator(&**s, cp)),
             Err(e) => {
                 warn!(log = %l.log_id, error = %e, "CT checkpoint not verified; settling without log access");
@@ -1992,5 +2018,66 @@ mod tests {
             matches!(&check, Check::Unconfirmed(r) if r.contains("split view")),
             "{check:?}"
         );
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn a_task_is_settled_against_the_accepted_head_when_the_log_serves_an_older_checkpoint() {
+        use cybermesh_ct::mock::{MockLog, demo_entries};
+        let entries = demo_entries(3);
+        let old = MockLog::build("example.test/log", &entries[..256]).unwrap();
+        let mut log = old.clone();
+        log.extend(&entries[256..]).unwrap();
+        let info = log.log_info("mock", "http://127.0.0.1/");
+        let head = fetch_verified_checkpoint(&log, &info).unwrap();
+        assert_eq!(head.size, 768);
+        let now = unix_now();
+
+        // A lagging mirror or CDN serves the checkpoint from before the log grew.
+        log.replace_file("checkpoint", old.files["checkpoint"].clone());
+        let cp = settling_checkpoint(&log, &info, now, Some(&head)).unwrap();
+        assert_eq!((cp.size, cp.root), (head.size, head.root));
+        cybermesh_ct::authenticator(&log, cp).tile_root(2).unwrap();
+        // Without an accepted head the served checkpoint is used as it is.
+        assert_eq!(
+            settling_checkpoint(&log, &info, now, None).unwrap().size,
+            256
+        );
+        // A head too old to be fresh is not used.
+        let later = now + cybermesh_ct::checkpoint::MAX_CHECKPOINT_AGE_SECS + 60;
+        assert!(settling_checkpoint(&log, &info, later, Some(&head)).is_err());
+    }
+
+    #[test]
+    fn a_newer_or_equal_checkpoint_is_used_only_if_it_extends_the_accepted_head() {
+        use cybermesh_ct::mock::{MockLog, demo_entries};
+        let entries = demo_entries(3);
+        let mut log = MockLog::build("example.test/log", &entries[..256]).unwrap();
+        let info = log.log_info("mock", "http://127.0.0.1/");
+        let head = fetch_verified_checkpoint(&log, &info).unwrap();
+        log.extend(&entries[256..]).unwrap();
+        let now = unix_now();
+        let cp = settling_checkpoint(&log, &info, now, Some(&head)).unwrap();
+        assert_eq!(cp.size, 768);
+
+        // A head from another history of the same log (a split view) is not extended.
+        let mut other = demo_entries(1);
+        other[0].names = vec!["forked.example.net".into()];
+        let forked = MockLog::build("example.test/log", &other).unwrap();
+        let forked_head = fetch_verified_checkpoint(&forked, &info).unwrap();
+        assert!(settling_checkpoint(&log, &info, now, Some(&forked_head)).is_err());
+        // Nor is one of the same size with another root.
+        let mut other = demo_entries(3);
+        other[0].names = vec!["forked.example.net".into()];
+        let forked = MockLog::build("example.test/log", &other).unwrap();
+        let forked_head = fetch_verified_checkpoint(&forked, &info).unwrap();
+        assert_eq!(forked_head.size, cp.size);
+        assert!(settling_checkpoint(&log, &info, now, Some(&forked_head)).is_err());
     }
 }
