@@ -1,6 +1,6 @@
 # Design: verified brand alerts from the network's CT scans
 
-Status: **steps 1 to 5 are built (sections 3.1 to 3.3, the measurements in sections 5 and 11 and the comparison in section 10), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
+Status: **steps 1 to 6 are done: steps 1 to 5 are built (sections 3.1 to 3.3, the measurements in sections 5 and 11 and the comparison in section 10) and step 6 decided to keep the confirm list in each verifier's configuration and not to start the engine change for hyphen-split names yet (section 12).** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
 
 ## 1. The gap
 
@@ -101,14 +101,14 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 ## 6. Alternatives
 
 - **A separate list of watched brands in the evidence.** Brands for alerts would not enter the table that warnings use. This would ensure that an organisation's brand cannot change what the network is publishing. This would change the evidence format. Therefore, all nodes would need to upgrade together. The pilot already offers to add brands to the shared table. This would be the better choice if operators are asked to watch brands that they do not want to protect with warnings.
-- **The confirm list in the evidence instead of each verifier's configuration.** Each verifier would confirm the same brands. A subscriber would not need to ask each verifier organisation. The upgrade cost would be the same. It should wait for the prototype to measure the cost per brand.
+- **The confirm list in the evidence instead of each verifier's configuration.** Each verifier would confirm the same brands. A subscriber would not need to ask each verifier organisation. The upgrade cost would be the same. It should wait for the prototype to measure the cost per brand. Step 6 kept the list in the configuration (section 12).
 - **Workers report every name.** A subscriber could then match its own brand definition without the shared table. A tile holds about 390 names on average (15,625 names in 10,240 entries, [ct-monitoring.md](ct-monitoring.md) §4). However, the cap is 8,192 names per tile. A 16-tile result would be much over the 256 KiB message limit, so it is rejected.
 - **Only standalone brand-watch.** It is simpler and covers all the tiles of followed logs. It trusts no other operator. It costs about 45 GB a day and has no second organisation.
 
 ## 7. What stays uncovered
 
 - **Certificates for the organisation's own names.** A name under one of the brand's legitimate domains would have no brand signal and workers would not report it. Network mode cannot alert on a certificate that someone else has obtained for the organisation's own names. Standalone brand-watch can, with `OWN` alerts.
-- **Lookalikes split by hyphens.** brand-watch also checks the names where the hyphens in the labels are removed. However, the engine does not do so. Network mode will miss `pay-pal-login.net` for the token `paypal` until the engine does this. This will change the `ENGINE_VERSION` and all nodes would need to update at the same time.
+- **Lookalikes split by hyphens.** brand-watch also checks the names where the hyphens in the labels are removed. However, the engine does not do so. Network mode will miss `pay-pal-login.net` for the token `paypal` until the engine does this. This will change the `ENGINE_VERSION` and all nodes would need to update at the same time. Step 6 decided not to start this yet (section 12).
 - **Logs.** Only logs that a coordinator follows are covered. Each log has one coordinator ([ct-monitoring.md](ct-monitoring.md) §8).
 - **Detection quality.** This is the engine's. Some confirmed phishing hosts of protected brands had their own host name in their certificate. In the CT evaluation signal-level brand matches flagged 80 out of 83 of these hosts. They flagged 7.5 % of all confirmed hosts that are visible in the logs ([ct-evaluation.md](ct-evaluation.md) §8.1).
 - **Checks by a third party.** An alert names record digests. A registrar or CERT would need the records, the manifest, and the evidence to check it. A self-contained alert with a Merkle inclusion proof of the certificate is a later step.
@@ -128,7 +128,7 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 3. **Hidden matches** (built, section 5). If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
 4. **Same alerts as standalone** (built, section 10). In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.
 5. **Measurements** (built, section 11). Confirmations per brand per hour, the amount downloaded per day by the subscriber, the time it takes from the log's timestamp to the alert, and how often tiles are truncated.
-6. **Then decide** from the measurements if the confirm list would go into the evidence (section 6). Also decide if the engine change for hyphen-split names should start.
+6. **Then decide** from the measurements if the confirm list would go into the evidence (section 6). Also decide if the engine change for hyphen-split names should start (decided, section 12).
 
 ## 10. Network mode against standalone (step 4)
 
@@ -176,3 +176,9 @@ To reproduce (needs an evidence bundle that pins the live log, as for `scripts/c
 ```bash
 scripts/brand-alerts-measure.sh letsencrypt-willow-2027h1 7200 paypal coinbase binance amazon apple facebook
 ```
+
+## 12. Decisions (step 6)
+
+**The confirm list stays in each verifier's configuration.** The cost to confirm a brand varies depending on the brand. Section 11 shows that 0.8 % of all tiles had a confirmed alert for coinbase, 3.0 % for paypal, 6.4 % for apple, 7.6 % for binance, 15.1 % for amazon and 34.9 % for facebook. Together these six brands made each verifier re-scan 68 % of the tiles. With the list in the evidence, all verifiers would confirm all the listed brands. Each new brand would add its cost to all verifiers. A long list would cost about the same as a full re-scan. A subscriber would only save downloads if its own verifier confirms little more than its own brand (section 11: an estimated 7 GB per day for coinbase and about 26 GB for a full scan). The evidence format and all nodes would need to change together as well. Therefore, a subscriber would need to ask at least `min_confirming` verifier organisations to list its brand. This would need to be looked at again if multiple independent organisations are running verifiers and asking each one would be the difficult part.
+
+**The engine change for hyphen-split names does not start yet.** In section 10 network mode missed 1 of 362 standalone alerts due to hyphens. The name `red-web-pr-2997.corp.pre.k-cloud.io` for apple looks like a company's own host and not phishing. A change would need a new `ENGINE_VERSION`. All nodes would need to upgrade together. The golden vectors would change and the numbers for the CT evaluation would no longer compare to new runs. Brand-watch already checks names without hyphens in standalone mode. This change should be made with the next engine change, or sooner if a hyphen-split phishing host is found that was missed by the network mode.
