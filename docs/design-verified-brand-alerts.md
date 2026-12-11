@@ -1,6 +1,6 @@
 # Design: verified brand alerts from the network's CT scans
 
-Status: **step 1 is built (section 3.1), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
+Status: **steps 1 and 2 are built (sections 3.1 to 3.3), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
 
 ## 1. The gap
 
@@ -62,7 +62,7 @@ The alert will have a new field `confirmed_by` that would contain the verifier o
 
 The brand will be taken from the pinned brand table and not from `--domain`. This command will not start if no brand in the table has every `--domain` among its legitimate domains. A subscriber would then not be able to believe that it is watching a brand that the network does not scan for.
 
-A match that fewer than `min_confirming` operators have confirmed after `--confirm-wait` (proposed default: one hour) is written to `events.jsonl` with the operators that have confirmed it. It is not lost and not alerted.
+A match that fewer than `min_confirming` operators have confirmed after `--confirm-wait-secs` (default: one hour) is written to `events.jsonl` with the operators that have confirmed it. It is not lost: it stays pending and is alerted if more operators confirm it later.
 
 ### 3.3 Saying what was not covered
 
@@ -70,7 +70,7 @@ A silent alert stream needs to say why it is silent. Network mode writes three k
 
 - **Gaps.** Ranges of tiles that are not covered by any verified record but are between verified ones. These are the gaps that `ct report` shows today.
 - **Truncated tiles.** A tile whose matches hit the cap (16 per tile, 4 per certificate) might have lost a match for the brand. The node will download these tiles and scan them itself. An alert from this tile would have an empty `confirmed_by` since no verifier has seen its match.
-- **Lag.** The number of tiles between the newest verified tile and the head of the log's latest signed checkpoint.
+- **Lag.** The number of tiles between the newest verified tile and the head of the log's latest signed checkpoint, at most once an hour for each log.
 
 ## 4. Cost
 
@@ -113,14 +113,14 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 
 ## 8. Open design questions
 
-- **Does the subscriber's own verifier count towards `min_confirming`?** Proposed: yes with a default of 2. This would make sure that each alert is confirmed by at least one other organisation.
-- **`--confirm-wait`.** Proposed: one hour. Verifiers finish a task within minutes. Therefore, one hour will separate a verifier that does not confirm the brand from one that is slow.
+- **Does the subscriber's own verifier count towards `min_confirming`?** Decided: yes with a default of 2. This makes sure that each alert is confirmed by at least one other organisation.
+- **`--confirm-wait-secs`.** Decided: one hour. Verifiers finish a task within minutes. Therefore, one hour will separate a verifier that does not confirm the brand from one that is slow.
 - **Truncated tiles.** The frequency in which a tile would hit the cap in today's brand table is not measured. If it is often then the node's own scans of truncated tiles would be a large share of its costs.
 
 ## 9. Steps and tests
 
 1. **`confirm_brands` in the CT policy** (`cybermesh-verifier`, built). Tests: all tiles with a match for a listed brand will go into `tiles_rescanned`. A re-scan that differs will need a full re-scan. No matches confirmed this way will be published. A verified record would have the matches of a re-scanned tile equal to the verifier's own scan.
-2. **brand-watch network mode** (sections 3.2 and 3.3). Tests: a worker that invents a match will not give an alert. Records from fewer than `min_confirming` operators will not give an alert. A record where the `tiles_rescanned` does not have the tile will not count. A record where the signer is not the named verifier will be refused. A restart will neither lose an alert nor repeat a certificate.
+2. **brand-watch network mode** (sections 3.2 and 3.3, built). Tests: a worker that invents a match will not give an alert. Records from fewer than `min_confirming` operators will not give an alert. A record where the `tiles_rescanned` does not have the tile will not count. A record where the signer is not the named verifier will be refused. A restart will neither lose an alert nor repeat a certificate.
 3. **Hidden matches.** If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
 4. **Same alerts as standalone.** In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.
 5. **Measurements.** Confirmations per brand per hour, the amount downloaded per day by the subscriber, the time it takes from the log's timestamp to the alert, and how often tiles are truncated.

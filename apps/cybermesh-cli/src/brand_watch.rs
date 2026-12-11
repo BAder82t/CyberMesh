@@ -30,6 +30,9 @@
 //! Webhook delivery runs on its own thread from a bounded queue, so a slow or dead endpoint
 //! never holds up the scan. It is best effort: alerts still queued when the process stops, or
 //! dropped because the queue is full, are recorded as events, and `alerts.jsonl` is the record.
+//!
+//! With `--records`, brand-watch runs in network mode instead (see `brand_watch_network`): it
+//! reads the network's signed verification records and downloads only the tiles they confirm.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -107,11 +110,47 @@ pub struct BrandWatchArgs {
     pub webhook: Option<String>,
     #[arg(long, default_value_t = 30)]
     pub poll_secs: u64,
+    /// Data tiles downloaded per poll at most (in network mode too).
     #[arg(long, default_value_t = 64)]
     pub max_tiles_per_poll: u64,
     /// Stop after this many seconds. Default: run until stopped.
     #[arg(long)]
     pub duration_secs: Option<u64>,
+    /// Network mode: read the signed verification records in this directory instead of
+    /// scanning the logs, e.g. a verifier node's `state/verifier/records` and
+    /// `state/verifier/received-records`. Repeat for several. The brand then comes from the
+    /// pinned brand table, and only lookalike certificates are reported.
+    #[arg(
+        long = "records",
+        requires_all = ["manifest", "root", "evidence"],
+        conflicts_with_all = ["tokens", "logs", "log_ids", "backfill_tiles"]
+    )]
+    pub records: Vec<PathBuf>,
+    /// Network mode: the signed trust manifest that enrols the verifiers.
+    #[arg(long, requires = "records")]
+    pub manifest: Option<PathBuf>,
+    /// Network mode: the governance root that signs the manifest.
+    #[arg(long, requires = "records")]
+    pub root: Option<PathBuf>,
+    /// Network mode: the pinned evidence bundle (brand table, engine evidence and CT logs).
+    #[arg(long, requires = "records")]
+    pub evidence: Option<PathBuf>,
+    /// Network mode: distinct verifier operators that must have re-scanned a certificate's
+    /// tile before it is alerted. The node's own verifier counts.
+    #[arg(
+        long,
+        requires = "records",
+        default_value_t = crate::brand_watch_network::DEFAULT_MIN_CONFIRMING
+    )]
+    pub min_confirming: usize,
+    /// Network mode: a match with fewer confirmations this long after the first one is
+    /// written to `events.jsonl` (`not_confirmed`); a gap in the verified tiles this old is too.
+    #[arg(
+        long,
+        requires = "records",
+        default_value_t = crate::brand_watch_network::DEFAULT_CONFIRM_WAIT_SECS
+    )]
+    pub confirm_wait_secs: u64,
 }
 
 /// The watched organisation: its brand (tokens and legitimate domains) and owned domains.
@@ -199,6 +238,18 @@ impl Watched {
         })
     }
 
+    /// A brand of the pinned brand table, as it is: its legitimate domains are the owned ones.
+    pub fn from_brand(brand: &Brand) -> Self {
+        Self {
+            owned: brand
+                .legitimate
+                .iter()
+                .filter_map(|d| normalize_domain(d).ok())
+                .collect(),
+            brand: brand.clone(),
+        }
+    }
+
     /// An engine that knows only this brand, plus the hosting-platform list.
     pub fn engine(&self) -> Engine {
         let hosting_platforms = HOSTING_PLATFORMS
@@ -259,6 +310,25 @@ pub struct Alert {
     /// Highest engine risk score among the lookalike names (basis points).
     pub risk_score_bp: u16,
     pub codes: Vec<FindingCode>,
+    /// Network mode only: the verifier operators whose verified records re-scanned the
+    /// certificate's tile and show the match. Empty for a certificate found by this node's own
+    /// scan of a tile whose matches a record had capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<Vec<Confirmation>>,
+}
+
+/// One verifier operator's confirmation of an alerted certificate's tile (network mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Confirmation {
+    pub operator: String,
+    /// The verifier's key id.
+    pub verifier: String,
+    pub task_id: String,
+    /// Digest of the signed record's payload, as releases cite it.
+    pub record: String,
+    /// When the verifier signed the record (seconds since the epoch).
+    pub verified_at: u64,
 }
 
 /// Formats milliseconds since the epoch as `YYYY-MM-DD HH:MM:SSZ` (UTC).
@@ -293,7 +363,7 @@ fn issuer_short(dn: &str) -> &str {
 }
 
 /// The engine's brand signal for `name`: its risk score and finding codes.
-fn brand_signal(engine: &Engine, name: &str) -> Option<(u16, Vec<FindingCode>)> {
+fn brand_signal(engine: &Engine, name: &str) -> Signal {
     let a = engine.assess(name).ok()?;
     a.findings
         .iter()
@@ -305,7 +375,7 @@ fn brand_signal(engine: &Engine, name: &str) -> Option<(u16, Vec<FindingCode>)> 
 /// signal for the name, or for the name with its hyphens removed. A name that becomes a
 /// watched name once its hyphens are removed (`acme-corp.com` for `acmecorp.com`) counts as a
 /// near-miss spelling.
-fn lookalike(engine: &Engine, watched: &Watched, name: &str) -> Option<(u16, Vec<FindingCode>)> {
+fn lookalike(engine: &Engine, watched: &Watched, name: &str) -> Signal {
     if let Some(s) = brand_signal(engine, name) {
         return Some(s);
     }
@@ -317,6 +387,9 @@ fn lookalike(engine: &Engine, watched: &Watched, name: &str) -> Option<(u16, Vec
     brand_signal(engine, &v)
 }
 
+/// The risk score and finding codes of a name that impersonates the brand, or `None`.
+pub(crate) type Signal = Option<(u16, Vec<FindingCode>)>;
+
 /// Checks a certificate against the watched brand: `Ok(None)` if it names nothing of
 /// interest, an error if it does not parse.
 pub fn classify(
@@ -325,6 +398,19 @@ pub fn classify(
     report_own: bool,
     log: &str,
     e: &cybermesh_ct::Entry,
+) -> Result<Option<Alert>, CtError> {
+    classify_by(watched, report_own, log, e, |n| {
+        lookalike(engine, watched, n)
+    })
+}
+
+/// [`classify`], with `look` judging each name outside the watched domains.
+pub fn classify_by(
+    watched: &Watched,
+    report_own: bool,
+    log: &str,
+    e: &cybermesh_ct::Entry,
+    look: impl Fn(&str) -> Signal,
 ) -> Result<Option<Alert>, CtError> {
     let s = certificate_summary(e)?;
     let names: BTreeSet<String> = s
@@ -339,7 +425,7 @@ pub fn classify(
     for n in &names {
         if watched.is_owned(n) {
             own.push(n.clone());
-        } else if let Some((bp, c)) = lookalike(engine, watched, n) {
+        } else if let Some((bp, c)) = look(n) {
             looks.push(n.clone());
             risk = risk.max(bp);
             codes.extend(c);
@@ -399,6 +485,7 @@ pub fn classify(
         seen_ms: now_ms(),
         risk_score_bp: risk,
         codes: codes.into_iter().collect(),
+        confirmed_by: None,
     }))
 }
 
@@ -471,7 +558,12 @@ fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) -> bool {
 
 /// Delivers queued alerts until `stop` is set: three attempts each, one and two seconds
 /// apart. Alerts still queued at the stop are recorded as one event.
-fn deliver(hook: &Webhook, rx: &Receiver<Alert>, ctx: &Ctx, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn deliver(
+    hook: &Webhook,
+    rx: &Receiver<Alert>,
+    ctx: &Ctx,
+    stop: &AtomicBool,
+) -> Result<()> {
     loop {
         if stop.load(Ordering::Relaxed) {
             let left = rx.try_iter().count();
@@ -587,19 +679,19 @@ impl Ctx {
     }
 
     /// Queues every new alert for a webhook delivery thread reading `rx`.
-    fn with_webhook_queue(mut self) -> (Self, Receiver<Alert>) {
+    pub(crate) fn with_webhook_queue(mut self) -> (Self, Receiver<Alert>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(WEBHOOK_QUEUE);
         self.outbox = Some(tx);
         (self, rx)
     }
 
     #[cfg(test)]
-    fn quiet(mut self) -> Self {
+    pub(crate) fn quiet(mut self) -> Self {
         self.quiet = true;
         self
     }
 
-    fn event(&self, log: &str, kind: &str, detail: String) -> Result<()> {
+    pub(crate) fn event(&self, log: &str, kind: &str, detail: String) -> Result<()> {
         if !self.quiet {
             eprintln!("{log}: {kind}: {detail}");
         }
@@ -859,6 +951,9 @@ fn select_logs(list: Option<&Path>, ids: &[String]) -> Result<Vec<CtLogInfo>> {
 }
 
 pub fn run(a: &BrandWatchArgs) -> Result<()> {
+    if !a.records.is_empty() {
+        return crate::brand_watch_network::run(a);
+    }
     let watched = Watched::new(&a.domains, &a.tokens)?;
     let logs = select_logs(a.logs.as_deref(), &a.log_ids)?;
     let webhook = a.webhook.as_deref().map(Webhook::new).transpose()?;

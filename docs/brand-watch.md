@@ -1,6 +1,6 @@
 # Brand watch: certificate alerts for one organisation
 
-The brand-watch command follows public Certificate Transparency logs and reports certificates for an organisation's own domains and lookalikes of them. It runs as one process in one machine. It does not need any keys, evidence bundle, or CyberMesh network. The brand is built from the domains given through `--domain`.
+The brand-watch command follows public Certificate Transparency logs and reports certificates for an organisation's own domains and lookalikes of them. It runs as one process in one machine. It does not need any keys, evidence bundle, or CyberMesh network. The brand is built from the domains given through `--domain`. A network mode reads the CyberMesh network's verified records instead of scanning every tile ([below](#network-mode)).
 
 ```bash
 cybermesh brand-watch --domain example.com
@@ -49,10 +49,48 @@ In the CT evaluation the three 2027h1 logs were growing at about 800 entries a s
 
 On 2026-12-10 the six default logs were growing at about 695 entries a second (measured over 4 minutes). About 630 of these entries went to the 2027h1 logs and about 62 went to the 2027h2 logs. A certificate will go to the one shard of a log that covers its date of expiry. So, the 2027h2 shards will not double the cost. New entries will move from the 2027h1 shards to the 2027h2 shards during 2027. This would work better for a small server rather than a laptop on a home connection. The fewer logs are followed the less it will cost and cover. `--log` picks logs from the list.
 
+## Network mode
+
+With `--records`, brand-watch will read the signed verification records of the CyberMesh network. It will not need to scan each tile. This is step 2 in the design for verified brand alerts ([design-verified-brand-alerts.md](design-verified-brand-alerts.md)). This will run on the node of the organisation's own verifier. This node already gets the records of other verifiers as well.
+
+```bash
+cybermesh brand-watch --domain paypal.com \
+  --records state/verifier/records --records state/verifier/received-records \
+  --manifest manifest.json --root governance-root.json --evidence evidence
+```
+
+The brand comes from the pinned brand table. It is the entry where all the domains given with `--domain` are legitimate. If no entry has them then the command will not start. This means that only a brand the network scans for can be watched. This mode will refuse `--brand-token`, `--logs`, `--log`, and `--backfill-tiles` and will not give any `OWN` alerts.
+
+A certificate will be alerted if two things are true.
+
+1. At least `--min-confirming` verifier operators have signed a `verified` record for the certificate's tile. The default is 2. The tile needs to be in the record's `tiles_rescanned`. The record's matches need to show the certificate's entry with a name that the pinned engine attributes to the brand. The node's own verifier counts. So with the default, at least one other organisation has to re-scan the tile. Each operator is counted once. Records are checked as `ct report` would check them. This makes sure that an enrolled verifier has signed the record. It also makes sure that the verifier in the record is the signer and is part of the named operator.
+2. The node downloads that one tile and checks it using a checkpoint signed with the log's pinned key. Then the engine will need to flag a name on the certificate at that entry for the brand.
+
+Only point 2 will decide what the alert will say. A worker or verifier will not be able to make the node alert for a certificate that is not in the log or that the engine does not flag. Each alert will have a `confirmed_by` field. This field will have the operators, their verifier keys, task ids, and record digests. The text of each alert will end with the operators.
+
+| Event | Meaning |
+|---|---|
+| `not_confirmed` | A match for the brand in a verified record that fewer than `--min-confirming` operators had confirmed `--confirm-wait-secs` (default 3600) after its first record was signed, including a match that no verifier re-scanned. It stays pending and is alerted if more operators confirm it later |
+| `match_not_in_log` | Records confirmed a match, but the certificate at that entry of the proven tile has no name flagged for the brand |
+| `truncated_tile` | A verified record capped the matches of a tile, so a match for the brand may be missing from it. The node scans this tile itself, and alerts from it have an empty `confirmed_by` |
+| `gap` | Tiles between verified ranges of a log that no verified record covers, still open after `--confirm-wait-secs` |
+| `lag` | At most hourly for each log: the tiles between the newest verified tile and the log's latest signed checkpoint |
+| `not_covered` | A pinned log with no verified record at all: none of its certificates can be alerted |
+| `record_refused` | A file in a records directory that is not a valid verification record for this network, or a record for more than 16 tiles |
+| `evidence_differs` | Records signed for another engine or other evidence pins than this node's. They do not count |
+| `log_not_pinned` | Records name a log that the evidence does not pin |
+| `checkpoint_refused`, `tile_not_yet_in_checkpoint` and other refusals | As in standalone mode, but each is written once for a log or tile and tried again later |
+
+A record will only count if it is not more than 30 days old and not dated in the future. Verifier nodes will keep received records for 30 days. Therefore, older records of the node's own verifier will not be used to get old matches back. The record also needs to be for the engine and the evidence that this node pins, as a verifier checks for each task. Also, this record has to be for at most 16 tiles. A refused tile or checkpoint will be written as an event once and will be tried again after one minute. Then it waits twice as long each time, up to an hour. `--max-tiles-per-poll` will limit how many tiles one poll will download.
+
+`state/network.json` keeps the accepted checkpoints and the matches, capped tiles, and gaps that are settled. The records are read again after a restart. An alert is written before its match is marked as settled and each certificate is alerted once. A restart will neither lose nor repeat an alert, except that a crash while an alert is being written can repeat it, as in standalone mode. The manifest and evidence are read when the command starts. A new one would need a restart.
+
+Network mode needs verifiers that list the brand in `confirm_brands` ([ct-monitoring.md](ct-monitoring.md) §5). At least `--min-confirming` verifier organisations need to be asked to list it. It misses what workers do not report: certificates for the organisation's own names and lookalikes separated by hyphens. Collusion between two worker operators that hide the same match can only be caught through a uniform spot check by a verifier. Sections 5 and 7 of the design give the numbers.
+
 ## Limits
 
 - **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three 2027h1 logs before they were confirmed. A certificate that is only found in other logs is missed. Other logs can be added through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/), which also lists 17 classic RFC 6962 logs).
 - **The default list expires.** The default logs are the 2027h1 and 2027h2 shards of Willow, Sycamore and ParcelYard. Each shard will only take certificates that expire in its half of the year. The last shards will take certificates that expire before 2027-12-15 for Willow, 2027-12-16 for Sycamore and 2028-01-01 for ParcelYard. A new 90-day certificate from around September 2027 will expire after these dates. It will go to a 2028 shard. It will be missed until a new log list is given.
 - **Names only.** Matching works on names only. Lookalikes using other words would be missed as well as names hidden behind a wildcard certificate.
 - **Common words.** Short tokens or ordinary words will give many alerts. This is because all names that have this word as a part will match. A warning is printed for tokens shorter than 5 characters.
-- **One party.** No second organisation is checking these alerts. The CyberMesh network would add that check.
+- **One party.** No second organisation is checking these alerts. Network mode adds that check.
