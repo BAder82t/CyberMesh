@@ -7,7 +7,8 @@
 #       reads org-b's records, one process per brand;
 #   (b) standalone brand-watch scans the same range itself, one process per brand, with the
 #       brand table's legitimate domains (`--domain`) and tokens (`--brand-token`). These
-#       processes start when the range is read, so they scan little beyond it.
+#       processes start when the range is read, so they scan little beyond it, and finish
+#       before the network starts: worker nodes pause while the machine is busy.
 # Every LOOKALIKE alert of (b) in the range should be in (a), except:
 #   - names that match only with the hyphens in their labels removed, which the engine (so
 #     every worker) does not do: a hyphenated name that no record lists as a match, outside
@@ -27,6 +28,8 @@
 # plus about 0.4 MB per tile and brand for the standalone processes.
 # Output: eval-data/brand-compare/ (OUT overrides), summary on stdout and in summary.json.
 # COMPARE_ONLY=1 repeats only the comparison on an existing OUT.
+# Needs an idle machine: worker nodes pause while the load per CPU is above 4 (the demo's
+# max_load_per_cpu), so the script stops at once when it is above 3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 LOG=${1:-letsencrypt-willow-2027h1}
@@ -35,7 +38,7 @@ shift $(( $# < 2 ? $# : 2 ))
 BRANDS=("$@")
 [ ${#BRANDS[@]} -gt 0 ] || BRANDS=(coinbase metamask binance facebook amazon apple)
 EVIDENCE=${BRAND_COMPARE_EVIDENCE:-eval-data/ct-evidence}
-SOLO_SECS=${BRAND_COMPARE_SOLO_SECS:-150}
+SOLO_SECS=${BRAND_COMPARE_SOLO_SECS:-120}
 OUT=${OUT:-eval-data/brand-compare}
 case "$OUT" in ""|/|.|..) echo "refusing OUT=$OUT" >&2; exit 1;; esac
 cargo build -q --release -p cybermesh-cli
@@ -46,6 +49,8 @@ OUT=$(cd "$OUT" && pwd)
 EVIDENCE=$(cd "$EVIDENCE" && pwd)
 
 if [ -z "${COMPARE_ONLY:-}" ]; then
+python3 -I -c 'import os, sys; l = os.getloadavg()[0] / os.cpu_count(); print(f"== load per CPU {l:.1f}"); sys.exit(0 if l <= 3 else 1)' \
+  || { echo "the machine is busy: worker nodes would pause, so the network would not scan" >&2; exit 1; }
 pids=()
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
@@ -74,7 +79,7 @@ END=$FULL
 echo "$FIRST $END" > "$OUT/range"
 echo "== $LOG: tiles $FIRST..$END ($TILES tiles, $(( TILES * 256 )) entries), brands: ${BRANDS[*]}"
 
-echo "== (b) standalone brand-watch, started now"
+echo "== (b) standalone brand-watch"
 # A few tiles of margin: each process starts that many tiles before the range even if the log
 # grew a little since the checkpoint above. Earlier sightings are used to pair a certificate
 # with its precertificate; only alerts inside the range are compared.
@@ -87,6 +92,9 @@ for brand in "${BRANDS[@]}"; do
     > "$OUT/solo-$brand.out" 2> "$OUT/solo-$brand.err" &
   pids+=($!)
 done
+# Worker nodes pause while the machine is busy (their governor), so the network starts once
+# the standalone scans are done. They stop on their own after SOLO_SECS.
+wait
 
 echo "== (a) CyberMesh network"
 : > "$OUT/no-domains.txt"
@@ -124,6 +132,9 @@ for cfg in worker-*.toml; do
 done
 T0=$(date +%s)
 "$BIN" coordinator run --config coordinator.toml > logs/coordinator-report.json 2> logs/coordinator.log
+# A coordinator that issued nothing (no worker came online) leaves the verifiers waiting.
+python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r["tasks_issued"] > 0 else 1)' \
+  logs/coordinator-report.json || { echo "the coordinator issued no task: see $OUT/net/logs" >&2; exit 1; }
 for p in "${vpids[@]}"; do wait "$p"; done
 for cfg in worker-*.toml; do
   w=${cfg#worker-}; w=${w%.toml}
@@ -142,8 +153,6 @@ for brand in "${BRANDS[@]}"; do
   bpids+=($!); pids+=($!)
 done
 for p in "${bpids[@]}"; do wait "$p"; done
-# The standalone processes stop on their own after SOLO_SECS.
-wait
 cd "$OUT"
 fi
 
