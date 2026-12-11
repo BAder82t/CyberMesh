@@ -1,6 +1,6 @@
 # Design: verified brand alerts from the network's CT scans
 
-Status: **steps 1 and 2 are built (sections 3.1 to 3.3), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
+Status: **steps 1 to 3 are built (sections 3.1 to 3.3, and the measurements in section 5), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
 
 ## 1. The gap
 
@@ -92,6 +92,10 @@ A silent alert stream needs to say why it is silent. Network mode writes three k
 
 Hiding is the weak point. Two colluding operators that leave out the same match would be caught only when a verifier's uniform spot check picks that tile. With 8 tiles per task, a verifier would choose this one with a probability of at least 1/8. Independent verifiers use their own secret seeds. The probability of a hidden match surviving with 2 verifiers would be at most (7/8)² ≈ 77 %. After getting caught, both workers would get a provable fault and would be quarantined. The task would be scanned again. Hiding 10 matches in 10 tasks without getting caught has a probability of at most (7/8)²⁰ ≈ 7 %.
 
+Step 3 measured this with fixed seeds on a task of 8 tiles. The default 2 spot checks were used (`crates/cybermesh-verifier/tests/ct_hidden_matches.rs`). One operator that hid a match was caught in all 384 runs. This is due to the fact that its results are different from the other operator's. So the verifier re-scans the task and faults it. This causes the task to not be verified and to be scanned again. Two colluding operators that hid the only match of a tile were caught by one verifier in 133 of 1,024 runs (13.0 %). The rule gives 1/8. The hidden match was able to survive two verifiers in 761 of 1,024 runs (74.3 %). The rule gives (7/8)² ≈ 76.6 %. One hidden match in each of 10 tasks was able to survive two verifiers in 17 of 256 runs (6.6 %). The rule gives 6.9 %.
+
+The second spot check is taken from the tiles that have shown matches. Thus, it can also choose the tile when another match is still found in it. In this case, the colluders were caught in 26.2 % and 32.3 % of 1,024 runs. The rule gives 1 − (7/8)(4/5) = 30 % with 5 of the 8 tiles showing matches. When the hidden match's brand is in `confirm_brands` and the tile also has another match for this brand, the verifier re-scans the tile and caught them all the time. When no match for that brand is left in the tile, `confirm_brands` changed nothing.
+
 Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing except if its machine fails. Network mode gives this up to cost less. Using the estimate in section 4 it would need about 1 % of the downloads. It relies on worker operators not colluding. A subscriber that wants more can raise `spot_check_tiles` in its own verifier. By re-scanning a share p of the tiles it can find a hidden match with probability of about p. This will cost about p of the cost of scanning all tiles.
 
 ## 6. Alternatives
@@ -121,7 +125,7 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 
 1. **`confirm_brands` in the CT policy** (`cybermesh-verifier`, built). Tests: all tiles with a match for a listed brand will go into `tiles_rescanned`. A re-scan that differs will need a full re-scan. No matches confirmed this way will be published. A verified record would have the matches of a re-scanned tile equal to the verifier's own scan.
 2. **brand-watch network mode** (sections 3.2 and 3.3, built). Tests: a worker that invents a match will not give an alert. Records from fewer than `min_confirming` operators will not give an alert. A record where the `tiles_rescanned` does not have the tile will not count. A record where the signer is not the named verifier will be refused. A restart will neither lose an alert nor repeat a certificate.
-3. **Hidden matches.** If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
+3. **Hidden matches** (built, section 5). If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
 4. **Same alerts as standalone.** In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.
 5. **Measurements.** Confirmations per brand per hour, the amount downloaded per day by the subscriber, the time it takes from the log's timestamp to the alert, and how often tiles are truncated.
 6. **Then decide** from the measurements if the confirm list would go into the evidence (section 6). Also decide if the engine change for hyphen-split names should start.
