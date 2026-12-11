@@ -1,6 +1,6 @@
 # Design: verified brand alerts from the network's CT scans
 
-Status: **steps 1 to 4 are built (sections 3.1 to 3.3, the measurements in section 5 and the comparison in section 10), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
+Status: **steps 1 to 5 are built (sections 3.1 to 3.3, the measurements in sections 5 and 11 and the comparison in section 10), the rest is proposed.** This is a plan for a prototype. This uses the CT scanning and verification that exist today ([ct-monitoring.md](ct-monitoring.md)) and adds no message type and no evidence format.
 
 ## 1. The gap
 
@@ -74,9 +74,9 @@ A silent alert stream needs to say why it is silent. Network mode writes three k
 
 ## 4. Cost
 
-**Verifiers.** A verifier that confirms a brand would need to re-scan one data tile for each tile that has a match for this brand. In the 90-second `paypal.com` run in [brand-watch.md](brand-watch.md), brand-watch scanned about 350 to 400 tiles (40 backfilled for each log and the new ones). Brand-watch alerted 3 certificates. If this rate is kept, confirming one brand of this size would re-scan less than 1 % of all tiles. This is just an estimate from one short run and needs to be measured. The cost would increase with each confirmed brand. With every brand of the table confirmed it would be close to a full re-scan. This is due to the fact that on real data most tiles have some brand match ([ct-monitoring.md](ct-monitoring.md) §4). Section 10 measured six brands on a live log: the coordinator's verifier re-scanned 80 % of the tiles, most of it for one brand under an active campaign.
+**Verifiers.** A verifier that confirms a brand would need to re-scan one data tile for each tile that has a match for this brand. In the 90-second `paypal.com` run in [brand-watch.md](brand-watch.md), brand-watch scanned about 350 to 400 tiles (40 backfilled for each log and the new ones). Brand-watch alerted 3 certificates. If this rate is kept, confirming one brand of this size would re-scan less than 1 % of all tiles. This is just an estimate from one short run and needs to be measured. The cost would increase with each confirmed brand. With every brand of the table confirmed it would be close to a full re-scan. This is due to the fact that on real data most tiles have some brand match ([ct-monitoring.md](ct-monitoring.md) §4). Section 10 measured six brands on a live log: the coordinator's verifier re-scanned 80 % of the tiles, most of it for one brand under an active campaign. Over 2 hours of the live log it was 68 % (section 11).
 
-**The subscriber.** It only downloads one data tile and a few hash tiles for each confirmed match and each truncated tile. It does not download all tiles. At 1 % of tiles it would be about 0.5 GB per day and not 45 GB for the default logs. It also runs an independent verifier that downloads hash tiles for each task as well as the tiles it re-scans ([ct-monitoring.md](ct-monitoring.md) §6).
+**The subscriber.** It only downloads one data tile and a few hash tiles for each confirmed match and each truncated tile. It does not download all tiles. At 1 % of tiles it would be about 0.5 GB per day and not 45 GB for the default logs. It also runs an independent verifier that downloads hash tiles for each task as well as the tiles it re-scans ([ct-monitoring.md](ct-monitoring.md) §6). Section 11 measured 18.7 to 28.8 GB per day for one log, most of it for this verifier.
 
 **Workers.** No change.
 
@@ -113,13 +113,13 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 - **Detection quality.** This is the engine's. Some confirmed phishing hosts of protected brands had their own host name in their certificate. In the CT evaluation signal-level brand matches flagged 80 out of 83 of these hosts. They flagged 7.5 % of all confirmed hosts that are visible in the logs ([ct-evaluation.md](ct-evaluation.md) §8.1).
 - **Checks by a third party.** An alert names record digests. A registrar or CERT would need the records, the manifest, and the evidence to check it. A self-contained alert with a Merkle inclusion proof of the certificate is a later step.
 - **Independent operators.** Other organisations do not run workers and verifiers yet. Until they do, `confirmed_by` will name organisations that one person runs. This is the case in the demo, where five organisations are running on one machine. This would show the mechanism and not independence.
-- **Latency.** An alert is waiting for the coordinator's poll (60 s), the scan, `min_confirming` verifications and the record distribution. `ct watch` has measured a median of 10 s from log entry to scan. This path has not been measured.
+- **Latency.** An alert is waiting for the coordinator's poll (60 s), the scan, `min_confirming` verifications and the record distribution. `ct watch` has measured a median of 10 s from log entry to scan. Section 11 measured a median of 84 to 90 s from the certificate's timestamp in the log to the alert.
 
 ## 8. Open design questions
 
 - **Does the subscriber's own verifier count towards `min_confirming`?** Decided: yes with a default of 2. This makes sure that each alert is confirmed by at least one other organisation.
 - **`--confirm-wait-secs`.** Decided: one hour. Verifiers finish a task within minutes. Therefore, one hour will separate a verifier that does not confirm the brand from one that is slow.
-- **Truncated tiles.** The frequency in which a tile would hit the cap in today's brand table is not measured. If it is often then the node's own scans of truncated tiles would be a large share of its costs.
+- **Truncated tiles.** The frequency in which a tile would hit the cap in today's brand table is not measured. If it is often then the node's own scans of truncated tiles would be a large share of its costs. Section 11 measured 24 in 1,000 tiles. For coinbase these tiles were most of what brand-watch downloaded.
 
 ## 9. Steps and tests
 
@@ -127,7 +127,7 @@ Standalone brand-watch scans all tiles itself. Therefore, it will hide nothing e
 2. **brand-watch network mode** (sections 3.2 and 3.3, built). Tests: a worker that invents a match will not give an alert. Records from fewer than `min_confirming` operators will not give an alert. A record where the `tiles_rescanned` does not have the tile will not count. A record where the signer is not the named verifier will be refused. A restart will neither lose an alert nor repeat a certificate.
 3. **Hidden matches** (built, section 5). If one operator hides a match it is caught and faulted. If two colluding operators hide the same match they are caught at some rate over seeded runs. This rate is compared to section 5.
 4. **Same alerts as standalone** (built, section 10). In the local demo with live logs, network mode and standalone brand-watch watch the same brand on the same tiles. All `LOOKALIKE` alerts from the standalone run would need to be in the network mode, except hyphen-split ones, which would be counted. Any other difference would be a bug.
-5. **Measurements.** Confirmations per brand per hour, the amount downloaded per day by the subscriber, the time it takes from the log's timestamp to the alert, and how often tiles are truncated.
+5. **Measurements** (built, section 11). Confirmations per brand per hour, the amount downloaded per day by the subscriber, the time it takes from the log's timestamp to the alert, and how often tiles are truncated.
 6. **Then decide** from the measurements if the confirm list would go into the evidence (section 6). Also decide if the engine change for hyphen-split names should start.
 
 ## 10. Network mode against standalone (step 4)
@@ -144,4 +144,35 @@ To reproduce (needs an evidence bundle that pins the live log, as for `scripts/c
 
 ```bash
 scripts/brand-alerts-compare.sh letsencrypt-willow-2027h1 256 coinbase metamask binance facebook amazon apple
+```
+
+## 11. Measurements on a live log (step 5)
+
+`scripts/brand-alerts-measure.sh` runs the local network on the live end of a log with one network-mode brand-watch for each brand. On 2026-12-11 it followed Let's Encrypt Willow 2027h1 for 2 hours. It was from 16:54 to 18:54 UTC. The network was the same as in section 10: a coordinator, 5 workers from 4 organisations, and one independent verifier. Each task has 8 tiles. The coordinator polled the log every 60 s. This is its default. Both verifier operators confirmed six brands: paypal, coinbase, binance, amazon, apple and facebook. Each brand-watch read the records of org-b (the independent verifier's organisation), its own records and the ones it got from the coordinator's organisation (org-a). The default `--min-confirming` of 2 was used.
+
+The network has verified 5,846 tiles in 784 tasks. This is equal to 2,923 tiles per hour. The log has grown at the same rate so the network was keeping up with it. All tasks were verified with no fault and no gap. When the lag was reported by brand-watch each hour, the newest verified tile was 24 to 52 tiles behind the log's checkpoint.
+
+| Brand | Alerts per hour | Tiles with a confirmed alert per hour | Log to alert, median / p90 / max | brand-watch download per day |
+|---|---|---|---|---|
+| paypal | 93.5 | 88.5 | 86 / 106 / 119 s | 1.6 GB |
+| coinbase | 24.5 | 24.5 | 84 / 103 / 112 s | 0.9 GB |
+| binance | 232.5 | 223.0 | 86 / 103 / 122 s | 3.0 GB |
+| amazon | 519.9 | 441.4 | 87 / 106 / 126 s | 5.2 GB |
+| apple | 197.5 | 187.0 | 90 / 105 / 120 s | 2.6 GB |
+| facebook | 1,438.8 | 1,020.4 | 87 / 103 / 121 s | 11.0 GB |
+
+The amount of time from the certificate's timestamp in the log to getting an alert has a median of 84 to 90 seconds for all brands. The longest wait was 126 seconds. This is due to the waits in between. The coordinator polls the log every 60 seconds. A task has a median time of 23 seconds from being issued to settled. The 90th percentile is 35 seconds. brand-watch reads the records every 30 seconds. For comparison, `ct watch` has a median of 10 seconds from log entry to scan (section 7).
+
+141 tiles have had their matches capped in a record. This is 24 in 1,000 tiles. brand-watch has scanned each of these tiles itself for each brand. 28 alerts came from these scans and not from confirmed records: 27 for facebook and 1 for paypal. The capped tiles for coinbase were most of what brand-watch downloaded: 141 out of 193 tiles.
+
+The subscriber downloaded between 18.7 and 28.8 GB per day depending on the brand. Most of it was its own verifier at 17.8 GB per day. This verifier confirmed all six brands. Thus, it has re-scanned 3,967 out of 5,846 tiles (68 %). Spot checks will only re-scan at most 2 tiles per task, which would be 1,568 tiles in this run. The coordinator's verifier has re-scanned 3,960 tiles and downloaded 18.1 GB per day. brand-watch has downloaded between 0.9 GB per day for coinbase and 11.0 GB per day for facebook. It downloads a data tile and its hash tiles for each tile with a confirmed alert and for each capped tile. The verifier on the same machine has already downloaded all the tiles with a confirmed alert. This is because it is one of the two confirming operators.
+
+Scanning all the tiles of this log once would be about 26 GB per day. This is half the 52.0 GB per day that five workers downloaded together. This is because each tile goes to two workers. Therefore, network mode in this setup has not saved the subscriber any downloads. Section 4 estimated that the default logs would take 0.5 GB per day. This was made by counting only brand-watch and assuming 1 % of tiles. A subscriber whose verifier only confirms their brand would need to re-scan their spot checks and the tiles that have their brand. For coinbase, this would be at most about 28 % of the tiles, or about 7 GB per day. This number is estimated from the size of a tile and not measured.
+
+Eight matches gave `not_confirmed` an hour after they were seen: 1 each for paypal, amazon and apple and 5 for facebook. All of them were in one task that the coordinator's verifier settled at 17:46 without log access. About 3 seconds after the coordinator had accepted a checkpoint of the log, the verifier got an older checkpoint. An older checkpoint will not extend the coordinator's head. Therefore, the verifier has refused it. After that, it did no spot check and confirmed nothing in this task. org-b is the only one that confirmed these matches. Two more tasks were also affected at 18:42. One got an older checkpoint and the other got a network error while proving that the checkpoint extends the head. The matches in these two tasks were still waiting for a second confirmation when the run ended. This is 3 out of 784 tasks. A standalone brand-watch would have alerted these certificates. org-b does not check against the coordinator's head so it settled all its tasks with log access. A verifier could use the coordinator's head itself when the log returns an older checkpoint. This is not built.
+
+To reproduce (needs an evidence bundle that pins the live log, as for `scripts/ct-cost.sh`, and an idle machine):
+
+```bash
+scripts/brand-alerts-measure.sh letsencrypt-willow-2027h1 7200 paypal coinbase binance amazon apple facebook
 ```
