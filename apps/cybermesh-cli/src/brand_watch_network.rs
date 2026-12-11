@@ -67,7 +67,7 @@ use crate::brand_watch::{
 };
 use crate::ct_gaps::coverage_gaps;
 use crate::ct_watch::{
-    Head, Refusal, check_extends, fetch_checkpoint, proven_entries, stop_on_signal,
+    Head, Jsonl, Refusal, check_extends, fetch_checkpoint, proven_entries, stop_on_signal,
 };
 use crate::util::{self, read_json, write_json};
 
@@ -459,6 +459,31 @@ pub struct NetWatch<'a> {
     retry: HashMap<RetryKey, Retry>,
     /// Events written once per run: unpinned logs, uncovered logs, differing evidence.
     noted: HashSet<String>,
+    /// `stats.jsonl`, and the counts it reports for this run.
+    stats: Jsonl,
+    tiles_downloaded: u64,
+    alerts_total: u64,
+}
+
+/// `stats.jsonl`: one line per poll, to measure what network mode costs a subscriber. The
+/// counts are for this run of the process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatsLine {
+    pub t_ms: u64,
+    /// Bytes (decompressed) and requests this process fetched from CT logs: checkpoints,
+    /// hash tiles and data tiles.
+    pub ct_http_bytes: u64,
+    pub ct_http_requests: u64,
+    /// Data tiles fetched so far, to prove a match or scan a capped tile (a fetch that fails
+    /// or is refused counts too).
+    pub tiles_downloaded: u64,
+    /// Alerts so far.
+    pub alerts: u64,
+    /// Matches and capped tiles still waiting after this poll.
+    pub pending: u64,
+    /// Record files that count (authenticated CT records, recent enough).
+    pub records: u64,
 }
 
 impl<'a> NetWatch<'a> {
@@ -511,6 +536,9 @@ impl<'a> NetWatch<'a> {
             lag_reported: HashMap::new(),
             retry: HashMap::new(),
             noted: HashSet::new(),
+            stats: Jsonl::open(&dir.join("stats.jsonl"))?,
+            tiles_downloaded: 0,
+            alerts_total: 0,
         })
     }
 
@@ -907,6 +935,21 @@ impl<'a> NetWatch<'a> {
         forget_before(&mut self.state.truncated, cutoff);
         self.state.gaps.retain(|g| g.at >= cutoff);
         write_json(&self.state_path, &self.state)?;
+        self.tiles_downloaded += self.cfg.max_tiles_per_poll - budget;
+        self.alerts_total += out.alerts as u64;
+        let (ct_http_bytes, ct_http_requests) = cybermesh_ct::http::transfer_totals();
+        // Stats are only for measuring: a failed write must not stop the alerts.
+        if let Err(e) = self.stats.write(&StatsLine {
+            t_ms: crate::ct_watch::now_ms(),
+            ct_http_bytes,
+            ct_http_requests,
+            tiles_downloaded: self.tiles_downloaded,
+            alerts: self.alerts_total,
+            pending: out.pending as u64,
+            records: self.records.summaries().count() as u64,
+        }) {
+            eprintln!("stats.jsonl not written: {e:#}");
+        }
         Ok(out)
     }
 }
@@ -1447,6 +1490,24 @@ mod tests {
         // Lag: the records cover both tiles of the log.
         assert_eq!(kinds(f.out.path(), "lag").len(), 1);
         assert!(kinds(f.out.path(), "lag")[0].starts_with("0 tile(s)"));
+        // One stats line per poll: the alert's tile was the only one downloaded.
+        let stats: Vec<StatsLine> = fs::read_to_string(f.out.path().join("stats.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(stats.len(), 4);
+        assert_eq!(stats[0].pending, 1);
+        let last = stats.last().unwrap();
+        assert_eq!(
+            (
+                last.tiles_downloaded,
+                last.alerts,
+                last.pending,
+                last.records
+            ),
+            (1, 1, 0, 4)
+        );
     }
 
     #[test]
