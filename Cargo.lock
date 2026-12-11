@@ -824,6 +824,7 @@ dependencies = [
 name = "cybermesh-entropy"
 version = "0.3.7"
 dependencies = [
+ "cybermesh-entropy",
  "hex",
  "sha2 0.10.9",
  "tempfile",

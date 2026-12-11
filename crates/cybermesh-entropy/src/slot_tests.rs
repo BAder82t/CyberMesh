@@ -157,7 +157,7 @@ fn a_replenishment_that_fails_part_way_leaves_nothing_behind() {
 #[test]
 fn a_crash_between_the_witness_and_the_cursor_of_a_burn_still_burns() {
     let (d, w) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let witness = FileWitness::open(w.path()).unwrap();
+    let witness = FileWitness::open_on_pool_file_system(w.path()).unwrap();
     let on = Witnessing::Witnessed {
         witness: &witness,
         lease: 1,
@@ -230,7 +230,7 @@ fn a_cursor_off_a_boundary_is_refused() {
 fn a_witness_floor_stays_on_a_slot_boundary_whatever_the_lease() {
     for lease in [1u64, 7, 40, 48, 100, 4096] {
         let (d, w) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let witness = FileWitness::open(w.path()).unwrap();
+        let witness = FileWitness::open_on_pool_file_system(w.path()).unwrap();
         let on = Witnessing::Witnessed {
             witness: &witness,
             lease,

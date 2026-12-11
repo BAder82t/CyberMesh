@@ -161,7 +161,7 @@ impl Party {
     fn new(role: Role, mode: Mode, send_lease: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let wdir = tempfile::tempdir().unwrap();
-        let w = FileWitness::open(wdir.path()).unwrap();
+        let w = FileWitness::open_on_pool_file_system(wdir.path()).unwrap();
         for (i, t) in tags(role).into_iter().enumerate() {
             let lease = if i < 2 { send_lease } else { 1 };
             let (purpose, n) = if t == IR_ENC || t == RI_ENC {
@@ -199,7 +199,7 @@ impl Party {
     }
 
     fn open(&self, mode: Mode) -> Result<Endpoint, TransportError> {
-        let w = FileWitness::open(self.wdir.path()).unwrap();
+        let w = FileWitness::open_on_pool_file_system(self.wdir.path()).unwrap();
         let t = tags(self.role);
         let pool = |i: usize| -> Result<Pool, TransportError> {
             let lease = if i < 2 { self.send_lease } else { 1 };

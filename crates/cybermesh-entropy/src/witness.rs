@@ -6,10 +6,11 @@
 //! before it advances its cursor, and burns forward to it when it is opened.
 //!
 //! **A witness protects only against what does not roll it back too.** [`FileWitness`] in a
-//! directory outside the backup set covers a restore or copy of the pool directory. It does
-//! **not** cover a rollback of the whole disk or a virtual-machine snapshot that includes the
-//! witness, an attacker who can write it, or a witness that lies. See
-//! `docs/trust-fabric/design-restore-witness.md`.
+//! directory outside the backup set covers a restore or copy of the pool directory, and a pool
+//! refuses a witness on its own file system, so a snapshot or rollback of that file system does not
+//! take both. It does **not** cover a rollback of the whole disk or a virtual-machine snapshot that
+//! includes the witness's file system too, an attacker who can write it, or a witness that lies.
+//! See `docs/trust-fabric/design-restore-witness.md`.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -66,11 +67,14 @@ pub trait Witness {
     fn claim(&self, pool: PoolId) -> Result<Box<dyn WitnessClaim>, WitnessError>;
 
     /// True if the witness keeps its records in or under `dir`, where whatever restores the pool
-    /// would restore them too.
-    fn lies_within(&self, dir: &Path) -> bool {
-        let _ = dir;
-        false
-    }
+    /// would restore them too. Every witness must answer: a pool refuses one that says `true`, and
+    /// one that cannot tell should say `true`.
+    fn lies_within(&self, dir: &Path) -> bool;
+
+    /// True if the witness keeps its records on the same file system as `dir`, where a snapshot or
+    /// rollback of that file system would take them with the pool. Every witness must answer: a
+    /// pool refuses one that says `true`, and one that cannot tell should say `true`.
+    fn shares_file_system_with(&self, dir: &Path) -> bool;
 }
 
 /// Exclusive hold of one pool's record.
@@ -88,10 +92,15 @@ pub trait WitnessClaim: Send {
 
 /// A witness kept as one small file per pool in a directory.
 ///
-/// The directory must not be part of whatever backs up or restores the pool directory.
+/// The directory must not be part of whatever backs up or restores the pool directory, and must be
+/// on another file system than the pool's: a pool refuses it otherwise. Where the file system of a
+/// path cannot be told (on platforms other than Unix, or when a path cannot be read), the two are
+/// taken to be the same.
 #[derive(Debug, Clone)]
 pub struct FileWitness {
     dir: PathBuf,
+    /// Set only by [`FileWitness::open_on_pool_file_system`].
+    on_pool_file_system: bool,
 }
 
 impl FileWitness {
@@ -104,7 +113,25 @@ impl FileWitness {
         if !dir.is_dir() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory).into());
         }
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            on_pool_file_system: false,
+        })
+    }
+
+    /// As [`FileWitness::open`], for a witness that may share its pool's file system: a snapshot or
+    /// rollback of that file system takes both, and the witness then detects nothing. Only in tests
+    /// and with the `unprotected-pools` feature, for tests that keep pool and witness in temporary
+    /// directories.
+    ///
+    /// # Errors
+    /// As [`FileWitness::open`].
+    #[cfg(any(test, feature = "unprotected-pools"))]
+    pub fn open_on_pool_file_system(dir: &Path) -> Result<Self, WitnessError> {
+        Ok(Self {
+            on_pool_file_system: true,
+            ..Self::open(dir)?
+        })
     }
 
     fn path(&self, pool: PoolId) -> PathBuf {
@@ -215,6 +242,25 @@ impl Witness for FileWitness {
         // Fail closed: a directory that cannot be resolved is treated as containing the witness.
         dir.canonicalize().map_or(true, |d| self.dir.starts_with(d))
     }
+
+    fn shares_file_system_with(&self, dir: &Path) -> bool {
+        // Fail closed: a file system that cannot be told is treated as the same one.
+        !self.on_pool_file_system && same_file_system(&self.dir, dir).unwrap_or(true)
+    }
+}
+
+/// Whether `a` and `b` lie on the same file system (the same device), or `None` if that cannot be
+/// told.
+#[cfg(unix)]
+fn same_file_system(a: &Path, b: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    Some(dev(a)? == dev(b)?)
+}
+
+#[cfg(not(unix))]
+fn same_file_system(_: &Path, _: &Path) -> Option<bool> {
+    None
 }
 
 struct FileClaim {

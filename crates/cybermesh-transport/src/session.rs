@@ -241,7 +241,8 @@ impl Endpoint {
     /// (`docs/trust-fabric/known-issues.md`, #1). A witness only protects against what does not
     /// roll it back too (`docs/trust-fabric/design-restore-witness.md`, section 4), and this check
     /// trusts whatever `Witness` the pool was opened with: `FileWitness` is the only implementation
-    /// provided, and a custom one that keeps its records where the pool is restored voids it.
+    /// provided. A pool refuses a witness that says it lies in the pool's directory or on its file
+    /// system; one that keeps its records where the pool is restored and says otherwise voids it.
     ///
     /// # Errors
     /// [`TransportError::BadEndpoint`]; [`TransportError::Unwitnessed`]; [`TransportError::PoolInUse`]

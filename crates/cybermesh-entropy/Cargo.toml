@@ -15,7 +15,16 @@ sha2.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 
+[features]
+default = []
+# Pools that a restore can bring back undetected: unwitnessed pools (`Witnessing::Unwitnessed`) and
+# file witnesses on the pool's own file system (`FileWitness::open_on_pool_file_system`). For tests
+# and demonstrations of the restore attacks only; nothing outside tests turns it on.
+unprotected-pools = []
+
 [dev-dependencies]
+# Itself, with the feature, for the integration tests in `tests/`.
+cybermesh-entropy = { path = ".", features = ["unprotected-pools"] }
 tempfile.workspace = true
 
 [lints]

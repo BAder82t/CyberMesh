@@ -56,7 +56,7 @@ impl Rig {
             purpose,
             lease,
         };
-        let w = FileWitness::open(r.wit.path()).unwrap();
+        let w = FileWitness::open_on_pool_file_system(r.wit.path()).unwrap();
         let p = Pool::create(
             r.dir.path(),
             ID,
@@ -75,7 +75,7 @@ impl Rig {
         }
     }
     fn try_open(&self) -> Result<Pool, EntropyError> {
-        let w = FileWitness::open(self.wit.path()).unwrap();
+        let w = FileWitness::open_on_pool_file_system(self.wit.path()).unwrap();
         Pool::open(self.dir.path(), ID, self.witnessing(&w))
     }
     fn open(&self) -> Pool {
@@ -818,7 +818,7 @@ fn a_crash_between_the_commit_and_the_burn_is_finished_at_the_next_open() {
 fn pools_of_the_earlier_format_are_refused() {
     for magic in [b"CMEPOOL1", b"CMEPOOLW", b"CMEPOOL2", b"CMEPOLW2"] {
         let (d, w) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let witness = FileWitness::open(w.path()).unwrap();
+        let witness = FileWitness::open_on_pool_file_system(w.path()).unwrap();
         let (pp, cp) = paths(d.path(), ID);
         let mut pool = open_rw(&pp, true).unwrap();
         pool.write_all(magic).unwrap();

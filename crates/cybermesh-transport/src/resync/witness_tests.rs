@@ -28,7 +28,7 @@ impl Party {
             pools: tempfile::tempdir().unwrap(),
             witness: tempfile::tempdir().unwrap(),
         };
-        let w = FileWitness::open(p.witness.path()).unwrap();
+        let w = FileWitness::open_on_pool_file_system(p.witness.path()).unwrap();
         for tag in TAGS {
             let (purpose, n) = if tag == IR_ENC || tag == RI_ENC {
                 (Purpose::Encryption, 1 << 16)
@@ -52,7 +52,7 @@ impl Party {
     }
 
     fn endpoint_with(&self, recv_lease: u64) -> Result<Endpoint, TransportError> {
-        let w = FileWitness::open(self.witness.path()).unwrap();
+        let w = FileWitness::open_on_pool_file_system(self.witness.path()).unwrap();
         let open = |tag: u8| {
             let lease = if sends(self.role, tag) {
                 SEND_LEASE

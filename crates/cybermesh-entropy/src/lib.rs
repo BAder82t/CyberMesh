@@ -50,8 +50,10 @@
 //!
 //! # Restore witnesses
 //!
-//! A pool is opened either [`Witnessing::Unwitnessed`] or with a [`Witness`] kept outside its
-//! directory, which is chosen when it is created and cannot be dropped later. A witnessed pool
+//! A pool is opened with a [`Witness`] kept outside its directory and off its file system, which
+//! is chosen when it is created and cannot be dropped later. An unwitnessed pool
+//! (`Witnessing::Unwitnessed`) exists only in tests and with the `unprotected-pools` feature: a
+//! restore of it brings spent material back, undetected. A witnessed pool
 //! raises the witness's floor before it advances its cursor, burns forward to the floor when it
 //! is opened, and holds the witness record exclusively while open.
 //!
@@ -154,6 +156,10 @@ pub enum EntropyError {
     ClaimMissing,
     #[error("the witness is stored inside the pool directory, so a restore would restore it too")]
     WitnessInsidePool,
+    #[error(
+        "the witness is on the pool's file system, so a snapshot or rollback of it would take both"
+    )]
+    WitnessOnPoolFileSystem,
     #[error("the witness is behind the pool: it was rolled back or replaced")]
     WitnessBehind,
     #[error("a witness lease must be at least 1")]
@@ -429,6 +435,9 @@ struct Files {
 #[derive(Clone, Copy)]
 pub enum Witnessing<'a> {
     /// No witness: **a restore of the pool directory brings spent material back, undetected.**
+    /// Only in tests and with the `unprotected-pools` feature, for tests and demonstrations of the
+    /// restore attacks; no build that leaves the feature off can name it.
+    #[cfg(any(test, feature = "unprotected-pools"))]
     Unwitnessed,
     /// Guarded by `witness`. The floor is raised in multiples of `lease` bytes: a larger lease
     /// writes the witness less often and burns more (less than about one lease) at each restart.
@@ -441,11 +450,23 @@ pub enum Witnessing<'a> {
 impl core::fmt::Debug for Witnessing<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(any(test, feature = "unprotected-pools"))]
             Self::Unwitnessed => f.write_str("Unwitnessed"),
             Self::Witnessed { lease, .. } => f
                 .debug_struct("Witnessed")
                 .field("lease", lease)
                 .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl<'a> Witnessing<'a> {
+    /// The witness and its lease, if there is one.
+    fn guard(self) -> Option<(&'a dyn Witness, u64)> {
+        match self {
+            #[cfg(any(test, feature = "unprotected-pools"))]
+            Self::Unwitnessed => None,
+            Self::Witnessed { witness, lease } => Some((witness, lease)),
         }
     }
 }
@@ -646,10 +667,14 @@ fn write_record(f: &mut File, id: PoolId, r: Record) -> Result<(), EntropyError>
 
 fn check_witnessing(dir: &Path, witnessing: Witnessing<'_>) -> Result<(), EntropyError> {
     match witnessing {
+        #[cfg(any(test, feature = "unprotected-pools"))]
         Witnessing::Unwitnessed => Ok(()),
         Witnessing::Witnessed { lease: 0, .. } => Err(EntropyError::InvalidLease),
         Witnessing::Witnessed { witness, .. } if witness.lies_within(dir) => {
             Err(EntropyError::WitnessInsidePool)
+        }
+        Witnessing::Witnessed { witness, .. } if witness.shares_file_system_with(dir) => {
+            Err(EntropyError::WitnessOnPoolFileSystem)
         }
         Witnessing::Witnessed { .. } => Ok(()),
     }
@@ -755,6 +780,7 @@ impl Pool {
         };
         let mut head = Vec::with_capacity(HEADER_LEN as usize);
         head.extend_from_slice(match witnessing {
+            #[cfg(any(test, feature = "unprotected-pools"))]
             Witnessing::Unwitnessed => MAGIC,
             Witnessing::Witnessed { .. } => MAGIC_WITNESSED,
         });
@@ -778,7 +804,7 @@ impl Pool {
             let _ = d.sync_all();
         }
         let created = Self::from_parts(id, &dir.canonicalize()?, purpose, provenance, pool, cursor);
-        if let Witnessing::Witnessed { witness, lease } = witnessing {
+        if let Some((witness, lease)) = witnessing.guard() {
             if let Err(e) = witness.enroll(id) {
                 let _ = std::fs::remove_file(&pp);
                 let _ = std::fs::remove_file(&cp);
@@ -844,6 +870,7 @@ impl Pool {
             return Err(EntropyError::Corrupt("bad magic or pool id"));
         }
         match witnessing {
+            #[cfg(any(test, feature = "unprotected-pools"))]
             Witnessing::Unwitnessed if witnessed => return Err(EntropyError::WitnessRequired),
             Witnessing::Witnessed { .. } if !witnessed => return Err(EntropyError::NotWitnessed),
             _ => {}
@@ -859,7 +886,7 @@ impl Pool {
             let _ = g.cursor.unlock();
             r?;
         }
-        if let Witnessing::Witnessed { witness, lease } = witnessing {
+        if let Some((witness, lease)) = witnessing.guard() {
             opened.attach(witness, lease)?;
         }
         Ok(opened)

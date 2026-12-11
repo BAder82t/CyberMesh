@@ -24,12 +24,12 @@ What the claim rests on, beyond the code:
 
 | Assumption | Where it is stated | Known issue |
 |---|---|---|
-| The witness is not rolled back with its pool. The file witness, the only backend, does not ensure this: a whole-disk, image or virtual-machine rollback takes it too | `evidence-pad-consumption.md`, R9; `design-restore-witness.md` | #1 |
+| The witness is not rolled back with its pool. The file witness, the only backend, must be on another file system than the pool (refused otherwise), but that does not ensure it: a whole-disk, image or virtual-machine rollback takes both file systems | `evidence-pad-consumption.md`, R9; `design-restore-witness.md` | #1 |
 | A write that `sync_data` or `sync_all` returned from survives a crash, on the target platforms. No test cuts power | `evidence-pad-consumption.md`, section 8 | #1, #5 |
 | Exclusion between handles is by file locks (`File::lock`, `File::try_lock`), which are advisory: a process that writes the files without taking them is not excluded, and on network file systems a lock may not exclude a second claim in one process | `design-lanes.md`, section 5 | #2 |
 | A sync request's 16-byte nonce, from the system random source (`getrandom`), is not repeated | `known-issues.md`, section 1 | #1 |
 | The peer is honest about its cursors. A lying peer is bounded only by the catch-up budget and the caller's `max_burn` | `evidence-pad-consumption.md`, section 1 | #2 |
-| The pools are used only through the transport. `Pool` still opens unwitnessed pools, and a plain `Pool` handle is not stopped by an endpoint's claim | `evidence-pad-consumption.md`, section 8; `known-issues.md`, section 2 | #1, #2 |
+| The pools are used only through the transport. `Pool` opens unwitnessed pools only in tests and with the `unprotected-pools` feature, and a plain `Pool` handle is not stopped by an endpoint's claim | `evidence-pad-consumption.md`, section 8; `known-issues.md`, section 2 | #1, #2 |
 
 ## 2. Documents, in reading order
 
@@ -58,16 +58,16 @@ Functions are named as they are at the target commit.
 
 | Control | Code | Main tests |
 |---|---|---|
-| The witness record: bound to its pool by SHA-256 over the pool id, a sequence number and the mark; two slots written alternately; refused if group or others have any permission; locked while a handle holds it; never lowered | `crates/cybermesh-entropy/src/witness.rs`: `FileWitness::enroll`, `FileWitness::claim`, `encode`, `decode`, `check`, `FileClaim::raise`, `lies_within` | `witness_tests.rs` |
+| The witness record: bound to its pool by SHA-256 over the pool id, a sequence number and the mark; two slots written alternately; refused if group or others have any permission; locked while a handle holds it; never lowered | `crates/cybermesh-entropy/src/witness.rs`: `FileWitness::enroll`, `FileWitness::claim`, `encode`, `decode`, `check`, `FileClaim::raise`, `lies_within`, `shares_file_system_with`, `same_file_system`; `check_witnessing` in `lib.rs` refuses a witness inside the pool directory or on its file system | `witness_tests.rs` |
 | Burn to the witness floor at open; a rollback under a live handle is seen at its next use | `crates/cybermesh-entropy/src/lib.rs`: `Pool::open`, `attach`, `settle`, `burn_locked` | `witness_tests.rs`; transport `resync/witness_tests.rs` |
 | The order of a reservation: the witness first (raised, when the reservation would pass its floor or end less than a minimum reservation short of it, to a floor about a lease further on), then the cursor written ahead, then the bytes read, refused if they hold an erased word, erased and synced | `Pool::reserve_locked`, `floor_for`; `Pool::lock` takes the cross-process lock | `tests.rs`, `slot_tests.rs`, `word_tests.rs`, crash hooks `crash_after_witness`, `crash_after_cursor` |
 | Replenishment commits a batch whole, named by its offset | `Pool::replenish`, `replenish_locked`, `append`, `discard_uncommitted` | `replenish_tests.rs` |
 | One user per pool | `Pool::claim` (a claim file, locked); a witnessed pool also admits one handle | `claim_tests.rs`, `tests/claim_process.rs`, transport `session/lane_tests.rs` |
-| The transport refuses unwitnessed pools | `crates/cybermesh-transport/src/session.rs`: `Endpoint::new`, `build` (`TransportError::Unwitnessed`) | `an_endpoint_refuses_any_unwitnessed_pool_and_claims_and_spends_nothing` (`session/catch_up_tests.rs`); the unwitnessed control of `session/adversary_tests.rs` |
+| Unwitnessed pools exist only in tests and with the `unprotected-pools` feature; the transport refuses them | `Witnessing` in `crates/cybermesh-entropy/src/lib.rs` (`#[cfg(any(test, feature = "unprotected-pools"))]`); `crates/cybermesh-transport/src/session.rs`: `Endpoint::new`, `build` (`TransportError::Unwitnessed`) | `an_endpoint_refuses_any_unwitnessed_pool_and_claims_and_spends_nothing` (`session/catch_up_tests.rs`); the unwitnessed control of `session/adversary_tests.rs` |
 | Verify before spending, then check that the bytes spent are those checked | `check_hello_at`, `check_unspent`, `peek_next_slot`, `spent_what_was_checked`; `Pool::peek_unspent`, `Pool::peek_slot` | `session/verify_first_tests.rs` |
 | Cursor checks and forward-only burns | `check_offsets`, `offsets_aligned`, `offsets_fault`, `burn_to`, `burn_plan`, `unreservable_gap`, `burn_chunk` | Kani `check_offsets_*` and `burn_*` (`session/kani_proofs.rs`); `session/slot_tests.rs` |
 | Catch-up from a verified hello, within bounds and a budget, on witnessed endpoints only | `follow_hello`, `charge_catch_up`, `CatchUp` | `session/catch_up_tests.rs` |
-| The handshake gate: `Initiator::start` and `Responder::accept` refuse (`NotSynced`) until a fresh sync response has been applied since the endpoint was opened, since a handshake step on it failed, or since a rollback was seen | `Endpoint::require_synced`, `restore_detected` (a rollback seen); `HandshakeError::new`, `step` (a failed step) | `session/refusal_tests.rs`, `session/catch_up_tests.rs` |
+| The handshake gate: `Initiator::start` and `Responder::accept` refuse (`NotSynced`) until a fresh sync response has been applied since the endpoint was opened, since a handshake step on it failed, or since a rollback was seen | `Endpoint::require_synced`, `restore_detected` (a rollback seen); `HandshakeError::new`, `step` (a failed step) | `session/refusal_tests.rs` (each refusal of a step, with the endpoint kept and the spend-log oracle), `session/catch_up_tests.rs` |
 | Resynchronisation: a nonce challenge, a tag from 32 fresh bytes, verification before any burn, forward-only burns | `crates/cybermesh-transport/src/resync.rs`: `Endpoint::sync_request`, `sync_response`, `resync` | `resync/tests.rs`, `resync/witness_tests.rs` |
 | Test instrumentation (`#[cfg(test)]` only): a log of every position each party uses, read by the oracle | `session::spend_log` (`session.rs`), recorded in `hello_slot`, `pad_slot`, the record pads of `Session::seal_frame` and `Session::open_inner`, and the sync response in `resync.rs` | `session/adversary_tests.rs` |
 
@@ -78,13 +78,13 @@ Max laptop.
 
 | Check | Command | Expected result | Time |
 |---|---|---|---|
-| Tests of the three crates | `cargo test --locked -p cybermesh-entropy -p cybermesh-transport -p cybermesh-trust --all-features` | all pass: at the time of writing 90 in `cybermesh-entropy` (one more, `claim_holder`, is ignored: it is the child process that `a_claim_held_by_a_process_that_dies_is_released` starts), 117 in `cybermesh-transport`, 40 in `cybermesh-trust` | in a whole-workspace run measured when this package was prepared, 62 s and 110 s for the first two test binaries |
+| Tests of the three crates | `cargo test --locked -p cybermesh-entropy -p cybermesh-transport -p cybermesh-trust --all-features` | all pass: at the time of writing 92 in `cybermesh-entropy` (one more, `claim_holder`, is ignored: it is the child process that `a_claim_held_by_a_process_that_dies_is_released` starts), 125 in `cybermesh-transport`, 40 in `cybermesh-trust` | in a whole-workspace run measured when this package was prepared, 62 s and 110 s for the first two test binaries |
 | Adversarial runs | `CM_ADVERSARY_RUNS=400 cargo test --locked -p cybermesh-transport --release --lib adversary_tests` (`CM_ADVERSARY_ACTIONS` sets the actions per run, 160 by default) | every test in `adversary_tests` passes, with the figures of `evidence-pad-consumption.md`, section 5: no reuse in the supported modes; the two controls, `the_oracle_sees_the_reuse_on_unwitnessed_pools` and `the_oracle_sees_the_reuse_when_the_witness_is_restored_with_its_pool`, must find reuse | 2,076 s; the default run, 12 seeds per mode, is part of the tests above |
 | TLA+ model (all of it is about pool use and resynchronisation) | `TLA2TOOLS=/path/to/tla2tools.jar formal/tla/run.sh` for all 49 configurations, `--fast` for the 45 that CI runs on pull requests, or the names of configurations | each gives the result `run.sh` expects; `startup_both_witness_rollback_auth` must be violated (the limit R9); `formal-model.md` and `evidence-pad-consumption.md`, section 4, give what each shows | `review.md`, section 3 |
 | Kani harnesses | `cargo kani -p cybermesh-transport` | 16 harnesses verified; those that bear on this part are `check_offsets_*` and `burn_*` | `review.md`, section 3 |
 
 Mutations recorded in the ledger, which a reviewer can repeat by hand: removing the unsync from
-`HandshakeError::new` fails 5 of the 8 tests of `session/refusal_tests.rs`, and the random runs at 60
+`HandshakeError::new` fails 12 of the 16 tests of `session/refusal_tests.rs`, and the random runs at 60
 seeds in both modes (`evidence-pad-consumption.md`, section 8).
 
 What a pass means: the tests hold in the cases they run, with two parties, one lane and bounded pools
@@ -100,11 +100,14 @@ those are authoritative.
 * **A rollback that reaches the witness** brings back used material, and the reuse is real (the control
   of section 5 of the ledger and `startup_both_witness_rollback_auth`). Closing #1 needs a witness such a
   rollback cannot reach, such as a hardware counter or a remote log; none exists here.
-* **Where the witness lives is not checked**, except that it is not inside the pool's directory. A
-  witness on the same volume or disk image is accepted. A custom `Witness` implementation is trusted to
-  keep its records elsewhere; the trait's default `lies_within` says `false`.
-* **`Pool` still opens unwitnessed pools** for callers other than the transport. No code in the
-  repository does so outside tests.
+* **Where the witness lives is checked by path and by file system only.** A witness inside the pool's
+  directory or on its file system (its device) is refused; one on another device that is rolled back
+  with the pool's is accepted: another partition or volume of the same disk or container, another btrfs
+  subvolume, another ZFS dataset under a recursive snapshot, another disk of the same image or virtual
+  machine. A custom `Witness` implementation answers both
+  checks itself, and the pool trusts the answers.
+* **A plain `Pool` handle is not stopped by an endpoint's claim.** Unwitnessed pools exist only in tests
+  and with the `unprotected-pools` feature; nothing else in the repository opens a pool.
 * **Durability** rests on the platform's sync; no test cuts power. A crash between the two reservations
   of one record is argued from the forward-only burn, not tested.
 * **Bounds.** The random runs use two parties, one lane, pools of 64 KiB and 16 KiB and 160 actions; the
@@ -112,8 +115,6 @@ those are authoritative.
   (`formal-model.md` gives each), and is not derived from the code. In the `WitnessFaults` configurations the branch in which an old floor is still at or
   above every cursor is not reached.
 * **The Tamarin model has no witness**; its restore configuration is unwitnessed.
-* **Not tested on an endpoint handed back by a failed handshake step:** `Downgrade`, `OutOfStep`, the
-  catch-up bounds and exhaustion. The code path is the same `step` wrapper.
 * **Open parts of #2** (`known-issues.md`, section 2): resynchronisation is manual and needs a quiescent
   pair; one lane carries one session at a time, with no multiplexing within a set of pools; nothing agrees
   on what was lost, so a crash that loses records is healed by burning; a peer that lies about its cursors

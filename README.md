@@ -172,7 +172,7 @@ and tested with `cargo test --workspace`; none has been released, tagged or publ
 | Crate | What it is | Main limit |
 |---|---|---|
 | `cybermesh-sharing` | Shamir sharing over GF(2^8), Reed-Solomon robust decoding, proactive refresh | Past its error bound the decoder can return a wrong secret silently; a dishonest dealer is not detected |
-| `cybermesh-entropy` | Pool of pre-shared secret material, spent once and erased; optional file-backed restore witness | A restored backup resurrects spent material unless a witness outside the restored files covers the pool; provenance is the operator's claim |
+| `cybermesh-entropy` | Pool of pre-shared secret material, spent once and erased; a file-backed restore witness on another file system, required outside tests | A restored backup resurrects spent material unless the witness is outside what was restored; a rollback of the whole disk or virtual machine takes the witness too; provenance is the operator's claim |
 | `cybermesh-trust` | One-time MACs, authenticated shares, trust policy and approvals | Pairwise symmetric tags: not publicly verifiable |
 | `cybermesh-transport` | Information-theoretic sessions, handshake and resynchronisation | One secret byte per plaintext byte; handshake unproved; **not a TLS replacement** |
 | `cybermesh-routing` | Min-cost routing over domain-disjoint paths, secret-flow limits | Independence is only what the domain labels say |
