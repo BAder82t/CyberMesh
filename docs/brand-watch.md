@@ -49,6 +49,8 @@ In the CT evaluation the three 2027h1 logs were growing at about 800 entries a s
 
 On 2026-12-10 the six default logs were growing at about 695 entries a second (measured over 4 minutes). About 630 of these entries went to the 2027h1 logs and about 62 went to the 2027h2 logs. A certificate will go to the one shard of a log that covers its date of expiry. So, the 2027h2 shards will not double the cost. New entries will move from the 2027h1 shards to the 2027h2 shards during 2027. This would work better for a small server rather than a laptop on a home connection. The fewer logs are followed the less it will cost and cover. `--log` picks logs from the list.
 
+On 2026-12-12 the 2028h1 shards of Willow and Sycamore had about 4,200 entries each. They did not grow over 4 minutes. So they add nothing to the cost yet. Entries will move to them during 2027.
+
 ## Network mode
 
 With `--records`, brand-watch will read the signed verification records of the CyberMesh network. It will not need to scan each tile. This is step 2 in the design for verified brand alerts ([design-verified-brand-alerts.md](design-verified-brand-alerts.md)). This will run on the node of the organisation's own verifier. This node already gets the records of other verifiers as well.
@@ -92,7 +94,7 @@ Network mode needs verifiers that list the brand in `confirm_brands` ([ct-monito
 ## Limits
 
 - **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three 2027h1 logs before they were confirmed. A certificate that is only found in other logs is missed. Other logs can be added through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/), which also lists 17 classic RFC 6962 logs).
-- **The default list expires.** The default logs are the 2027h1 and 2027h2 shards of Willow, Sycamore and ParcelYard. Each shard will only take certificates that expire in its half of the year. The last shards will take certificates that expire before 2027-12-15 for Willow, 2027-12-16 for Sycamore and 2028-01-01 for ParcelYard. A new 90-day certificate from around September 2027 will expire after these dates. It will go to a 2028 shard. It will be missed until a new log list is given.
+- **The default list expires.** The default logs are the 2027h1 and 2027h2 shards of Willow, Sycamore, and ParcelYard and the 2028h1 shards of Willow and Sycamore. Each shard will only take certificates that expire in its half of the year. The log list from Google has no 2028h1 shard of ParcelYard yet (log list v100.1). Until it is added, certificates that expire on or after 2028-01-01 will only be found in Willow and Sycamore. For a new 90-day certificate this would be from around October 2027. The last shards of Willow and Sycamore will take certificates that expire before 2028-06-15 and 2028-06-14. A new 90-day certificate from around March 2028 will expire after these dates and go to a 2028h2 shard. This will be missed until a new log list is given.
 - **Names only.** Matching works on names only. Lookalikes using other words would be missed as well as names hidden behind a wildcard certificate.
 - **Common words.** Short tokens or ordinary words will give many alerts. This is because all names that have this word as a part will match. A warning is printed for tokens shorter than 5 characters.
 - **One party.** No second organisation is checking these alerts. Network mode adds that check.
