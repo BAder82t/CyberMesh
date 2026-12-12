@@ -40,5 +40,19 @@
     "monitoring_url": "https://storage.googleapis.com/parcelyard2027h2.prod.certificate.transparency.goog/",
     "origin": "parcelyard2027h2.prod.certificate.transparency.goog",
     "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+CTFsoroxXi53eLT+x2T4gsMKOcqzYEhqSLjyF6uVfdgF8yBeyA2cDWsu6nmhKGhqyoohwLh3PPgXdltfPP3BA=="
+  },
+  {
+    "log_id": "letsencrypt-willow-2028h1",
+    "description": "Let's Encrypt Willow 2028h1 (static CT API). Listed in Google's CT log list v3 on 2026-12-12 (log list v100.1, state qualified since 2026-10-14); key and origin from that list. Takes certificates that expire from 2027-12-15 until before 2028-06-15.",
+    "monitoring_url": "https://mon.willow.ct.letsencrypt.org/2028h1/",
+    "origin": "log.willow.ct.letsencrypt.org/2028h1",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENShXFppi9EOLfbZl/UeDbhMd20q28ZwfzBvZ5dxg05YwU2IlVRdUkzSDXHDw2n8S3AGjbEm7DeCwLdyrIWG09w=="
+  },
+  {
+    "log_id": "letsencrypt-sycamore-2028h1",
+    "description": "Let's Encrypt Sycamore 2028h1 (static CT API). Listed in Google's CT log list v3 on 2026-12-12 (log list v100.1, state qualified since 2026-10-14); key and origin from that list. Takes certificates that expire from 2027-12-16 until before 2028-06-14.",
+    "monitoring_url": "https://mon.sycamore.ct.letsencrypt.org/2028h1/",
+    "origin": "log.sycamore.ct.letsencrypt.org/2028h1",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaQnfbBFBTK5HQP/VclILJBM+XaMfpGxuel793+IkpNv2DmHR55rR1t61qHp7DOvQq5gciEnkbTsWYPW9nii66g=="
   }
 ]
