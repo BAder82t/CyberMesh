@@ -229,6 +229,13 @@ reviews (two security passes and one correctness review) were performed and thei
 [docs/security-review.md](docs/security-review.md). Further internal reviews of the CT monitoring code and of independent verifiers (v0.2.0) are
 summarised there too. No external audit has been performed.
 
+## Related VaultBytes projects
+
+- [regaudit-fhe](https://github.com/BAder82t/regaudit-fhe): signed, checkable evidence for AI audits.
+- [kem-cct-matrix](https://github.com/BAder82t/kem-cct-matrix): how clang's x86 cmov-converter turns constant-time HQC-128 code into secret-dependent branches.
+
+All projects are listed in the [VaultBytes open-source index](https://github.com/BAder82t/vaultbytes-oss).
+
 ## Licence
 
 Copyright © 2026 VaultBytes Innovations Ltd.
