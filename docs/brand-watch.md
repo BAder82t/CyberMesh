@@ -47,9 +47,9 @@ A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the e
 cybermesh brand-digest --alerts brand-watch/alerts.jsonl --domain example.com
 ```
 
-It lists the 10 groups most likely to be phishing in the last 24 hours (`--top`, `--hours`), each with the reasons for its place. Certificates for the same domain, or for domain names that differ only in digits or random parts, are one group. The organisation's own certificates are counted apart, as are names under `.ph`, where unregistered names resolve too. `--json` gives every name of each listed group. It only reads the alerts file, which keeps every alert.
+It lists the 10 groups most likely to be phishing in the last 24 hours (`--top`, `--hours`), each with the reasons for its place. Certificates for the same domain are one group. So are domain names that differ only in digits or random parts, and names with the same brand, lure words and suffix (`example-login-red.top` and `example-login-blue.top`). The digest always says how many groups are not shown, and how many of them have a priority equal to or higher than the last one shown. The organisation's own certificates are counted apart, as are names under `.ph`, where unregistered names resolve too. `--json` gives every name of each listed group. It only reads the alerts file, which keeps every alert.
 
-In a test on a live log, 8.3 % of confirmed phishing hosts reached the top 10 of a day, against 0.6 % when ordered by risk score. For a famous brand the top 10 misses most of it ([design-alert-ranking.md](design-alert-ranking.md) section 5).
+With an earlier way of grouping, in a test on a live log, 8.3 % of confirmed phishing hosts reached the top 10 of a day, against 0.6 % when ordered by risk score. For a famous brand the top 10 misses most of it. The present grouping has not been scored on new data yet ([design-alert-ranking.md](design-alert-ranking.md) sections 5 and 6).
 
 ## Verification
 

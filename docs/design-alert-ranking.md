@@ -1,7 +1,8 @@
 # Design: ranking and grouping brand-watch alerts
 
 Status: implemented as `cybermesh brand-digest`. The test rules in section 4 were written before any
-ranking was scored; section 5 has the results.
+ranking was scored; section 5 has the results. The grouping changed after that test (section 6), and the
+new grouping has no test score yet.
 
 ## 1. The problem
 
@@ -17,13 +18,13 @@ For Amazon, 13 of 17 alerts came from two domains with machine-made subdomains.
 ## 2. What changes
 
 1. **Groups.** Alerts that belong together become one item with a count and examples: the same
-   registrable domain, or the same name pattern (brand, the words next to it, and the suffix, with
-   filler and random parts removed).
+   registrable domain, the same name pattern (brand, the words next to it, and the suffix, with
+   filler and random parts removed), or the same brand, lure words and suffix (section 6).
 2. **A priority for each group**, from its names only, with the reasons shown. It goes up when the brand
    stands as a word in the registrable name, and with lure words and abused suffixes. It goes down when
    the brand is only part of a longer word, or sits in a machine-made subdomain.
-3. **A daily digest** of the top groups (10 by default) for each brand, with the number of groups and
-   alerts not shown. The organisation's own certificates are a separate list, not ranked with lookalikes.
+3. **A daily digest** of the top groups (10 by default) for each brand, with the number of groups not
+   shown and how many of them have a priority equal to or higher than the last one shown. The organisation's own certificates are a separate list, not ranked with lookalikes.
 
 `alerts.jsonl` keeps every alert, unchanged. Ranking decides what is shown first and deletes nothing.
 The engine, its scores and `ENGINE_VERSION` do not change.
@@ -57,7 +58,7 @@ the measure pessimistic. Scaling an hour to a day overstates the number of group
 Confirmed hosts are not known to have had a certificate in this log. One log and one hour do not show how
 the volume changes over a week.
 
-## 5. Results (2026-12-26)
+## 5. Results (2026-12-26), with the first grouping
 
 The test half held 1,569 lookalike alerts over 0.40 hours of log time. It was scored once, with the rules
 frozen after tuning on the other half (0.49 hours).
@@ -93,3 +94,41 @@ Alerts and groups a day are the half's counts scaled to 24 hours; a scaled count
 * For HSBC, Royal Mail, Monzo and Evri the digest is short enough to read in full, but there is only one
   confirmed host among them. The benefit for a brand of that size is not shown by this test.
 * The scale factor makes the measure coarse. One ordinary group ahead of a host counts as about 60 a day.
+
+## 6. Change after the test: one campaign no longer fills the list
+
+**The fault.** Names that differed in an ordinary word stayed apart. Twelve domains such as
+`paypal-login-red.top` and `paypal-login-blue.top` were twelve groups of equal priority, filled the top 10
+and hid `paypal-secure.top`. The digest did not say that groups of equal priority were left out.
+
+**The change.**
+
+* Groups are joined when their highest-priority names have the same brand, the same lure words and the
+  same public suffix. The case above is now two groups, and is a unit test.
+* These stay apart even then: the brand in the registrable domain, inside a longer word of it, or in the
+  subdomain; a near-miss spelling; a spelling in other letters.
+* The digest always prints how many groups are not shown, and how many of those have a priority equal to
+  or higher than the last one shown. Each group shows its number of domains, and its example names are on
+  different domains.
+
+The priorities did not change.
+
+**What it does not solve.** A campaign that changes its lure words or its suffix still makes several groups,
+and so do names with no lure word (`paypal-red.top`, `paypal-blue.top`). The count of groups left out shows
+when this happens. A joined group can hold sites of different owners: the text output names three of them,
+and `--json` names all.
+
+**No test score yet.** The results in section 5 belong to the first grouping. The test half was not scored
+again. On the tuning half the shares are the same as before (7.6 % and 19.2 %).
+
+**Rules for the next score, written before any scoring:**
+
+* **Ordinary alerts:** a new collection from the same log, starting on 2026-12-26 after the range used in
+  section 5. It is not used for tuning.
+* **Confirmed phishing:** only hosts that first appear in the OpenPhish feed from 2026-12-27 on. The hosts
+  of section 5 are not used again.
+* **When:** once, when at least 100 such hosts are flagged for the ten brands, or on 2027-02-28 with as many
+  as there are. The rules of the digest are frozen before that.
+* **Measure:** as in section 4, but each host is put in the digest together with the ordinary alerts, so that
+  it can be joined to their groups. Two shares are reported: hosts whose group is listed, and hosts whose
+  name is printed. A host inside a listed group but not among its example names counts only for the first.

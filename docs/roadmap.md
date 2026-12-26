@@ -76,7 +76,7 @@ It is compatible with v0.3.x. Evidence without `api` and its pins are unchanged.
 It is compatible with v0.3.x. No evidence format change.
 
 
-## v0.3.7 (this release): help for the organisations that join
+## v0.3.7: help for the organisations that join
 - **`cybermesh doctor`** checks a node's configuration before it joins the network: keys, signed manifest and its expiry, enrolment, evidence, state directory, ports and bootstrap peers. Read-only ([operator-guide.md](operator-guide.md) §2 step 6 and §3).
 - **A reminder in the node's log before its trust manifest expires**, from 7 days before. Until now a node simply stopped accepting work at expiry.
 - **macOS `launchd` daemons** for the worker and the verifier (`deploy/launchd/`).
@@ -84,6 +84,15 @@ It is compatible with v0.3.x. No evidence format change.
 - **OpenTimestamps compatibility** is checked against the reference client, in both directions, for pending proofs.
 
 It is compatible with v0.3.x: the wire protocol and the evidence format are unchanged.
+
+## v0.4.0 (this release): certificate alerts for one organisation
+- **`cybermesh brand-watch`** follows public CT logs and reports certificates for an organisation's own domains and lookalikes of them. It needs no keys, evidence bundle or network ([brand-watch.md](brand-watch.md)). With `--records` it reads the network's verified records instead.
+- **`cybermesh brand-digest`** groups those alerts and lists the likeliest phishing first. For a famous brand the daily top 10 still misses most of it ([design-alert-ranking.md](design-alert-ranking.md) section 5).
+- **Verifiers** can confirm chosen brands (`confirm_brands`) and warn when a log is no longer tasked (`[ct_expect]`).
+- **`cybermesh ct report`** lists the tiles that no verified record covers.
+- **CT logs.** The 2027h2 and 2028h1 shards are in the static log list.
+
+It is compatible with v0.3.x: the wire protocol and the evidence format are unchanged. The experimental Trust Fabric crates are in the repository but not in the `cybermesh` program, and their Critical known issues are open.
 
 ## Evaluation milestone: CT detection results (from 2026-11-28)
 The week-long live run's CT window ends on 2026-11-25, and its feed snapshots on 2026-11-28. Then the test window (days 3–7) is scored for both engines, as shipped and with the frozen revision 1, following the method fixed in advance. The results are published in [ct-evaluation.md](ct-evaluation.md) §8.1, failures included.
@@ -134,7 +143,7 @@ After the CT evaluation, a two-week feasibility spike will test the central ques
 
   None of this changes the structure of the CyberMesh repository.
 
-## v0.4 and later
+## Later
 - **Detection.** Add a learned lexical model shipped as pinned evidence, deterministic integer inference, and trained only on licensed data.
 - **Releases.** Add delta releases and hashed-indicator releases (k-anonymity buckets) for very large lists.
 - **Appeals.** Add a public appeal-tracking site and governance tooling, and a stated service level for appeals.

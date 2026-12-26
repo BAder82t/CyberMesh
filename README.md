@@ -6,7 +6,7 @@
 
 CyberMesh is an open network where organisations check each other's security analysis. Each organisation provides a small amount of spare computing capacity. The network analyses public signals of security and another organisation would recompute each result before it is published. The output is signed protection that a browser can verify offline and is not controlled by one provider.
 
-> **Status: research MVP (v0.3.7).** Version 0.3.7 is a research MVP and is not ready for production. The design works end to end in terms of verification and distribution in tests, including against workers that submit forged results. The detection is weak and the [evaluation](docs/evaluation.md) gives the numbers. So far, every node has been run by one party.
+> **Status: research MVP (v0.4.0).** Version 0.4.0 is a research MVP and is not ready for production. The design works end to end in terms of verification and distribution in tests, including against workers that submit forged results. The detection is weak and the [evaluation](docs/evaluation.md) gives the numbers. So far, every node has been run by one party.
 
 ## Try it
 
@@ -42,6 +42,8 @@ The brand-watch command follows public CT logs and prints all new certificates f
 ```bash
 cargo run --release -p cybermesh-cli -- brand-watch --domain example.com
 ```
+
+`cybermesh brand-digest --domain example.com` then groups the alerts and lists the likeliest phishing first.
 
 What it reports, what it costs (about 45 GB of downloads a day for the default logs) and what it misses: [docs/brand-watch.md](docs/brand-watch.md).
 
