@@ -2,13 +2,15 @@
 //!
 //! It only reads `alerts.jsonl`: every alert stays there, and nothing here changes what is
 //! detected or how the engine scores a name. Names that belong together become one group (the
-//! same registrable domain, or the same domain name once digits, random parts and filler are
-//! taken out). A group's priority comes from its names alone, and each reason is shown.
+//! same registrable domain, the same domain name once digits, random parts and filler are taken
+//! out, or the same brand, lure words and suffix with other words changing). A group's priority
+//! comes from its names alone, and each reason is shown.
 //!
 //! Names under a suffix whose registry answers for unregistered names ([`WILDCARD_SUFFIXES`])
 //! are counted apart: anyone can get a certificate for a name nobody registered there.
 
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead as _, BufReader};
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use cybermesh_analysis::Engine;
-use cybermesh_analysis::features::{edit_distance, host_parts};
+use cybermesh_analysis::features::{HostParts, edit_distance, host_parts};
 use cybermesh_protocol::FindingCode;
 use serde::Serialize;
 
@@ -113,8 +115,12 @@ pub struct BrandDigestArgs {
 /// Why a name has its priority: points and a short reason.
 pub type Reason = (i32, &'static str);
 
-/// A name with the reasons for its priority.
-type Ranked = (Name, Vec<Reason>);
+/// A name with the reasons for its priority and its campaign ([`campaign`]).
+struct Ranked {
+    name: Name,
+    why: Vec<Reason>,
+    campaign: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Name {
@@ -129,6 +135,8 @@ pub struct Group {
     pub priority: i32,
     pub reasons: Vec<Reason>,
     pub certificates: usize,
+    /// Registrable domains in the group.
+    pub domains: usize,
     pub first_logged_ms: u64,
     pub last_logged_ms: u64,
     /// Highest priority first.
@@ -140,6 +148,8 @@ pub struct Digest {
     pub alerts: usize,
     pub groups_total: usize,
     pub groups: Vec<Group>,
+    /// Groups not listed whose priority equals or exceeds that of the last one listed.
+    pub left_out_as_high: usize,
     /// Names under a suffix that resolves unregistered names.
     pub wildcard_suffix: Option<Group>,
     pub own_certificates: usize,
@@ -243,6 +253,62 @@ fn fit(label: &str, tokens: &[String]) -> Fit {
     best
 }
 
+/// The lure words of a name, outside the brand's own token and the public suffix.
+fn lure_words(p: &HostParts<'_>, tokens: &[String]) -> Vec<&'static str> {
+    let mut rest = p.host[..p.host.len() - p.suffix.len()].to_owned();
+    for t in tokens {
+        rest = rest.replace(t.as_str(), "-");
+    }
+    LURES.iter().copied().filter(|l| rest.contains(l)).collect()
+}
+
+/// What names of one campaign share when their other words change: the brand and how it
+/// appears, the lure words and the suffix. `paypal-login-red.top` and `paypal-login-blue.top`
+/// give the same. None without a lure word: a brand and a suffix alone do not tie names together.
+fn campaign(
+    p: &HostParts<'_>,
+    codes: &[FindingCode],
+    tokens: &[String],
+    ordinary: bool,
+) -> Option<String> {
+    let lures = lure_words(p, tokens);
+    if lures.is_empty() {
+        return None;
+    }
+    // The longest token, so that `appleid` is not taken for `apple`.
+    let token_in = |labels: &[&str]| {
+        tokens
+            .iter()
+            .filter_map(|t| {
+                let f = labels
+                    .iter()
+                    .map(|l| fit(l, std::slice::from_ref(t)))
+                    .max()?;
+                (f != Fit::None).then_some((t.len(), t, f))
+            })
+            .max()
+    };
+    let inside = |f| {
+        if f == Fit::Inside {
+            " inside a word"
+        } else {
+            ""
+        }
+    };
+    let brand = if let Some((_, t, f)) = token_in(&[p.registrable_label]) {
+        format!("{t}{}", inside(f))
+    } else if let Some((_, t, f)) = token_in(&p.subdomain_labels) {
+        format!("{t} in the subdomain{}", inside(f))
+    } else if codes.contains(&FindingCode::IdnHomograph) {
+        "other letters".to_owned()
+    } else if ordinary {
+        "ordinary word".to_owned()
+    } else {
+        "near miss".to_owned()
+    };
+    Some(format!("{brand} + {} .{}", lures.join(" "), p.suffix))
+}
+
 /// The priority of one name, with the reasons.
 pub fn priority(name: &str, codes: &[FindingCode], tokens: &[String]) -> (i32, Vec<Reason>) {
     let mut r: Vec<Reason> = Vec::new();
@@ -279,12 +345,7 @@ pub fn priority(name: &str, codes: &[FindingCode], tokens: &[String]) -> (i32, V
             Fit::None => {}
         },
     }
-    // Lure words count outside the brand's own token.
-    let mut rest = p.host[..p.host.len() - p.suffix.len()].to_owned();
-    for t in tokens {
-        rest = rest.replace(t.as_str(), "-");
-    }
-    let lures = LURES.iter().filter(|l| rest.contains(*l)).count();
+    let lures = lure_words(&p, tokens).len();
     if lures > 0 {
         r.push((i32::try_from(lures.min(3)).unwrap_or(3) * 12, "lure words"));
     }
@@ -337,43 +398,87 @@ fn near_misses(name: &str, tokens: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
+/// A group while it is built.
+#[derive(Default)]
 struct Building {
-    group: Group,
+    priority: Option<i32>,
+    reasons: Vec<Reason>,
+    /// The campaign of the name that sets the priority.
+    campaign: Option<String>,
+    /// Alert number and time logged: one certificate can carry names of several groups.
+    certificates: BTreeMap<usize, u64>,
     names: BTreeMap<String, Name>,
 }
 
-/// Adds one alert's best name to its group.
-fn add(groups: &mut BTreeMap<String, Building>, key: String, a: &Alert, names: Vec<Ranked>) {
-    let b = groups.entry(key.clone()).or_insert_with(|| Building {
-        group: Group {
-            key,
-            priority: i32::MIN,
-            reasons: Vec::new(),
-            certificates: 0,
-            first_logged_ms: a.logged_ms,
-            last_logged_ms: a.logged_ms,
-            names: Vec::new(),
-        },
-        names: BTreeMap::new(),
-    });
-    b.group.certificates += 1;
-    b.group.first_logged_ms = b.group.first_logged_ms.min(a.logged_ms);
-    b.group.last_logged_ms = b.group.last_logged_ms.max(a.logged_ms);
-    for (n, why) in names {
-        if n.priority > b.group.priority {
-            b.group.priority = n.priority;
-            b.group.reasons = why;
+impl Building {
+    /// Adds the names that alert number `i` has for this group.
+    fn add(&mut self, i: usize, logged_ms: u64, names: Vec<Ranked>) {
+        self.certificates.insert(i, logged_ms);
+        for r in names {
+            if self.priority.is_none_or(|p| r.name.priority > p) {
+                self.priority = Some(r.name.priority);
+                self.reasons = r.why;
+                self.campaign = r.campaign;
+            }
+            self.names.insert(r.name.name.clone(), r.name);
         }
-        b.names.insert(n.name.clone(), n);
+    }
+
+    fn absorb(&mut self, other: Self) {
+        if other.priority > self.priority {
+            self.priority = other.priority;
+            self.reasons = other.reasons;
+        }
+        self.certificates.extend(other.certificates);
+        self.names.extend(other.names);
+    }
+
+    fn finish(self, key: String) -> Group {
+        let mut names: Vec<Name> = self.names.into_values().collect();
+        names.sort_by(|x, y| (Reverse(x.priority), &x.name).cmp(&(Reverse(y.priority), &y.name)));
+        Group {
+            key,
+            priority: self.priority.unwrap_or_default(),
+            reasons: self.reasons,
+            certificates: self.certificates.len(),
+            domains: names
+                .iter()
+                .map(|n| registrable(&n.name))
+                .collect::<BTreeSet<_>>()
+                .len(),
+            first_logged_ms: self.certificates.values().copied().min().unwrap_or(0),
+            last_logged_ms: self.certificates.values().copied().max().unwrap_or(0),
+            names,
+        }
     }
 }
 
-fn finish(b: Building) -> Group {
-    let mut g = b.group;
-    g.names = b.names.into_values().collect();
-    g.names
-        .sort_by(|x, y| (Reverse(x.priority), &x.name).cmp(&(Reverse(y.priority), &y.name)));
-    g
+fn registrable(name: &str) -> &str {
+    host_parts(name).map_or(name, |p| p.registrable)
+}
+
+/// Joins groups of one campaign. A group keeps its own key unless it is joined with another.
+fn join_campaigns(groups: BTreeMap<String, Building>) -> Vec<Group> {
+    let mut out = Vec::new();
+    let mut campaigns: BTreeMap<String, (String, Building)> = BTreeMap::new();
+    for (key, b) in groups {
+        let Some(c) = b.campaign.clone() else {
+            out.push(b.finish(key));
+            continue;
+        };
+        match campaigns.entry(c.clone()) {
+            Entry::Vacant(e) => {
+                e.insert((key, b));
+            }
+            Entry::Occupied(mut e) => {
+                let (k, first) = e.get_mut();
+                *k = c;
+                first.absorb(b);
+            }
+        }
+    }
+    out.extend(campaigns.into_values().map(|(k, b)| b.finish(k)));
+    out
 }
 
 /// Groups and ranks `alerts` for one organisation. `top` 0 keeps every group.
@@ -383,12 +488,13 @@ pub fn digest<'a>(
     alerts: impl Iterator<Item = &'a Alert>,
     top: usize,
 ) -> Digest {
-    let mut groups = BTreeMap::new();
-    let mut wild = BTreeMap::new();
+    let mut groups: BTreeMap<String, Building> = BTreeMap::new();
+    let mut wild = Building::default();
     let mut d = Digest {
         alerts: 0,
         groups_total: 0,
         groups: Vec::new(),
+        left_out_as_high: 0,
         wildcard_suffix: None,
         own_certificates: 0,
         own_names: BTreeSet::new(),
@@ -416,34 +522,33 @@ pub fn digest<'a>(
                     .is_some_and(|d| d.len() >= COMMON_WORD_DOMAINS)
             })
     };
-    for a in alerts {
+    for (i, a) in alerts.into_iter().enumerate() {
         // Names on this certificate for this brand, by group: a certificate can carry several.
-        let mut by_key: BTreeMap<(bool, String), Vec<Ranked>> = BTreeMap::new();
+        let mut by_key: BTreeMap<Option<String>, Vec<Ranked>> = BTreeMap::new();
         for n in &a.lookalike_names {
             let Some((bp, codes)) = lookalike(engine, watched, n) else {
                 continue;
             };
             let Some(p) = host_parts(n) else { continue };
             let (mut priority, mut why) = priority(n, &codes, &watched.brand.tokens);
-            if why.iter().any(|r| r.1 == NEAR_MISS) && common(n) {
+            let ordinary = why.iter().any(|r| r.1 == NEAR_MISS) && common(n);
+            if ordinary {
                 let r = (-40, "an ordinary word on several domains");
                 priority += r.0;
                 why.push(r);
             }
-            let w = is_wildcard(p.suffix);
-            let key = if w {
-                "names under .ph".to_owned()
-            } else {
-                format!("{}.{}", template(p.registrable_label), p.suffix)
-            };
-            by_key.entry((w, key)).or_default().push((
-                Name {
+            // No key: counted apart, not ranked.
+            let key = (!is_wildcard(p.suffix))
+                .then(|| format!("{}.{}", template(p.registrable_label), p.suffix));
+            by_key.entry(key).or_default().push(Ranked {
+                campaign: campaign(&p, &codes, &watched.brand.tokens, ordinary),
+                name: Name {
                     name: n.clone(),
                     priority,
                     risk_score_bp: bp,
                 },
                 why,
-            ));
+            });
         }
         let own: Vec<&String> = a.own_names.iter().filter(|n| watched.is_owned(n)).collect();
         if by_key.is_empty() && own.is_empty() {
@@ -454,12 +559,16 @@ pub fn digest<'a>(
             d.own_certificates += 1;
             d.own_names.extend(own.into_iter().cloned());
         }
-        for ((w, key), names) in by_key {
-            add(if w { &mut wild } else { &mut groups }, key, a, names);
+        for (key, names) in by_key {
+            let b = match key {
+                Some(k) => groups.entry(k).or_default(),
+                None => &mut wild,
+            };
+            b.add(i, a.logged_ms, names);
         }
     }
-    d.groups_total = groups.len();
-    d.groups = groups.into_values().map(finish).collect();
+    d.groups = join_campaigns(groups);
+    d.groups_total = d.groups.len();
     d.groups.sort_by_key(|g| {
         (
             Reverse(g.priority),
@@ -467,10 +576,17 @@ pub fn digest<'a>(
             g.key.clone(),
         )
     });
-    if top > 0 {
+    if top > 0 && d.groups.len() > top {
+        let last = d.groups[top - 1].priority;
+        d.left_out_as_high = d.groups[top..]
+            .iter()
+            .filter(|g| g.priority >= last)
+            .count();
         d.groups.truncate(top);
     }
-    d.wildcard_suffix = wild.into_values().next().map(finish);
+    if !wild.names.is_empty() {
+        d.wildcard_suffix = Some(wild.finish("names under .ph".to_owned()));
+    }
     d
 }
 
@@ -491,24 +607,30 @@ fn load(path: &Path, since_ms: u64) -> Result<Vec<Alert>> {
     Ok(out)
 }
 
+/// The group's first names, each on another domain, and its counts.
 fn group_line(g: &Group) -> String {
+    let mut seen = BTreeSet::new();
     let names: Vec<&str> = g
         .names
         .iter()
-        .take(EXAMPLES)
         .map(|n| n.name.as_str())
+        .filter(|n| seen.insert(registrable(n)))
+        .take(EXAMPLES)
         .collect();
     let more = g.names.len() - names.len();
+    let s = |n: usize| if n == 1 { "" } else { "s" };
     format!(
-        "{}{} ({} certificate{}, last {})",
+        "{}{} ({} domain{}, {} certificate{}, last {})",
         names.join(" "),
         if more > 0 {
-            format!(" +{more} more names")
+            format!(" +{more} more name{}", s(more))
         } else {
             String::new()
         },
+        g.domains,
+        s(g.domains),
         g.certificates,
-        if g.certificates == 1 { "" } else { "s" },
+        s(g.certificates),
         fmt_utc(g.last_logged_ms)
     )
 }
@@ -530,6 +652,11 @@ fn render(d: &Digest) -> String {
             why.join("; ")
         );
     }
+    o += &format!(
+        "\nNot shown: {} groups, {} of them with a priority equal to or higher than the last one shown\n",
+        d.groups_total - d.groups.len(),
+        d.left_out_as_high
+    );
     if let Some(g) = &d.wildcard_suffix {
         o += &format!(
             "\nUnder .ph, where unregistered names resolve too (not ranked): {}\n",
@@ -669,6 +796,76 @@ mod tests {
         );
         assert_eq!(d.groups_total, 3);
         assert!(d.groups.iter().all(|g| g.priority > 0));
+    }
+
+    #[test]
+    fn one_campaign_with_changing_words_does_not_crowd_out_another_site() {
+        let words = [
+            "red", "blue", "green", "black", "white", "pink", "gold", "grey", "brown", "cyan",
+            "lime", "navy",
+        ];
+        let mut alerts = vec![alert(1, &["paypal-secure.top"], &[])];
+        for (t, w) in (2..).zip(words) {
+            alerts.push(alert(t, &[&format!("paypal-login-{w}.top")], &[]));
+        }
+        let w = Watched::new(&["paypal.com".to_owned()], &[]).unwrap();
+        let d = digest(&w.engine(), &w, alerts.iter(), 10);
+        let listed = |n: &str| d.groups.iter().any(|g| g.names.iter().any(|x| x.name == n));
+        assert!(listed("paypal-secure.top"));
+        assert_eq!(d.groups_total, 2);
+        assert_eq!(
+            (d.groups[0].certificates, d.groups[0].names.len()),
+            (12, 12)
+        );
+    }
+
+    #[test]
+    fn a_campaign_joins_only_the_same_brand_lure_words_and_suffix() {
+        let d = run_on(
+            &[
+                alert(1, &["acmecorp-login-red.top"], &[]),
+                alert(2, &["blue-acmecorp-login.top"], &[]),
+                // Each differs in one thing: suffix, lure word, how the brand appears.
+                alert(3, &["acmecorp-login-red.xyz"], &[]),
+                alert(4, &["acmecorp-verify-red.top"], &[]),
+                alert(5, &["acmecorp-login-secure.top"], &[]),
+                alert(6, &["acmecorq-login-red.top"], &[]),
+                alert(7, &["acmecorp.login-red.top"], &[]),
+                // No lure word: nothing but the brand and the suffix in common.
+                alert(8, &["acmecorp-red.top"], &[]),
+                alert(9, &["acmecorp-blue.top"], &[]),
+            ],
+            0,
+        );
+        assert_eq!(d.groups_total, 8);
+        let g = d.groups.iter().find(|g| g.domains == 2).unwrap();
+        assert_eq!(g.key, "acmecorp + login .top");
+        assert_eq!((g.names.len(), g.certificates), (2, 2));
+    }
+
+    #[test]
+    fn a_certificate_with_two_names_of_a_campaign_counts_once() {
+        let names = ["acmecorp-login-red.top", "acmecorp-login-blue.top"];
+        let d = run_on(&[alert(1, &names, &[])], 0);
+        assert_eq!((d.groups_total, d.groups[0].certificates), (1, 1));
+        assert_eq!(d.groups[0].domains, 2);
+    }
+
+    #[test]
+    fn groups_left_out_with_an_equal_priority_are_always_counted() {
+        let alerts = [
+            alert(1, &["acmecorp-login.com"], &[]),
+            alert(2, &["acmecorp-support.com"], &[]),
+            alert(3, &["acmecorp-verify.com"], &[]),
+            alert(4, &["myacmecorpus.com"], &[]),
+        ];
+        let d = run_on(&alerts, 1);
+        assert_eq!((d.groups_total, d.left_out_as_high), (4, 2));
+        assert!(render(&d).contains("Not shown: 3 groups, 2 of them"));
+        let d = run_on(&alerts, 3);
+        assert_eq!(d.left_out_as_high, 0);
+        assert!(render(&d).contains("Not shown: 1 groups, 0 of them"));
+        assert!(render(&run_on(&alerts, 0)).contains("Not shown: 0 groups, 0 of them"));
     }
 
     #[test]
