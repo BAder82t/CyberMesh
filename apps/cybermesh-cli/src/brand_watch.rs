@@ -266,7 +266,7 @@ impl Watched {
         })
     }
 
-    fn is_owned(&self, name: &str) -> bool {
+    pub(crate) fn is_owned(&self, name: &str) -> bool {
         host_parts(name).is_some_and(|p| self.owned.contains(p.registrable))
     }
 }
@@ -333,7 +333,7 @@ pub struct Confirmation {
 }
 
 /// Formats milliseconds since the epoch as `YYYY-MM-DD HH:MM:SSZ` (UTC).
-fn fmt_utc(ms: u64) -> String {
+pub(crate) fn fmt_utc(ms: u64) -> String {
     let secs = ms / 1000;
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
     let rem = secs % 86_400;
@@ -376,7 +376,7 @@ fn brand_signal(engine: &Engine, name: &str) -> Signal {
 /// signal for the name, or for the name with its hyphens removed. A name that becomes a
 /// watched name once its hyphens are removed (`acme-corp.com` for `acmecorp.com`) counts as a
 /// near-miss spelling.
-fn lookalike(engine: &Engine, watched: &Watched, name: &str) -> Signal {
+pub(crate) fn lookalike(engine: &Engine, watched: &Watched, name: &str) -> Signal {
     if let Some(s) = brand_signal(engine, name) {
         return Some(s);
     }

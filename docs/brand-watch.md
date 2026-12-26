@@ -39,6 +39,18 @@ A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the e
 
 `--webhook URL` posts each alert as JSON (`application/json`), with a one-line summary in its `text` field. Only `https` URLs, or plain `http` to a loopback host, are accepted, without a user name or password. Delivery runs on its own thread from a queue of 1,000 alerts, so a slow endpoint does not hold up the scan. Only a 2xx answer counts as delivered. Delivery is best effort: three attempts, then an event. Alerts dropped because the queue is full, or still queued when the process stops, are recorded as events too. Event messages never contain the URL, whose path often holds the webhook's secret. `alerts.jsonl` is the record.
 
+## Daily digest
+
+`brand-digest` groups and ranks what `brand-watch` found, with the same `--domain` and `--brand-token`:
+
+```bash
+cybermesh brand-digest --alerts brand-watch/alerts.jsonl --domain example.com
+```
+
+It lists the 10 groups most likely to be phishing in the last 24 hours (`--top`, `--hours`), each with the reasons for its place. Certificates for the same domain, or for domain names that differ only in digits or random parts, are one group. The organisation's own certificates are counted apart, as are names under `.ph`, where unregistered names resolve too. `--json` gives every name of each listed group. It only reads the alerts file, which keeps every alert.
+
+In a test on a live log, 8.3 % of confirmed phishing hosts reached the top 10 of a day, against 0.6 % when ordered by risk score. For a famous brand the top 10 misses most of it ([design-alert-ranking.md](design-alert-ranking.md) section 5).
+
 ## Verification
 
 All checkpoints need to be signed with the log's pinned key and need to be recent. All later checkpoints need to extend the last accepted one with a consistency proof. All tiles need to be proven against the signed checkpoint before being scanned. This is also the same check the `ct watch` command makes and the code is shared. A tile that fails is not scanned. It is recorded in the events file and tried again at the next poll.
