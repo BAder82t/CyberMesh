@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod anchor_cmd;
+mod brand_digest;
 mod brand_watch;
 mod brand_watch_network;
 mod ct_cmd;
@@ -116,6 +117,9 @@ enum Cmd {
     /// Watch public CT logs for certificates for your own domains and lookalikes of them.
     /// Needs no keys, evidence bundle or network membership.
     BrandWatch(brand_watch::BrandWatchArgs),
+    /// Group and rank the alerts of a brand-watch run: the likeliest phishing first, repeats
+    /// as one item, your own certificates apart. Reads the alerts file and changes nothing.
+    BrandDigest(brand_digest::BrandDigestArgs),
     /// Certificate Transparency monitoring.
     #[command(subcommand)]
     Ct(ct_cmd::CtCmd),
@@ -328,6 +332,7 @@ async fn main() -> Result<()> {
         Cmd::Appeal(c) => release_cmd::appeal(c),
         Cmd::Anchor(c) => anchor_cmd::run(c),
         Cmd::BrandWatch(a) => brand_watch::run(&a),
+        Cmd::BrandDigest(a) => brand_digest::run(&a),
         Cmd::Ct(c) => ct_cmd::run(c),
         Cmd::Serve { dir, addr, public } => serve::serve(&dir, &addr, public),
         Cmd::Demo(c) => demo::run(c),
