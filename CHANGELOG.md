@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- **The checkpoint fuzz target compiles again.** `ct_checkpoint` had not compiled since the `api` field was added to `CtLogInfo` on 2026-11-21, so the weekly fuzz run failed for that target and checkpoint parsing was not being fuzzed. After the fix, two runs of 5 minutes (about 10 million inputs, one seeded with a real checkpoint) found no crash. Every pull request now compiles all fuzz targets.
+
 ## v0.4.0 (2026-12-26, research pre-release)
 
 Compatible with v0.3.x: the wire protocol, the evidence format and the engine (0.4.0) are unchanged. The new settings `[ct_expect]` and `confirm_brands` are optional, but a node older than v0.4.0 does not know them. The Trust Fabric crates are experimental and unaudited, are not part of the `cybermesh` program, and three of their known issues are open and Critical.
