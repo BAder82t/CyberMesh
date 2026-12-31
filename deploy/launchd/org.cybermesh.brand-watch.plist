@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd daemon for `cybermesh brand-watch` (macOS). Install steps: docs/brand-watch.md.
+  Put your own domains in ProgramArguments.
+
+  macOS has no cgroups, so there is no hard CPU or memory cap here (the systemd unit's CPUQuota
+  and MemoryMax). launchd adds low scheduling and disk priority, an unprivileged account, files
+  private to it (Umask 0077), a limit on open files, and a restart after a crash or an error but
+  not after a clean exit. The state directory is the only place the account can write, because it
+  owns nothing else.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.cybermesh.brand-watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/cybermesh</string>
+    <string>brand-watch</string>
+    <string>--out</string>
+    <string>/usr/local/var/lib/cybermesh-brand-watch</string>
+    <string>--domain</string>
+    <string>example.com</string>
+  </array>
+
+  <key>UserName</key>
+  <string>_cybermesh</string>
+  <key>GroupName</key>
+  <string>_cybermesh</string>
+  <key>WorkingDirectory</key>
+  <string>/usr/local/var/lib/cybermesh-brand-watch</string>
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>LowPriorityBackgroundIO</key>
+  <true/>
+
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>1024</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>1024</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/usr/local/var/log/cybermesh/brand-watch.log</string>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/log/cybermesh/brand-watch.log</string>
+</dict>
+</plist>

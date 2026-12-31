@@ -555,7 +555,8 @@ pub fn digest<'a>(
             continue;
         }
         d.alerts += 1;
-        if by_key.is_empty() {
+        // Also when the certificate carries a lookalike: that one is the most worth asking about.
+        if !own.is_empty() {
             d.own_certificates += 1;
             d.own_names.extend(own.into_iter().cloned());
         }
@@ -904,6 +905,15 @@ mod tests {
         let w = d.wildcard_suffix.unwrap();
         assert_eq!((w.certificates, w.names.len()), (2, 2));
         assert!(!is_wildcard("alph"));
+    }
+
+    #[test]
+    fn an_own_name_on_a_lookalike_certificate_is_reported() {
+        let w = acme();
+        let a = [alert(1, &["acmecorp-login.top"], &["vpn.acmecorp.com"])];
+        let d = digest(&w.engine(), &w, a.iter(), 10);
+        assert_eq!((d.alerts, d.groups_total, d.own_certificates), (1, 1, 1));
+        assert!(d.own_names.contains("vpn.acmecorp.com"));
     }
 
     #[test]

@@ -1,0 +1,11 @@
+# Runs cybermesh-brand-status.service every 10 minutes.
+[Unit]
+Description=Check every 10 minutes that CyberMesh brand watch still scans
+Documentation=https://github.com/BAder82t/CyberMesh/blob/main/docs/brand-watch.md
+
+[Timer]
+OnActiveSec=10min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

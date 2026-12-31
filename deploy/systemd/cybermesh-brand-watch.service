@@ -1,0 +1,67 @@
+# Hardened systemd unit for `cybermesh brand-watch` (Linux): certificate alerts for one
+# organisation, without keys or a CyberMesh network. Install steps: docs/brand-watch.md.
+# The options come from /etc/cybermesh/brand-watch.env, one line:
+#   BRAND_WATCH_ARGS=--domain example.com --brand-token examplepay
+# cybermesh-brand-status.timer checks every 10 minutes that the scan still moves.
+[Unit]
+Description=CyberMesh brand watch
+Documentation=https://github.com/BAder82t/CyberMesh/blob/main/docs/brand-watch.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cybermesh
+Group=cybermesh
+EnvironmentFile=/etc/cybermesh/brand-watch.env
+ExecStart=/usr/local/bin/cybermesh brand-watch --out /var/lib/cybermesh-brand-watch $BRAND_WATCH_ARGS
+# A restart continues where the scan stopped, so it is safe to repeat for as long as it takes.
+Restart=on-failure
+RestartSec=30s
+
+# Resource limits (cgroup v2)
+CPUQuota=25%
+CPUWeight=10
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=64
+
+# Filesystem sandbox: alerts, status and scan positions live in the state directory.
+StateDirectory=cybermesh-brand-watch
+StateDirectoryMode=0700
+ReadOnlyPaths=/etc/cybermesh
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+
+# Privileges
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LimitNOFILE=1024
+PrivateUsers=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -659,9 +659,6 @@ pub(crate) fn finalize_ct(
 /// What `settle` needs to finish once a record exists.
 struct SettleCtx {
     missing: Vec<KeyId>,
-    forget_after: u64,
-    task_digest: Digest,
-    attempt: u32,
     batch: Batch,
     now: u64,
 }
@@ -677,6 +674,8 @@ struct Inflight {
     verifier: AnyVerifier,
     deadline: Instant,
     batch: Batch,
+    /// Per worker: its accepted result's digest, and the digest of what it asserted.
+    accepted: BTreeMap<KeyId, (Digest, Digest)>,
 }
 
 fn rendezvous(task_id: &str, item: &[u8]) -> Digest {
@@ -738,8 +737,8 @@ struct Coordinator {
     reputation: ReputationBook,
     replay: ReplayCache,
     report: CoordinatorReport,
-    /// Settled tasks: task id -> (forget after, worker -> accepted result digest). Lets the
-    /// coordinator prove equivocation even when the conflicting result arrives late.
+    /// Settled tasks, including CT tasks still being finalised. Lets the coordinator prove
+    /// equivocation even when the conflicting result arrives late.
     settled: HashMap<String, SettledTask>,
     /// This coordinator's verifier identity (bound into every record it signs).
     verifier_id: VerifierId,
@@ -917,6 +916,7 @@ impl Coordinator {
                 verifier,
                 deadline: Instant::now() + self.s.result_timeout,
                 batch,
+                accepted: BTreeMap::new(),
             },
         );
         Ok(())
@@ -989,6 +989,7 @@ impl Coordinator {
                 // Downloading tiles takes longer than lexical analysis.
                 deadline: Instant::now() + self.s.result_timeout * 4,
                 batch,
+                accepted: BTreeMap::new(),
             },
         );
         Ok(())
@@ -1000,12 +1001,23 @@ impl Coordinator {
         };
         let ctx = SettleCtx {
             missing: inf.verifier.missing(),
-            forget_after: inf.verifier.expires_at().saturating_add(3600),
-            task_digest: inf.verifier.task_digest(),
-            attempt: inf.verifier.attempt(),
             batch: inf.batch,
             now: self.s.clock.now(),
         };
+        // Remembered now, not when the record exists: a CT task is finalised in the background,
+        // and a contradicting result may arrive meanwhile.
+        self.settled.retain(|_, s| s.forget_after > ctx.now);
+        if self.settled.len() < 10_000 {
+            self.settled.insert(
+                task_id.to_owned(),
+                SettledTask {
+                    forget_after: inf.verifier.expires_at().saturating_add(3600),
+                    task_digest: inf.verifier.task_digest(),
+                    attempt: inf.verifier.attempt(),
+                    accepted: inf.accepted,
+                },
+            );
+        }
         match inf.verifier {
             AnyVerifier::Domain(v) => {
                 let record = v.finalize(Some(&self.s.engine), ctx.now);
@@ -1069,14 +1081,7 @@ impl Coordinator {
 
     /// Records, persists and acts on a finished verification (reputation, retries).
     fn apply_record(&mut self, task_id: &str, ctx: SettleCtx, record: VerificationRecord) {
-        let SettleCtx {
-            missing,
-            forget_after,
-            task_digest,
-            attempt,
-            batch,
-            now,
-        } = ctx;
+        let SettleCtx { missing, batch, .. } = ctx;
         if let Some(ct) = &record.ct {
             self.report.ct_tiles_verified += if record.status == TaskStatus::Verified {
                 u64::from(ct.tile_count)
@@ -1130,23 +1135,53 @@ impl Coordinator {
                 self.ct_batch_finished(first, count, record.status == TaskStatus::Verified);
             }
         }
-        self.settled.retain(|_, s| s.forget_after > now);
-        if self.settled.len() < 10_000 {
-            self.settled.insert(
-                task_id.to_owned(),
-                SettledTask {
-                    forget_after,
-                    task_digest,
-                    attempt,
-                    accepted: record
-                        .accepted
-                        .iter()
-                        .map(|a| (a.worker.clone(), (a.result_digest, a.assessments_digest)))
-                        .collect(),
-                },
-            );
-        }
         info!(task = %task_id, status = ?record.status, recomputed = record.recomputed, published = record.publishable().count(), "task settled");
+    }
+
+    /// A result for a task that is not in flight. Returns true if it proves equivocation: a
+    /// signed result asserting something else, from a worker whose result was already accepted
+    /// (the same answer signed again is not). Only a second result for the *same* task payload
+    /// and attempt proves it; a result answering a different payload (e.g. another issuer
+    /// re-using the task id) proves nothing about this worker.
+    fn on_late_result(&mut self, v: &ResultMeta, bytes: &[u8], now: u64) -> bool {
+        let prior = self
+            .settled
+            .get(&v.task_id)
+            .filter(|s| s.task_digest == v.task_digest && s.attempt == v.attempt)
+            .and_then(|s| s.accepted.get(&v.worker))
+            .copied();
+        let _ = self
+            .replay
+            .check_and_insert(v.payload_digest, now.saturating_add(3600), now);
+        let Some((prior, prior_claims)) = prior else {
+            return false;
+        };
+        if prior == v.payload_digest
+            || v.claims.is_none_or(|c| c == prior_claims)
+            || self.reputation.is_quarantined(&v.worker)
+        {
+            return false;
+        }
+        let task_id = &v.task_id;
+        let fault = cybermesh_verifier::FaultRecord {
+            worker: v.worker.clone(),
+            operator: v.operator.clone(),
+            kind: cybermesh_verifier::FaultKind::Equivocation,
+            evidence: vec![prior, v.payload_digest],
+        };
+        warn!(worker = %fault.worker.short(), task = %task_id, "late equivocation proven; worker quarantined");
+        self.reputation
+            .record_fault(&fault, &format!("task {task_id}"));
+        let dir = self.s.state_dir.join("faults");
+        let name = format!("{task_id}-{}", fault.worker.short());
+        let _ = files::write_json(&dir.join(format!("{name}.json")), &fault);
+        let _ = files::write_atomic(&dir.join(format!("{name}.envelope.json")), bytes);
+        self.persist_reputation();
+        self.report.faults += 1;
+        if self.report.late_faults.len() < MAX_LATE_FAULTS {
+            self.report.late_faults.push(fault);
+        }
+        true
     }
 
     async fn on_result(&mut self, net: &NetworkHandle, m: &cybermesh_network::InboundMessage) {
@@ -1168,57 +1203,12 @@ impl Coordinator {
         }
         let task_id = v.task_id.clone();
         let Some(inf) = self.inflight.get_mut(&task_id) else {
-            // Late result for a settled task: a signed result asserting something else, from a
-            // worker whose result was already accepted, is provable equivocation (the same
-            // answer signed again is not). Only a second result for the *same* task payload
-            // and attempt proves it; a result answering a different payload (e.g. another
-            // issuer re-using the task id) proves nothing about this worker.
-            let prior = self
-                .settled
-                .get(&task_id)
-                .filter(|s| s.task_digest == v.task_digest && s.attempt == v.attempt)
-                .and_then(|s| s.accepted.get(&v.worker))
-                .copied();
-            let _ = self
-                .replay
-                .check_and_insert(v.payload_digest, now.saturating_add(3600), now);
-            if let Some((prior, prior_claims)) = prior
-                && prior != v.payload_digest
-                && v.claims.is_some_and(|c| c != prior_claims)
-                && !self.reputation.is_quarantined(&v.worker)
-            {
-                let fault = cybermesh_verifier::FaultRecord {
-                    worker: v.worker.clone(),
-                    operator: v.operator.clone(),
-                    kind: cybermesh_verifier::FaultKind::Equivocation,
-                    evidence: vec![prior, v.payload_digest],
-                };
-                warn!(worker = %fault.worker.short(), task = %task_id, "late equivocation proven; worker quarantined");
-                self.reputation
-                    .record_fault(&fault, &format!("task {task_id}"));
-                let path = self
-                    .s
-                    .state_dir
-                    .join("faults")
-                    .join(format!("{task_id}-{}.json", fault.worker.short()));
-                let _ = files::write_json(&path, &fault);
-                let _ = files::write_atomic(
-                    &self
-                        .s
-                        .state_dir
-                        .join("faults")
-                        .join(format!("{task_id}-{}.envelope.json", fault.worker.short())),
-                    &m.data,
-                );
-                self.persist_reputation();
-                self.report.faults += 1;
-                if self.report.late_faults.len() < MAX_LATE_FAULTS {
-                    self.report.late_faults.push(fault);
-                }
-                net.report(m, Acceptance::Reject).await;
-                return;
-            }
-            net.report(m, Acceptance::Ignore).await;
+            let acc = if self.on_late_result(&v, &m.data, now) {
+                Acceptance::Reject
+            } else {
+                Acceptance::Ignore
+            };
+            net.report(m, acc).await;
             return;
         };
         let forget = inf.verifier.expires_at() + 3600;
@@ -1226,6 +1216,9 @@ impl Coordinator {
         let outcome = inf.verifier.submit(&m.data, &self.s.manifest, now);
         match &outcome {
             SubmitOutcome::Accepted => {
+                if let Some(c) = v.claims {
+                    inf.accepted.insert(v.worker.clone(), (v.payload_digest, c));
+                }
                 self.report.results_accepted += 1;
                 net.report(m, Acceptance::Accept).await;
             }
@@ -1236,6 +1229,8 @@ impl Coordinator {
                 net.report(m, crate::blame(r.misbehaviour)).await;
             }
             SubmitOutcome::Fault(k) => {
+                // The record will carry this fault; a further result must not add a second one.
+                inf.accepted.remove(&v.worker);
                 self.report.results_rejected += 1;
                 warn!(kind = ?k, "result proves a fault");
                 net.report(m, Acceptance::Reject).await;
@@ -2079,5 +2074,166 @@ mod tests {
         let forked_head = fetch_verified_checkpoint(&forked, &info).unwrap();
         assert_eq!(forked_head.size, cp.size);
         assert!(settling_checkpoint(&log, &info, now, Some(&forked_head)).is_err());
+    }
+
+    fn coordinator_on(
+        net: &TestNetwork,
+        state_dir: &Path,
+        now: u64,
+    ) -> (
+        Coordinator,
+        tokio::sync::mpsc::UnboundedReceiver<CtFinalized>,
+    ) {
+        let (ct_finalized, rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = Engine::new(EvidenceBundle::default());
+        let c = Coordinator {
+            topics: Topics::for_network(&net.network_id),
+            limits: Limits::default(),
+            workers: HashMap::new(),
+            pending: VecDeque::new(),
+            inflight: BTreeMap::new(),
+            reputation: ReputationBook::default(),
+            replay: ReplayCache::new(1000),
+            report: CoordinatorReport::default(),
+            settled: HashMap::new(),
+            verifier_id: verifier_identity(&net.manifest, &net.verifier).unwrap(),
+            engine_arc: Arc::new(engine.clone()),
+            ct_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            ct_finalized,
+            ct_finalizing: 0,
+            records_in: crate::records::RecordStore::open(
+                &state_dir.join("received-records"),
+                net.verifier.key_id(),
+                &net.manifest,
+                256 * 1024,
+                now,
+            )
+            .unwrap(),
+            records_out: crate::records::RecordPublisher::new(256 * 1024),
+            follower: None,
+            ct_polling: false,
+            ct_inconsistent_streak: 0,
+            ct_poll_tx: tokio::sync::mpsc::unbounded_channel().0,
+            witness: None,
+            witness_tx: tokio::sync::mpsc::unbounded_channel().0,
+            fault_intake: crate::fault_proofs::ProofIntake::default(),
+            fault_tx: tokio::sync::mpsc::unbounded_channel().0,
+            s: CoordinatorSetup {
+                issuer: SecretKey::from_seed(&net.issuer.seed()),
+                verifier: SecretKey::from_seed(&net.verifier.seed()),
+                manifest: net.manifest.clone(),
+                engine,
+                listen: vec![],
+                bootstrap: vec![],
+                state_dir: state_dir.to_path_buf(),
+                domains: vec![],
+                batch_size: 32,
+                replication: 2,
+                task_ttl_secs: 600,
+                result_timeout: Duration::from_secs(5),
+                max_attempts: 1,
+                liveness_secs: 60,
+                max_inflight: 4,
+                exit_when_done: false,
+                abandon_after: Duration::from_secs(60),
+                start_after_workers: 0,
+                records_wait: Duration::from_secs(1),
+                policy: Policy::default(),
+                clock: Arc::new(cybermesh_protocol::ManualClock::new(now)),
+                gossip_heartbeat: Duration::from_millis(100),
+                manifest_source: None,
+                ct: None,
+                witness: None,
+            },
+        };
+        (c, rx)
+    }
+
+    /// A CT task is finalised in the background. A contradicting result that arrives before
+    /// that ends proves equivocation like one that arrives after it.
+    #[tokio::test]
+    async fn a_contradicting_result_during_ct_finalisation_is_proven() {
+        const NOW: u64 = 1_800_000_000;
+        let net = TestNetwork::new(&[("org-a", 1), ("org-b", 1)], NOW);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, mut finalized) = coordinator_on(&net, dir.path(), NOW + 5);
+        let task = CtScanTask {
+            v: PROTOCOL_VERSION,
+            network_id: net.network_id.clone(),
+            task_id: "0123456789abcdef0123456789abcdef".into(),
+            attempt: 0,
+            issuer: net.issuer.key_id(),
+            issued_at: NOW,
+            expires_at: NOW + 600,
+            nonce: "fedcba9876543210fedcba9876543210".into(),
+            engine: engine_spec(),
+            evidence: c.s.engine.evidence().pins.clone(),
+            log_id: "mock-log".into(),
+            first_tile: 0,
+            tile_count: 1,
+            assignees: vec![net.worker_id(0), net.worker_id(1)],
+            min_operators: 2,
+        };
+        let task_digest = Digest::of(&canonical::to_vec(&task).unwrap());
+        let verifier = CtTaskVerifier::new(
+            task.clone(),
+            task_digest,
+            c.verifier_id.clone(),
+            CtPolicy::default(),
+            Policy::default(),
+            Limits::default(),
+        )
+        .unwrap();
+        let worker = net.worker_id(0);
+        let meta = |payload: &[u8], claims: &[u8], attempt| ResultMeta {
+            payload_digest: Digest::of(payload),
+            claims: Some(Digest::of(claims)),
+            task_id: task.task_id.clone(),
+            attempt,
+            task_digest,
+            worker: worker.clone(),
+            operator: net.workers[0].operator.clone(),
+        };
+        c.inflight.insert(
+            task.task_id.clone(),
+            Inflight {
+                verifier: AnyVerifier::Ct(verifier),
+                deadline: Instant::now(),
+                batch: Batch {
+                    domains: vec![],
+                    ct: Some((0, 1)),
+                    attempt: 0,
+                    queued_at: Instant::now(),
+                    exclude: BTreeSet::new(),
+                    first_issued: None,
+                },
+                accepted: BTreeMap::from([(
+                    worker.clone(),
+                    (Digest::of(b"first"), Digest::of(b"claims")),
+                )]),
+            },
+        );
+        c.settle(&task.task_id);
+        assert_eq!(c.ct_finalizing, 1, "still being finalised");
+
+        // The same answer signed again, or an answer to another attempt, proves nothing.
+        assert!(!c.on_late_result(&meta(b"again", b"claims", 0), b"{}", NOW + 6));
+        assert!(!c.on_late_result(&meta(b"retry", b"other", 1), b"{}", NOW + 6));
+        assert!(!c.reputation.is_quarantined(&worker));
+        // Another answer does, once.
+        assert!(c.on_late_result(&meta(b"second", b"other", 0), b"{}", NOW + 6));
+        assert!(!c.on_late_result(&meta(b"third", b"more", 0), b"{}", NOW + 6));
+        assert!(c.reputation.is_quarantined(&worker));
+        assert_eq!(c.report.late_faults.len(), 1);
+        assert_eq!(
+            c.report.late_faults[0].evidence,
+            vec![Digest::of(b"first"), Digest::of(b"second")]
+        );
+
+        // The record that arrives afterwards does not lift the quarantine.
+        let done = finalized.recv().await.unwrap();
+        c.on_ct_finalized(done);
+        assert_eq!(c.ct_finalizing, 0);
+        assert!(c.reputation.is_quarantined(&worker));
     }
 }

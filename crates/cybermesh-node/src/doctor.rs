@@ -3,8 +3,8 @@
 //! It reads a worker, verifier or coordinator configuration and reports, one line each, whether
 //! the files it names are usable and whether the node would be admitted: keys, governance root,
 //! the signed trust manifest (valid, for this network, not close to expiry, not older than the
-//! one last accepted), this key's enrolment, evidence, the state directory, the ports it will
-//! listen on, and the bootstrap peers (known to the manifest, and reachable).
+//! one last accepted), this key's enrolment, evidence, the state directory and its
+//! free space, the ports it will listen on, and the bootstrap peers (known to the manifest, and reachable).
 //!
 //! It never changes configuration, keys, the manifest state or the evidence. Its only writes
 //! are a probe file that it creates and removes in an existing state directory, and a listener
@@ -29,6 +29,12 @@ use crate::worker::allowed_peers;
 pub const EXPIRY_WARNING_SECS: u64 = crate::expiry::WARN_WITHIN_SECS;
 /// A clock this many seconds behind the manifest's issue time earns a warning.
 const CLOCK_SKEW_SECS: u64 = 300;
+
+/// Less free space than this under the state directory is a failure: a node cannot be relied on
+/// to write its records.
+const DISK_FAIL_BYTES: u64 = 100 << 20;
+/// Less than this earns a warning.
+const DISK_WARN_BYTES: u64 = 1 << 30;
 
 /// Which kind of node a configuration is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -297,6 +303,8 @@ pub fn run(config: &Path, kind: Option<NodeKind>, opts: &Options) -> Report {
     }
     check_evidence(&node, checks);
     check_state_dir(&node, checks);
+    #[cfg(unix)]
+    check_disk_space(&node, checks);
     check_listen(&node, checks);
     check_bootstrap(&node, &keys, manifest.as_ref(), opts, checks);
     check_extras(&node, opts.now, checks);
@@ -577,6 +585,38 @@ fn check_state_dir(node: &Node, checks: &mut Vec<Check>) {
         "state directory",
         format!("{} is writable", dir.display()),
     ));
+}
+
+/// Free space for this account on the file system of the state directory, or of its parent if the
+/// node has yet to create it.
+#[cfg(unix)]
+fn check_disk_space(node: &Node, checks: &mut Vec<Check>) {
+    let dir = [Some(node.state_dir.as_path()), node.state_dir.parent()]
+        .into_iter()
+        .flatten()
+        .find(|d| d.is_dir());
+    let Some(dir) = dir else { return };
+    checks.push(match rustix::fs::statvfs(dir) {
+        Ok(s) => disk_space(dir, s.f_bavail.saturating_mul(s.f_frsize)),
+        Err(e) => Check::warn(
+            "disk space",
+            format!("cannot read the free space of {}: {e}", dir.display()),
+            "check it by hand (df)",
+        ),
+    });
+}
+
+#[cfg(unix)]
+fn disk_space(dir: &Path, free: u64) -> Check {
+    let detail = format!("{} MiB free for {}", free >> 20, dir.display());
+    let fix = "free some space, or move state_dir to a larger disk";
+    if free < DISK_FAIL_BYTES {
+        Check::fail("disk space", detail, fix)
+    } else if free < DISK_WARN_BYTES {
+        Check::warn("disk space", detail, fix)
+    } else {
+        Check::ok("disk space", detail)
+    }
 }
 
 /// Host, port and peer id of a `/ip4|ip6|dns|dns4|dns6/<host>/tcp/<port>[/p2p/<id>]` address.
@@ -1193,6 +1233,23 @@ mod tests {
         std::fs::set_permissions(f.path("state"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let r = f.run(NOW + 60, false);
         assert_eq!(check(&r, "state directory").status, Status::Ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn little_free_space_warns_and_then_fails() {
+        let at = |free| disk_space(Path::new("/x"), free).status;
+        assert_eq!(at(DISK_WARN_BYTES), Status::Ok);
+        assert_eq!(at(DISK_WARN_BYTES - 1), Status::Warn);
+        assert_eq!(at(DISK_FAIL_BYTES), Status::Warn);
+        assert_eq!(at(DISK_FAIL_BYTES - 1), Status::Fail);
+        let f = Fixture::new();
+        let r = f.run(NOW + 60, false);
+        assert!(check(&r, "disk space").detail.contains("MiB free"));
+        // Before the node has created its directory, the parent's file system is what counts.
+        std::fs::remove_dir_all(f.path("state")).unwrap();
+        let r = f.run(NOW + 60, false);
+        assert!(check(&r, "disk space").detail.contains("MiB free"));
     }
 
     #[test]

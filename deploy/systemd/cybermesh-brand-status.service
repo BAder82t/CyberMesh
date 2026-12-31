@@ -1,0 +1,47 @@
+# Checks that `cybermesh brand-watch` still scans (started by cybermesh-brand-status.timer).
+# If a log is not current, the unit fails: `systemctl --failed` lists it, and an `OnFailure=`
+# unit added with `systemctl edit cybermesh-brand-status.service` can send a message.
+[Unit]
+Description=Check that CyberMesh brand watch still scans
+Documentation=https://github.com/BAder82t/CyberMesh/blob/main/docs/brand-watch.md
+
+[Service]
+Type=oneshot
+User=cybermesh
+Group=cybermesh
+ExecStart=/usr/local/bin/cybermesh brand-status --out /var/lib/cybermesh-brand-watch
+MemoryMax=64M
+TasksMax=16
+
+# Filesystem sandbox: it only reads.
+ReadOnlyPaths=/etc/cybermesh
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+
+# Privileges
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=true
+LimitNOFILE=1024
+PrivateUsers=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap
+UMask=0077
