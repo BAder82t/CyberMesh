@@ -35,9 +35,48 @@ A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the e
 | `alerts.jsonl` | One line per alerted certificate. Each line is also printed |
 | `seen.jsonl` | One key per alerted certificate (a hash of the issuer's DER name and the serial), with its expiry. Keys of certificates expired for more than 7 days are dropped when the file is next opened |
 | `state/<log>.json` | The next tile to scan and the last accepted checkpoint. It moves past a tile only once the tile's alerts are on disk, so a crash can repeat an alert but never lose one |
+| `status.json` | For each log, how far the scan is and when it last moved on, written every 10 seconds. `brand-status` reads it ([below](#running-it-all-the-time)) |
 | `events.jsonl` | Refused checkpoints, unproven tiles, fetch errors, certificates that do not parse, and webhook deliveries that failed or were dropped |
 
 `--webhook URL` posts each alert as JSON (`application/json`), with a one-line summary in its `text` field. Only `https` URLs, or plain `http` to a loopback host, are accepted, without a user name or password. Delivery runs on its own thread from a queue of 1,000 alerts, so a slow endpoint does not hold up the scan. Only a 2xx answer counts as delivered. Delivery is best effort: three attempts, then an event. Alerts dropped because the queue is full, or still queued when the process stops, are recorded as events too. Event messages never contain the URL, whose path often holds the webhook's secret. `alerts.jsonl` is the record.
+
+## Running it all the time
+
+`brand-status` says whether the scan still moves, and exits with 1 if it does not:
+
+```bash
+cybermesh brand-status --out /var/lib/cybermesh-brand-watch
+```
+
+A log is not current if for more than 30 minutes its scan has neither moved on nor found that nothing is left to scan (`--max-age-mins`), or if more than 3,000 tiles are left (`--max-behind`). This covers a process that died, a log that cannot be reached, a refused checkpoint and a tile that cannot be fetched or proven. A log that never answers in a new run is reported after the same 30 minutes. A restart does not reset the time, so a process that crashes again and again is reported too. `--json` prints the same for scripts. Network mode does not write `status.json`.
+
+**On Linux**, three systemd units are in `deploy/systemd/`. The scan runs unprivileged with write access only to its state directory, and a timer runs `brand-status` every 10 minutes.
+
+```bash
+sudo useradd --system --home /var/lib/cybermesh --shell /usr/sbin/nologin cybermesh
+sudo install -d -m 755 /etc/cybermesh
+echo 'BRAND_WATCH_ARGS=--domain example.com' | sudo install -m 600 /dev/stdin /etc/cybermesh/brand-watch.env
+sudo cp deploy/systemd/cybermesh-brand-* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cybermesh-brand-watch.service cybermesh-brand-status.timer
+```
+
+When a log is not current, `cybermesh-brand-status.service` fails. `systemctl --failed` lists it and `journalctl -u cybermesh-brand-status` gives the reason. To be told, add an `OnFailure=` unit that sends a message, with `sudo systemctl edit cybermesh-brand-status.service`. This check runs on the same machine, so it cannot report that the machine is down.
+
+**On macOS**, use [`deploy/launchd/org.cybermesh.brand-watch.plist`](../deploy/launchd/org.cybermesh.brand-watch.plist) with your own domains in it, in the same way as for the worker ([operator-guide.md](operator-guide.md) §2, step 6), with `/usr/local/var/lib/cybermesh-brand-watch` as the state directory. It has no timer for `brand-status`.
+
+**In a container**, with the image built from `deploy/docker/Dockerfile`:
+
+```bash
+docker build -f deploy/docker/Dockerfile -t cybermesh .
+docker run -d --name brand-watch --restart unless-stopped -v brand-watch:/demo \
+  --health-cmd 'cybermesh brand-status' --health-interval 10m --health-retries 1 \
+  cybermesh brand-watch --domain example.com
+```
+
+`docker ps` then shows the container as `unhealthy` when a log is not current.
+
+`alerts.jsonl` and `events.jsonl` are not rotated. During an outage each log adds a line to `events.jsonl` at every poll (30 seconds by default).
 
 ## Daily digest
 

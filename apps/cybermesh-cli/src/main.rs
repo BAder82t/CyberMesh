@@ -4,6 +4,7 @@
 
 mod anchor_cmd;
 mod brand_digest;
+mod brand_status;
 mod brand_watch;
 mod brand_watch_network;
 mod ct_cmd;
@@ -120,6 +121,9 @@ enum Cmd {
     /// Group and rank the alerts of a brand-watch run: the likeliest phishing first, repeats
     /// as one item, your own certificates apart. Reads the alerts file and changes nothing.
     BrandDigest(brand_digest::BrandDigestArgs),
+    /// Say whether a brand-watch run is still scanning every log. Exits with 1 if not, so that
+    /// a timer can warn.
+    BrandStatus(brand_status::BrandStatusArgs),
     /// Certificate Transparency monitoring.
     #[command(subcommand)]
     Ct(ct_cmd::CtCmd),
@@ -333,6 +337,12 @@ async fn main() -> Result<()> {
         Cmd::Anchor(c) => anchor_cmd::run(c),
         Cmd::BrandWatch(a) => brand_watch::run(&a),
         Cmd::BrandDigest(a) => brand_digest::run(&a),
+        Cmd::BrandStatus(a) => {
+            if !brand_status::run(&a)? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Cmd::Ct(c) => ct_cmd::run(c),
         Cmd::Serve { dir, addr, public } => serve::serve(&dir, &addr, public),
         Cmd::Demo(c) => demo::run(c),

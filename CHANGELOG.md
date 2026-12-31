@@ -2,7 +2,17 @@
 
 ## Unreleased
 
+### Added
+- **`cybermesh brand-status`: is brand-watch still scanning?** brand-watch now writes `status.json`, with the position of each log and when its scan last moved on. `brand-status` reads it and exits with 1 if a log has not moved on for 30 minutes or is more than 3,000 tiles behind, whatever the cause. A log with a tile that cannot be fetched is reported, although its checkpoints are still accepted.
+- **Service files for brand-watch.** Hardened systemd units (`cybermesh-brand-watch.service`, and a `cybermesh-brand-status` service and timer) and a macOS `launchd` daemon. [brand-watch.md](docs/brand-watch.md) has the install steps, also for a container.
+- **`cybermesh doctor` checks the free disk space** of the state directory's file system: a warning under 1 GiB and a failure under 100 MiB (Linux and macOS).
+- **Fuzzing of the classic CT log parsers.** The new target `ct_rfc6962` covers the JSON answers and the binary leaves of RFC 6962 logs, in the weekly fuzz run.
+
+### Changed
+- **`brand-digest` counts own names on lookalike certificates.** If a certificate carries both a lookalike and a name under a watched domain, the own name is now also counted with the organisation's own certificates. The ranking is unchanged.
+
 ### Fixed
+- **A conflicting CT result during finalisation is now proven.** CT tasks are finalised in the background. A second, different result for the same task from the same worker that arrived in that window was ignored. The coordinator now records it as equivocation, as it already did before and after the window.
 - **The checkpoint fuzz target compiles again.** `ct_checkpoint` had not compiled since the `api` field was added to `CtLogInfo` on 2026-11-21, so the weekly fuzz run failed for that target and checkpoint parsing was not being fuzzed. After the fix, two runs of 5 minutes (about 10 million inputs, one seeded with a real checkpoint) found no crash. Every pull request now compiles all fuzz targets.
 
 ### Security

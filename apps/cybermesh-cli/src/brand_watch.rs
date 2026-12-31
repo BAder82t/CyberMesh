@@ -34,7 +34,7 @@
 //! With `--records`, brand-watch runs in network mode instead (see `brand_watch_network`): it
 //! reads the network's signed verification records and downloads only the tiles they confirm.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -62,6 +62,9 @@ use crate::util::{read_json, write, write_json};
 /// The public static CT logs the CT evaluation followed (keys and origins from Google's log
 /// list). Used when `--logs` is not given.
 const DEFAULT_LOGS: &str = include_str!("../../../datasets/ct-logs/public-static-ct-logs.json");
+
+/// How often `status.json` is written.
+const STATUS_EVERY: Duration = Duration::from_secs(10);
 
 /// Registrable domains under which every subdomain is a separately controlled site.
 const HOSTING_PLATFORMS: &str =
@@ -658,6 +661,8 @@ pub struct Ctx {
     events: Jsonl,
     outbox: Option<SyncSender<Alert>>,
     quiet: bool,
+    /// How far the scan of each log is, for `status.json`.
+    pub(crate) status: Mutex<BTreeMap<String, crate::brand_status::LogStatus>>,
 }
 
 impl Ctx {
@@ -676,6 +681,7 @@ impl Ctx {
             events: Jsonl::open(&dir.join("events.jsonl"))?,
             outbox: None,
             quiet: false,
+            status: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -690,6 +696,22 @@ impl Ctx {
     pub(crate) fn quiet(mut self) -> Self {
         self.quiet = true;
         self
+    }
+
+    /// Notes that the scan of `log` moved on, or has nothing left to do.
+    fn scanned(&self, log: &str, next: u64, full: u64) -> Result<()> {
+        self.status
+            .lock()
+            .map_err(|_| anyhow::anyhow!("status poisoned"))?
+            .insert(
+                log.to_owned(),
+                crate::brand_status::LogStatus {
+                    next_tile: Some(next),
+                    tiles_behind: full.saturating_sub(next),
+                    current_ms: now_ms(),
+                },
+            );
+        Ok(())
     }
 
     pub(crate) fn event(&self, log: &str, kind: &str, detail: String) -> Result<()> {
@@ -891,6 +913,10 @@ impl<'a> Follower<'a> {
                 s.next = next;
             }
             self.persist()?;
+            self.ctx.scanned(&self.info.log_id, next, full)?;
+        }
+        if next >= full {
+            self.ctx.scanned(&self.info.log_id, next, full)?;
         }
         Ok(PollOutcome {
             tiles,
@@ -992,6 +1018,7 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
         "alerts are printed here and written to {}; stop with Ctrl-C",
         a.out.join("alerts.jsonl").display()
     );
+    let status = crate::brand_status::Writer::start(&a.out, &ctx, &logs)?;
     let stop = Arc::new(AtomicBool::new(false));
     stop_on_signal(&stop);
     let sources: Vec<Box<dyn TileSource>> = logs
@@ -1024,14 +1051,21 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
                 r.with_context(|| format!("log {id}"))
             }));
         }
+        let mut status_due = Instant::now();
         while handles.iter().any(|h| !h.is_finished()) {
             std::thread::sleep(Duration::from_millis(500));
+            if Instant::now() >= status_due {
+                // A status that cannot be written goes stale, which brand-status reports.
+                let _ = status.write(&ctx);
+                status_due = Instant::now() + STATUS_EVERY;
+            }
             if a.duration_secs
                 .is_some_and(|d| t0.elapsed() >= Duration::from_secs(d))
             {
                 stop.store(true, Ordering::Relaxed);
             }
         }
+        let _ = status.write(&ctx);
         // Every follower has stopped, so `stop` is set and delivery ends too.
         stop.store(true, Ordering::Relaxed);
         let mut first_err = None;
@@ -1384,6 +1418,42 @@ mod tests {
         assert_eq!(f.next_tile(), Some(1));
         assert_eq!(events(dir.path())[0].kind, "inconsistent_checkpoint");
         assert!(alerts(dir.path()).is_empty());
+    }
+
+    /// A log whose data tile 1 cannot be fetched.
+    struct Stuck(MockLog);
+
+    impl TileSource for Stuck {
+        fn data_tile(&self, n: u64) -> Result<Vec<u8>, CtError> {
+            if n == 1 {
+                return Err(CtError::Http("503".to_owned()));
+            }
+            self.0.data_tile(n)
+        }
+        fn hash_tile(&self, level: u8, n: u64, width: Option<u8>) -> Result<Vec<u8>, CtError> {
+            self.0.hash_tile(level, n, width)
+        }
+        fn checkpoint(&self) -> Result<String, CtError> {
+            self.0.checkpoint()
+        }
+    }
+
+    #[test]
+    fn a_tile_that_cannot_be_fetched_leaves_the_status_old() {
+        let log = MockLog::build("mock.example/stuck", &entries(3, 0, &[])).unwrap();
+        let info = log.log_info("mock", "http://127.0.0.1:1/");
+        let src = Stuck(log);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        let stop = AtomicBool::new(false);
+        let mut f = Follower::new(info, &src, &ctx, dir.path(), 3, 256).unwrap();
+        assert_eq!(f.poll_once(&stop).unwrap().tiles, 1);
+        let first = ctx.status.lock().unwrap()["mock"].clone();
+        assert_eq!((first.next_tile, first.tiles_behind), (Some(1), 2));
+        // The checkpoint is still accepted and saved, but that is not a moving scan.
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(f.poll_once(&stop).unwrap().tiles, 0);
+        assert_eq!(ctx.status.lock().unwrap()["mock"], first);
     }
 
     /// A loopback server answering each request with the next status in `statuses`, and

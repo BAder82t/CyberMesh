@@ -871,6 +871,7 @@ dependencies = [
  "cybermesh-protocol",
  "cybermesh-verifier",
  "memory-stats",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

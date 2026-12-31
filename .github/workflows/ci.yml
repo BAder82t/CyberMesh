@@ -172,3 +172,9 @@ jobs:
         with: { persist-credentials: false }
       - name: Build node image (default features)
         run: docker build -f deploy/docker/Dockerfile -t cybermesh:ci .
+      - name: Check the systemd units
+        run: |
+          set -euo pipefail
+          c=$(docker create cybermesh:ci)
+          sudo docker cp "$c:/usr/local/bin/cybermesh" /usr/local/bin/cybermesh
+          sudo systemd-analyze verify deploy/systemd/*.service deploy/systemd/*.timer

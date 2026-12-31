@@ -15,14 +15,17 @@ npm run build -- --trust-root /path/to/trust-root.json \
 ```
 
 The build writes `dist/`, an unpacked extension, and `artifacts/cybermesh-extension-<version>.zip`
-when the `zip` command is available. To install, open `chrome://extensions`, enable
+when the `zip` command is available. There is no ready-made package to download: the trust
+root and the release URL are part of the package, so each network builds and distributes its own.
+To install, open `chrome://extensions`, enable
 Developer mode, choose **Load unpacked** and select `dist/`.
 
 Build options (`node scripts/build.mjs --help`):
 
 | option | default |
 | --- | --- |
-| `--trust-root <path>` | `src/trust-root.json`: the deterministic test keys from `cybermesh dev test-vectors`. They are for development only; anyone can sign for them, and the build prints a warning. |
+| `--trust-root <path>` | none: the build needs this or `--dev-trust-root` |
+| `--dev-trust-root` | off. Uses `src/trust-root.json`, the deterministic test keys from `cybermesh dev test-vectors`. They are for development only; anyone can sign for them, and the build prints a warning. |
 | `--release-url <url>` | `http://127.0.0.1:8088/release.json`, which is what `cybermesh serve` serves |
 | `--out <dir>` | `dist/` |
 | `--zip <path>` / `--no-zip` | `artifacts/cybermesh-extension-<version>.zip` |
@@ -166,9 +169,6 @@ npm run test:e2e  # Chromium end-to-end (HEADED=1 to watch, KEEP_E2E=1 to keep t
   entry. The browser's own back button goes to it, which re-opens the warning.
 - **Continue anyway** exceptions cover the host and its subdomains until the browser
   restarts.
-- `chrome.storage.local` holds about 10 MB. A larger release is still used from memory, with
-  anti-rollback state kept, but it is not cached for offline use. Requesting
-  `unlimitedStorage` would remove this limit.
 - u64 values above 2^53 − 1 (sequence, timestamps) cannot be represented exactly in
   JavaScript and are rejected. The Rust verifier accepts them.
 - The release URL may be plain `http`. Tampering is still detected, but an observer can see

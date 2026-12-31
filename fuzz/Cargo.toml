@@ -58,6 +58,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "ct_rfc6962"
+path = "fuzz_targets/ct_rfc6962.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "ct_checkpoint"
 path = "fuzz_targets/ct_checkpoint.rs"
 test = false
