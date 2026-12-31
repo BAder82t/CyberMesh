@@ -15,6 +15,9 @@
 - **A conflicting CT result during finalisation is now proven.** CT tasks are finalised in the background. A second, different result for the same task from the same worker that arrived in that window was ignored. The coordinator now records it as equivocation, as it already did before and after the window.
 - **The checkpoint fuzz target compiles again.** `ct_checkpoint` had not compiled since the `api` field was added to `CtLogInfo` on 2026-11-21, so the weekly fuzz run failed for that target and checkpoint parsing was not being fuzzed. After the fix, two runs of 5 minutes (about 10 million inputs, one seeded with a real checkpoint) found no crash. Every pull request now compiles all fuzz targets.
 
+### Documentation
+- **Correction: the comparison with phishunt was biased.** The CT evaluation said that phishunt caught 256 of the confirmed hosts and CyberMesh 80. Safe Browsing and PhishTank confirmations were read from phishunt's own feed, so phishunt counted as first on them by definition. On hosts confirmed by OpenPhish, which is independent, phishunt was earlier on 10 and CyberMesh on 40, of about 3,100. [ct-evaluation.md](docs/ct-evaluation.md) §8.1 has the details, and a breakdown of the phishing names that the engine misses.
+
 ### Security
 - **`tiny_http` 0.12.2** fixes RUSTSEC-2026-0729 (header injection) and RUSTSEC-2026-0730 (request smuggling). In the `cybermesh` program only `cybermesh serve` uses it, a file server for local use. It never copies request data into a response header, does not forward requests, and does not use request bodies.
 
