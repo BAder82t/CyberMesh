@@ -990,7 +990,11 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
         .ct_logs
         .iter()
         .map(|i| {
-            let src = cybermesh_ct::http::open_log(i, Duration::from_secs(30))?;
+            let src = cybermesh_ct::http::open_log_as(
+                i,
+                Duration::from_secs(30),
+                a.log_contact.as_ref(),
+            )?;
             Ok((i.log_id.clone(), (i.clone(), src)))
         })
         .collect::<Result<_>>()?;

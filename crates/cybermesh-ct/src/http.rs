@@ -28,12 +28,61 @@ pub fn transfer_totals() -> (u64, u64) {
     )
 }
 
+/// The program's name in the `User-Agent` header of every request to a log.
+const CLIENT: &str = "cybermesh-ct-monitor (+https://github.com/BAder82t/CyberMesh";
+
+/// An e-mail address at which a log's operator can reach whoever runs this client. Some logs
+/// limit clients that give none. It is sent to the logs in the `User-Agent` header.
+///
+/// Only a plain `local@domain` address of ASCII letters, digits and `._%+-` is accepted, so
+/// it cannot end the header or add another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact(String);
+
+impl std::str::FromStr for Contact {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let label = |l: &str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        let ok = s.len() <= 254
+            && s.split_once('@').is_some_and(|(local, domain)| {
+                (1..=64).contains(&local.len())
+                    && local
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+                    && domain.contains('.')
+                    && domain.split('.').all(label)
+            });
+        if ok {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err("not a plain e-mail address such as security@example.com".into())
+        }
+    }
+}
+
 /// Opens the log `log` pins, whichever API it serves.
 pub fn open_log(log: &CtLogInfo, timeout: Duration) -> Result<Box<dyn TileSource>, CtError> {
+    open_log_as(log, timeout, None)
+}
+
+/// [`open_log`], giving the log's operator `contact`.
+pub fn open_log_as(
+    log: &CtLogInfo,
+    timeout: Duration,
+    contact: Option<&Contact>,
+) -> Result<Box<dyn TileSource>, CtError> {
+    let http = HttpTileSource::with_contact(log, timeout, contact)?;
     Ok(match log.api {
-        cybermesh_analysis::CtLogApi::Static => Box::new(HttpTileSource::new(log, timeout)?),
+        cybermesh_analysis::CtLogApi::Static => Box::new(http),
         cybermesh_analysis::CtLogApi::Rfc6962 => Box::new(crate::rfc6962::Rfc6962Source::new(
-            Box::new(HttpLogApi::new(log, timeout)?),
+            Box::new(HttpLogApi { inner: http }),
             log,
         )?),
     })
@@ -44,20 +93,35 @@ pub fn open_log(log: &CtLogInfo, timeout: Duration) -> Result<Box<dyn TileSource
 pub struct HttpTileSource {
     base: String,
     agent: ureq::Agent,
+    has_contact: bool,
 }
 
 impl HttpTileSource {
     /// Creates a client for a validated, pinned log.
     pub fn new(log: &CtLogInfo, timeout: Duration) -> Result<Self, CtError> {
+        Self::with_contact(log, timeout, None)
+    }
+
+    /// [`HttpTileSource::new`], giving the log's operator `contact`.
+    pub fn with_contact(
+        log: &CtLogInfo,
+        timeout: Duration,
+        contact: Option<&Contact>,
+    ) -> Result<Self, CtError> {
         log.validate().map_err(CtError::Http)?;
+        let user_agent = match contact {
+            Some(Contact(address)) => format!("{CLIENT}; {address})"),
+            None => format!("{CLIENT})"),
+        };
         let agent = ureq::AgentBuilder::new()
             .timeout(timeout)
             .redirects(0)
-            .user_agent("cybermesh-ct-monitor (+https://github.com/BAder82t/CyberMesh)")
+            .user_agent(&user_agent)
             .build();
         Ok(Self {
             base: log.monitoring_url.clone(),
             agent,
+            has_contact: contact.is_some(),
         })
     }
 
@@ -67,6 +131,16 @@ impl HttpTileSource {
         let resp = match self.agent.get(&url).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(404, _)) => return Err(CtError::NotFound(path.to_owned())),
+            Err(ureq::Error::Status(429, _)) => {
+                return Err(CtError::Http(format!(
+                    "status 429 for {path}: the log limits this client{}",
+                    if self.has_contact {
+                        ""
+                    } else {
+                        "; some logs do so for clients that give no contact address"
+                    }
+                )));
+            }
             Err(e) => return Err(CtError::Http(e.to_string())),
         };
         // Redirects are disabled, so a 3xx arrives here: only 200 carries a tile.
@@ -163,5 +237,122 @@ impl TileSource for HttpTileSource {
     fn checkpoint(&self) -> Result<String, CtError> {
         let b = self.get("checkpoint", 64 * 1024)?;
         String::from_utf8(b).map_err(|_| CtError::Malformed("checkpoint is not UTF-8".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    use super::*;
+    use crate::mock::{MockLog, demo_entries};
+
+    /// Answers one request with `status` and returns the request's header lines.
+    fn one_request(
+        status: &'static str,
+        classic: bool,
+        contact: Option<&Contact>,
+    ) -> (Vec<String>, String) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            let lines: Vec<String> = BufReader::new(conn.try_clone().unwrap())
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|l| !l.is_empty())
+                .collect();
+            write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            lines
+        });
+        let mut info = MockLog::build("ct.example/test", &demo_entries(1))
+            .unwrap()
+            .log_info("mock", &url);
+        if classic {
+            info.api = cybermesh_analysis::CtLogApi::Rfc6962;
+        }
+        let src = open_log_as(&info, Duration::from_secs(5), contact).unwrap();
+        let out = src.checkpoint().unwrap_or_else(|e| e.to_string());
+        (handle.join().unwrap(), out)
+    }
+
+    fn user_agents(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    #[test]
+    fn a_contact_address_is_sent_to_the_log_only_if_given() {
+        let c: Contact = "ct+alerts@security.example.com".parse().unwrap();
+        for classic in [false, true] {
+            let (with, _) = one_request("200 OK", classic, Some(&c));
+            assert_eq!(
+                user_agents(&with),
+                [
+                    "cybermesh-ct-monitor (+https://github.com/BAder82t/CyberMesh; \
+                  ct+alerts@security.example.com)"
+                ]
+            );
+            let (without, _) = one_request("200 OK", classic, None);
+            assert_eq!(
+                user_agents(&without),
+                ["cybermesh-ct-monitor (+https://github.com/BAder82t/CyberMesh)"]
+            );
+            assert!(!without.iter().any(|l| l.contains('@')), "{without:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_too_many_requests_says_so() {
+        let (_, e) = one_request("429 Too Many Requests", false, None);
+        assert!(e.contains("429") && e.contains("no contact address"), "{e}");
+        let c: Contact = "ops@example.com".parse().unwrap();
+        let (_, e) = one_request("429 Too Many Requests", false, Some(&c));
+        assert!(e.contains("429") && !e.contains("contact"), "{e}");
+        assert!(
+            !e.contains("ops@"),
+            "the address must not reach the events: {e}"
+        );
+    }
+
+    #[test]
+    fn only_plain_addresses_are_contacts() {
+        for ok in [
+            "a@b.co",
+            "first.last+ct@mail.example.co.uk",
+            "x_1%y@a-b.org",
+        ] {
+            assert!(ok.parse::<Contact>().is_ok(), "{ok}");
+        }
+        let long = format!("{}@example.com", "a".repeat(65));
+        for bad in [
+            "",
+            "example.com",
+            "@example.com",
+            "a@",
+            "a@localhost",
+            "a@b@example.com",
+            "a@example..com",
+            "a@-example.com",
+            "a b@example.com",
+            "a@example.com\r\nX-Other: 1",
+            "a@example.com\n",
+            "a@example.com)",
+            "Ops <ops@example.com>",
+            "\u{f6}ps@example.com",
+            long.as_str(),
+        ] {
+            assert!(bad.parse::<Contact>().is_err(), "{bad:?}");
+        }
     }
 }
