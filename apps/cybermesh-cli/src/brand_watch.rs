@@ -112,6 +112,10 @@ pub struct BrandWatchArgs {
     /// POST each alert as JSON to this URL (https, or plain http to a loopback host).
     #[arg(long)]
     pub webhook: Option<String>,
+    /// An e-mail address that is sent to the CT logs with every request, so that a log's
+    /// operator can reach you. Some logs limit clients that give none. Default: none is sent.
+    #[arg(long, value_name = "EMAIL")]
+    pub log_contact: Option<cybermesh_ct::http::Contact>,
     #[arg(long, default_value_t = 30)]
     pub poll_secs: u64,
     /// Data tiles downloaded per poll at most (in network mode too).
@@ -1023,7 +1027,9 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
     stop_on_signal(&stop);
     let sources: Vec<Box<dyn TileSource>> = logs
         .iter()
-        .map(|i| cybermesh_ct::http::open_log(i, Duration::from_secs(30)))
+        .map(|i| {
+            cybermesh_ct::http::open_log_as(i, Duration::from_secs(30), a.log_contact.as_ref())
+        })
         .collect::<Result<_, _>>()?;
     let poll = Duration::from_secs(a.poll_secs.max(1));
     let t0 = Instant::now();

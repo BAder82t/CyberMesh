@@ -40,6 +40,12 @@ A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the e
 
 `--webhook URL` posts each alert as JSON (`application/json`), with a one-line summary in its `text` field. Only `https` URLs, or plain `http` to a loopback host, are accepted, without a user name or password. Delivery runs on its own thread from a queue of 1,000 alerts, so a slow endpoint does not hold up the scan. Only a 2xx answer counts as delivered. Delivery is best effort: three attempts, then an event. Alerts dropped because the queue is full, or still queued when the process stops, are recorded as events too. Event messages never contain the URL, whose path often holds the webhook's secret. `alerts.jsonl` is the record.
 
+## Contact address for the logs
+
+`--log-contact security@example.com` puts an e-mail address in the `User-Agent` header of every request to a CT log, so that the log's operator can reach whoever runs the command. Without it no address is sent. Some logs limit clients that give none: Geomys Tuscolo answers them with status 429 at times. `events.jsonl` then has an event with that status, and the scan tries again at the next poll.
+
+The address goes only to the logs that are followed. It is not sent to the webhook and not written to the output directory. A shared mailbox is better than a personal address.
+
 ## Running it all the time
 
 `brand-status` says whether the scan still moves, and exits with 1 if it does not:

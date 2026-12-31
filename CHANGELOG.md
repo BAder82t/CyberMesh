@@ -7,6 +7,7 @@
 - **Service files for brand-watch.** Hardened systemd units (`cybermesh-brand-watch.service`, and a `cybermesh-brand-status` service and timer) and a macOS `launchd` daemon. [brand-watch.md](docs/brand-watch.md) has the install steps, also for a container.
 - **`cybermesh doctor` checks the free disk space** of the state directory's file system: a warning under 1 GiB and a failure under 100 MiB (Linux and macOS).
 - **Fuzzing of the classic CT log parsers.** The new target `ct_rfc6962` covers the JSON answers and the binary leaves of RFC 6962 logs, in the weekly fuzz run.
+- **`brand-watch --log-contact EMAIL`** gives the operators of the CT logs an address to reach, in the `User-Agent` header. Some logs limit clients that give none. Nothing is sent by default, and a refusal with status 429 now says what it means. [brand-watch.md](docs/brand-watch.md)
 
 ### Changed
 - **`brand-digest` counts own names on lookalike certificates.** If a certificate carries both a lookalike and a name under a watched domain, the own name is now also counted with the organisation's own certificates. The ranking is unchanged.
