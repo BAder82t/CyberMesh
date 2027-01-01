@@ -1,6 +1,6 @@
 # Brand watch: certificate alerts for one organisation
 
-The brand-watch command follows public Certificate Transparency logs and reports certificates for an organisation's own domains and lookalikes of them. It runs as one process in one machine. It does not need any keys, evidence bundle, or CyberMesh network. The brand is built from the domains given through `--domain`. A network mode reads the CyberMesh network's verified records instead of scanning every tile ([below](#network-mode)).
+The brand-watch command follows public Certificate Transparency logs and reports certificates for an organisation's own domains and lookalikes of them. It runs as one process in one machine. It does not need any keys, evidence bundle, or CyberMesh network. Keys are needed only for the optional [signed list of own certificates](#signed-list-of-own-certificates). The brand is built from the domains given through `--domain`. A network mode reads the CyberMesh network's verified records instead of scanning every tile ([below](#network-mode)).
 
 ```bash
 cybermesh brand-watch --domain example.com
@@ -22,6 +22,7 @@ A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the e
 |---|---|---|
 | `LOOKALIKE` | A name the engine flags for the brand: the brand token outside the watched domains (`acmecorp.example.net`), a near-miss spelling (`acmec0rp-login.com`) or a homograph | The same brand signals `cybermesh ct watch` records, the signal level of the [CT evaluation](ct-evaluation.md). Names are also checked with the hyphens in their labels removed, which the engine alone does not do: `acme-corp-login.net` for the token `acmecorp`, and `acme-corp.com` when `acmecorp.com` is watched. Brands joined to words such as `login` are checked too ([below](#short-and-misspelled-brands)) |
 | `OWN` | A name under a watched domain (`vpn.example.com`) | The organisation's own certificates appear here too. One it did not request may mean someone else obtained a certificate for its names. `--no-own` turns these off |
+| `UNAUTHORISED` | With `--own-certs`: a name under a watched domain, and a public key that the organisation has not signed for | See [below](#signed-list-of-own-certificates) |
 
 - **The brand.** Each `--domain` must be a registrable domain (`example.com`, not `www.example.com`); its subdomains are covered. The label before the public suffix, without hyphens, becomes a brand token (`my-shop.co.uk` gives `myshop`). `--brand-token` adds more, of at least 3 characters of `a-z` and `0-9`. An internationalised domain (`bücher.de`) gives no token, so one has to be given.
 - **Once per certificate.** A certificate appears as a precertificate and a certificate, often in several logs. Both carry the same issuer and serial number (RFC 6962 §3.2), and each certificate is alerted once, also across restarts.
@@ -50,6 +51,42 @@ The rules were chosen on one half of the data below and then run once on the oth
 
 Many of the 60 are the brands' own domains in other countries, which a brand's owner would watch as well. In a sample of 74,271 certificates from public logs, the short brands had 7 more alerts than the 28 before, and the longer ones 1 more than 3,964. That sample is too small to tell how many more alerts a day one brand gets. Network mode uses the engine alone and does not find these names.
 
+## Signed list of own certificates
+
+An `OWN` alert says that a certificate for the organisation's domain exists, not whether the organisation asked for it. With a signed list, `brand-watch` can tell. The organisation signs the public key and the names of each certificate it requests. Any other certificate for its domains that the scan reads in a followed log is reported as `UNAUTHORISED`. Once the scan has read a certificate with someone else's key, only a valid signature for that key keeps it from being reported, and that takes enough of the list's signing keys or a forged Ed25519 signature.
+
+```bash
+# Once, on the machine that requests the certificates. The root file goes to the watch machine.
+cybermesh keygen --out own-certs.key
+cybermesh key-info --key own-certs.key   # shows PUBLIC_KEY_HEX as "public_key"
+cybermesh own-certs init --id example.com --public-key PUBLIC_KEY_HEX --out own-certs-root.json
+
+# For each new certificate or renewal
+cybermesh own-certs add --list own-certs.json --root own-certs-root.json \
+  --key own-certs.key --cert /etc/letsencrypt/live/example.com/fullchain.pem
+
+# On the watch machine, with the root and a copy of the list
+cybermesh brand-watch --domain example.com \
+  --own-certs own-certs.json --own-certs-root own-certs-root.json
+```
+
+- **What is compared.** The SHA-256 of the certificate's public key has to be in the list, and every name of the certificate under a watched domain has to be signed for that key. A wildcard covers only the same wildcard: a key signed for `*.example.com` is not signed for `pay.example.com`. Certificates that also carry a lookalike are checked too, and `--no-own` does not turn the check off.
+- **Time to sign.** A certificate is logged before the organisation receives it, so an alert comes only if the list does not cover the certificate 15 minutes after it was seen. The list is read again when it changes, and no restart is needed. `own-certs add` can run as the deploy hook of an ACME client.
+- **Old lists.** Each change raises the list's sequence number. An older list, or other content with the same number, is refused, also after a restart. The list expires (`--valid-days`, 90 by default), and `own-certs add` without `--cert` renews it. An event announces the expiry up to 7 days before.
+- **No valid list.** If the list is missing, expired or refused, nothing is signed for: every new certificate for the watched domains is reported, with that reason. A list accepted earlier in the same run stays in use until it expires. Lookalike alerts go on as usual.
+- **Several signers.** `own-certs init --threshold 2` with several `--public-key` needs two signatures for each list. `own-certs add --out next.json` makes the proposal, and the second signer runs `own-certs co-sign --current own-certs.json`, which prints the new list and what it changes. A thief of one key can then not sign alone, as long as the second signer reads the changes.
+- **Taking a key off.** `own-certs add --remove sha256:…` takes a public key off the list. Certificates logged later with that key are reported. Those logged before are not checked again. `own-certs show` prints a verified list. Beside each signing key, a file ending in `.own-certs-newest` holds the number of the newest complete list, so that an old list put in its place does not bring the key back. When several signers keep their keys apart, each file knows only the lists its own key signed or built on.
+
+What it does not do:
+
+- It reports a certificate after it was issued. It does not stop the issuing or revoke anything.
+- It sees only the followed logs, and only what is scanned while `--own-certs` is given. A certificate read in an earlier run without it is not checked later. One that waits for a signature when the process stops is reported by the next run with `--own-certs`.
+- A certificate that cannot be read at all gives an `own_certificate_unparsed` event, not an alert, if it contains a watched domain. If only its names cannot be read, it is reported.
+- A stolen private key of a certificate that is on the list gives no alert, because no new certificate is needed.
+- Hosting providers and content networks often request certificates with keys of their own. Each of these has to be added as well, or it is reported.
+- A forgotten signature gives a false alarm.
+- It trusts the machine it runs on. Someone who can change the root file, the output directory or the program can silence it. A signing key on a web server is lost with that server.
+
 ## Output
 
 | File in `--out` (default `./brand-watch`) | Contents |
@@ -57,8 +94,9 @@ Many of the 60 are the brands' own domains in other countries, which a brand's o
 | `alerts.jsonl` | One line per alerted certificate. Each line is also printed |
 | `seen.jsonl` | One key per alerted certificate (a hash of the issuer's DER name and the serial), with its expiry. Keys of certificates expired for more than 7 days are dropped when the file is next opened |
 | `state/<log>.json` | The next tile to scan and the last accepted checkpoint. It moves past a tile only once the tile's alerts are on disk, so a crash can repeat an alert but never lose one |
+| `own-certs-state.json` | With `--own-certs`: the newest list accepted, and the certificates that wait for a signature. A certificate is written here before the scan moves past its tile |
 | `status.json` | For each log, how far the scan is and when it last moved on, written every 10 seconds. `brand-status` reads it ([below](#running-it-all-the-time)) |
-| `events.jsonl` | Refused checkpoints, unproven tiles, fetch errors, certificates that do not parse, and webhook deliveries that failed or were dropped |
+| `events.jsonl` | Refused checkpoints, unproven tiles, fetch errors, certificates that do not parse, webhook deliveries that failed or were dropped, and signed lists of own certificates that were accepted, refused or are about to expire |
 
 `--webhook URL` posts each alert as JSON (`application/json`), with a one-line summary in its `text` field. Only `https` URLs, or plain `http` to a loopback host, are accepted, without a user name or password. Delivery runs on its own thread from a queue of 1,000 alerts, so a slow endpoint does not hold up the scan. Only a 2xx answer counts as delivered. Delivery is best effort: three attempts, then an event. Alerts dropped because the queue is full, or still queued when the process stops, are recorded as events too. Event messages never contain the URL, whose path often holds the webhook's secret. `alerts.jsonl` is the record.
 
@@ -114,7 +152,7 @@ docker run -d --name brand-watch --restart unless-stopped -v brand-watch:/demo \
 cybermesh brand-digest --alerts brand-watch/alerts.jsonl --domain example.com
 ```
 
-It lists the 10 groups most likely to be phishing in the last 24 hours (`--top`, `--hours`), each with the reasons for its place. Certificates for the same domain are one group. So are domain names that differ only in digits or random parts, and names with the same brand, lure words and suffix (`example-login-red.top` and `example-login-blue.top`). The digest always says how many groups are not shown, and how many of them have a priority equal to or higher than the last one shown. The organisation's own certificates are counted apart, as are names under `.ph`, where unregistered names resolve too. `--json` gives every name of each listed group. It only reads the alerts file, which keeps every alert.
+It lists the 10 groups most likely to be phishing in the last 24 hours (`--top`, `--hours`), each with the reasons for its place. Certificates for the same domain are one group. So are domain names that differ only in digits or random parts, and names with the same brand, lure words and suffix (`example-login-red.top` and `example-login-blue.top`). The digest always says how many groups are not shown, and how many of them have a priority equal to or higher than the last one shown. Certificates reported as `UNAUTHORISED` come before all groups. The organisation's own certificates are counted apart, as are names under `.ph`, where unregistered names resolve too. `--json` gives every name of each listed group. It only reads the alerts file, which keeps every alert.
 
 With an earlier way of grouping, in a test on a live log, 8.3 % of confirmed phishing hosts reached the top 10 of a day, against 0.6 % when ordered by risk score. For a famous brand the top 10 misses most of it. The present grouping has not been scored on new data yet ([design-alert-ranking.md](design-alert-ranking.md) sections 5 and 6).
 

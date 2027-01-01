@@ -17,6 +17,7 @@ mod demo;
 mod dev;
 mod eval;
 mod keys;
+mod own_certs;
 mod owned_domains;
 mod release_cmd;
 mod serve;
@@ -89,6 +90,9 @@ enum Cmd {
     /// Governance: trust root and manifest management.
     #[command(subcommand)]
     Governance(keys::GovernanceCmd),
+    /// The signed list of an organisation's own certificates, for `brand-watch --own-certs`.
+    #[command(subcommand)]
+    OwnCerts(own_certs::OwnCertsCmd),
     /// Evidence bundles (pinned snapshots).
     #[command(subcommand)]
     Evidence(keys::EvidenceCmd),
@@ -284,6 +288,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Governance(c) => keys::governance(c),
+        Cmd::OwnCerts(c) => own_certs::run(c),
         Cmd::Evidence(c) => keys::evidence(c),
         Cmd::Analyze { evidence, domains } => eval::analyze(&evidence, &domains),
         Cmd::Worker(WorkerCmd::Run { config }) => {
