@@ -122,10 +122,19 @@ pub struct BrandWatchArgs {
     #[arg(long)]
     pub no_own: bool,
     /// The signed list of your own certificates (`cybermesh own-certs`). A certificate for a
-    /// watched domain that it does not sign for within 15 minutes is reported as
+    /// watched domain that it does not sign for within `--own-certs-wait` is reported as
     /// UNAUTHORISED, also with `--no-own`. The file is read again when it changes.
     #[arg(long, requires = "own_certs_root")]
     pub own_certs: Option<PathBuf>,
+    /// How long the list may take to sign for a certificate that was logged. Use 0 if every key
+    /// is signed for before its certificate is requested (`own-certs add --csr`).
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 15,
+        requires = "own_certs"
+    )]
+    pub own_certs_wait: u64,
     /// The root file with the keys that sign the list (`cybermesh own-certs init`).
     #[arg(long, requires = "own_certs")]
     pub own_certs_root: Option<PathBuf>,
@@ -1108,7 +1117,12 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
     let webhook = a.webhook.as_deref().map(Webhook::new).transpose()?;
     let ctx = Ctx::open(&a.out, watched, !a.no_own)?;
     let guard = match (&a.own_certs, &a.own_certs_root) {
-        (Some(list), Some(root)) => Some(Guard::open(list, root, &a.out)?),
+        (Some(list), Some(root)) => Some(Guard::open(
+            list,
+            root,
+            &a.out,
+            a.own_certs_wait.saturating_mul(60_000),
+        )?),
         _ => None,
     };
     let ctx = ctx.with_guard(guard);
@@ -1345,7 +1359,10 @@ mod tests {
         let open = |guarded: bool| {
             let ctx = Ctx::open(&out, acme(), false).unwrap().quiet();
             let list = dir.path().join("list.json");
-            ctx.with_guard(guarded.then(|| Guard::open(&list, &root, &out).unwrap()))
+            ctx.with_guard(
+                guarded
+                    .then(|| Guard::open(&list, &root, &out, crate::own_certs::GRACE_MS).unwrap()),
+            )
         };
         let names = [(3, "vpn.acmecorp.com"), (9, "acmecorp-login.net")];
         let log = MockLog::build("mock.example/own", &entries(1, 0, &names)).unwrap();
