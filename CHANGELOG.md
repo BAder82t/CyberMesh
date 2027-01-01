@@ -25,7 +25,9 @@
 
 ### Fixed
 - **`brand-watch` no longer waits for a slow log to fill a block.** Logs are read in blocks of 256 certificates. In a log with little traffic, such as one for certificates that expire in 2028, a certificate could stay unread for days while `brand-status` said that the log was current. The entries of an unfinished block are now proven and checked after about 10 minutes.
-- **A classic log's block that fails its proof is downloaded again.** It was kept in memory, so the scan of that log could not go on until a restart.
+- **A classic log that holds an entry twice no longer stops its own scan.** If the first entry of a block was a copy of an earlier one, the log gave the proof of the other copy, and the block was refused for ever. This happened in Cloudflare's Nimbus2027 on 2027-01-01. The proof is now asked for another entry of the same block, up to 8 of them, and is checked against the signed tree head as before. A block is still refused if all 8 of them are copies of entries in other blocks. Only classic logs were affected, and none of them is followed by default.
+- **`brand-status` no longer claims full coverage while a log is not current.**
+- **A classic log's block that fails its proof is downloaded again**, also by `ct watch`. It was kept in memory, so the scan of that log could not go on until a restart.
 - **A conflicting CT result during finalisation is now proven.** CT tasks are finalised in the background. A second, different result for the same task from the same worker that arrived in that window was ignored. The coordinator now records it as equivocation, as it already did before and after the window.
 - **The checkpoint fuzz target compiles again.** `ct_checkpoint` had not compiled since the `api` field was added to `CtLogInfo` on 2026-11-21, so the weekly fuzz run failed for that target and checkpoint parsing was not being fuzzed. After the fix, two runs of 5 minutes (about 10 million inputs, one seeded with a real checkpoint) found no crash. Every pull request now compiles all fuzz targets.
 

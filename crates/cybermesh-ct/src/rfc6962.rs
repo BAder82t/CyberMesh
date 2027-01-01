@@ -11,10 +11,10 @@
 //! * **entries per tile**: 256 consecutive entries, in the same [`Entry`] form as a parsed
 //!   data tile ([`Rfc6962Source`] fetches them with `get-entries`).
 //! * **authentication**: static logs prove a tile root with their hash tiles. Classic logs
-//!   serve audit paths instead: one `get-proof-by-hash` call for the tile's first entry gives
-//!   the path from it to the signed root. Its first eight hashes must rebuild the tile root
-//!   from the 256 entries received, and the rest must lead to the signed root, so every entry
-//!   and its position are bound ([`Rfc6962Authenticator`]).
+//!   serve audit paths instead: one `get-proof-by-hash` call for an entry of the tile gives
+//!   the path from it to the signed root. Its first eight hashes must be those of the 256
+//!   entries received, and the rest must lead from their root to the signed root, so every
+//!   entry and its position are bound ([`Rfc6962Authenticator`]).
 //! * **consistency** between checkpoints, from `get-sth-consistency`.
 //!
 //! Only ECDSA P-256 logs are supported, as for static logs.
@@ -49,6 +49,9 @@ pub const PARALLEL_TILES: usize = 8;
 /// Tiles whose entries are kept, since a tile is read to scan it and to authenticate it: enough
 /// that tiles read at the same time do not push each other out in between.
 const CACHED_TILES: usize = 2 * PARALLEL_TILES;
+/// `get-proof-by-hash` requests made for one tile at most. One is enough unless the log holds
+/// an entry of the tile twice.
+const MAX_PROOF_CALLS: usize = 8;
 /// Longest audit or consistency path accepted (a tree of 2^63 leaves needs 63 hashes).
 const MAX_PATH: usize = 64;
 
@@ -444,6 +447,31 @@ impl<'a> Rfc6962Authenticator<'a> {
         }
         Ok((prefix, proof))
     }
+
+    /// The audit path from the root of a tile, whose entries have these `leaves`, to the
+    /// signed root. The part below the tile's root must match the leaves; the rest is for the
+    /// caller to verify.
+    ///
+    /// A log can hold an entry twice, and then gives the path of one of the two, which may be
+    /// in another tile. Any entry of the tile will do, so others are asked for in that case.
+    fn path_above(&self, tile: u64, leaves: &[Hash]) -> Result<Vec<Hash>, CtError> {
+        let unauth = |what: &str| CtError::Unauthenticated(format!("tile {tile}: {what}"));
+        let step = leaves.len().div_ceil(MAX_PROOF_CALLS).max(1);
+        for leaf in leaves.iter().step_by(step) {
+            let (index, mut path) = self.api.get_proof_by_hash(leaf, self.checkpoint.size)?;
+            let at = index
+                .checked_sub(tile * WIDTH as u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|i| *i < leaves.len());
+            let Some(at) = at else { continue };
+            let within = merkle::inclusion_proof(at, leaves);
+            if !path.starts_with(&within) {
+                return Err(unauth("the entries do not match the log's audit path"));
+            }
+            return Ok(path.split_off(within.len()));
+        }
+        Err(unauth("the audit paths are for entries of other tiles"))
+    }
 }
 
 /// The root of the first `m` leaves implied by an RFC 6962 consistency `proof` to a tree of
@@ -497,42 +525,23 @@ impl LogAuthenticator for Rfc6962Authenticator<'_> {
                 "data tile {tile} is not full yet"
             )));
         }
-        let unauth = |what: &str| CtError::Unauthenticated(format!("tile {tile}: {what}"));
         let (entries, _) = self.src.entries(tile)?;
         let leaves: Vec<Hash> = entries.iter().map(|e| e.leaf_hash).collect();
         let claimed = merkle::root(&leaves);
-        let first = leaves
-            .first()
-            .ok_or_else(|| CtError::Malformed("empty tile".into()))?;
-        let (index, path) = self.api.get_proof_by_hash(first, cp.size)?;
-        if index != tile * WIDTH as u64 || path.len() < 8 {
-            return Err(unauth("the audit path is for another entry"));
-        }
-        // The first entry of an aligned tile is always a left child: eight steps rebuild the
-        // tile root from the entries received.
-        let rebuilt = path[..8]
-            .iter()
-            .fold(*first, |h, p| merkle::node_hash(&h, p));
-        if rebuilt != claimed {
-            return Err(unauth("the entries do not match the log's audit path"));
-        }
+        let above = self.path_above(tile, &leaves)?;
         let tiles = ((cp.size - 1) >> 8) + 1;
-        if !merkle::verify_inclusion(tile, tiles, &claimed, &path[8..], &cp.root) {
-            return Err(unauth("the audit path does not lead to the signed root"));
+        if !merkle::verify_inclusion(tile, tiles, &claimed, &above, &cp.root) {
+            return Err(CtError::Unauthenticated(format!(
+                "tile {tile}: the audit path does not lead to the signed root"
+            )));
         }
         Ok(claimed)
     }
 
     fn tail(&self) -> Result<Vec<Entry>, CtError> {
+        // What is above the tail are the complete subtrees to the left of it.
         crate::proof::prove_tail(self.src, &self.checkpoint, |leaves| {
-            // The audit path of the tree's last entry: first its neighbours within the tail,
-            // then the subtrees left of the tail.
-            let last = leaves
-                .last()
-                .ok_or_else(|| CtError::Malformed("no entries".into()))?;
-            let (_, mut path) = self.api.get_proof_by_hash(last, self.checkpoint.size)?;
-            let within = merkle::inclusion_proof(leaves.len() - 1, leaves).len();
-            Ok(path.split_off(within.min(path.len())))
+            self.path_above(self.checkpoint.full_tiles(), leaves)
         })
     }
 

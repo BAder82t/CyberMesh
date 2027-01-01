@@ -409,6 +409,10 @@ impl TileSource for Counting<'_> {
         r
     }
 
+    fn forget(&self, n: u64) {
+        self.inner.forget(n);
+    }
+
     // Requests an RFC 6962 log's audit paths and consistency proofs answer are not counted.
     fn api(&self) -> Option<&dyn cybermesh_ct::rfc6962::LogApi> {
         self.inner.api()
@@ -903,6 +907,28 @@ mod tests {
         fn checkpoint(&self) -> Result<String, CtError> {
             self.0.read().unwrap().checkpoint()
         }
+    }
+
+    #[test]
+    fn counting_passes_on_which_tile_to_download_again() {
+        struct Kept(std::sync::Mutex<Vec<u64>>);
+        impl TileSource for Kept {
+            fn data_tile(&self, _: u64) -> Result<Vec<u8>, CtError> {
+                Err(CtError::NotFound(String::new()))
+            }
+            fn hash_tile(&self, _: u8, _: u64, _: Option<u8>) -> Result<Vec<u8>, CtError> {
+                Err(CtError::NotFound(String::new()))
+            }
+            fn checkpoint(&self) -> Result<String, CtError> {
+                Err(CtError::NotFound(String::new()))
+            }
+            fn forget(&self, n: u64) {
+                self.0.lock().unwrap().push(n);
+            }
+        }
+        let kept = Kept(std::sync::Mutex::default());
+        Counting::new(&kept).forget(7);
+        assert_eq!(*kept.0.lock().unwrap(), [7]);
     }
 
     fn engine() -> Engine {

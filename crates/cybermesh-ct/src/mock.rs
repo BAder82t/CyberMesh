@@ -429,6 +429,8 @@ pub struct MockRfc6962Log {
     pub origin: String,
     /// Most entries one `get-entries` call returns.
     pub max_entries_per_call: usize,
+    /// Of an entry that is there twice, `get-proof-by-hash` gives the last one, not the first.
+    pub proves_last_copy: bool,
     leaf_inputs: Vec<Vec<u8>>,
     leaves: Vec<[u8; 32]>,
 }
@@ -439,6 +441,7 @@ impl MockRfc6962Log {
         let mut log = Self {
             origin: origin.to_owned(),
             max_entries_per_call: 64,
+            proves_last_copy: false,
             leaf_inputs: Vec::new(),
             leaves: Vec::new(),
         };
@@ -469,6 +472,13 @@ impl MockRfc6962Log {
             self.leaf_inputs.push(leaf);
         }
         Ok(())
+    }
+
+    /// Appends a copy of entry `index`, as some logs hold an entry twice. Asked for the audit
+    /// path of either, the log gives that of one of them (`proves_last_copy`).
+    pub fn append_copy(&mut self, index: usize) {
+        self.leaves.push(self.leaves[index]);
+        self.leaf_inputs.push(self.leaf_inputs[index].clone());
     }
 
     /// Number of entries.
@@ -546,10 +556,13 @@ impl crate::rfc6962::LogApi for MockRfc6962Log {
             .leaves
             .get(..n)
             .ok_or_else(|| CtError::NotFound("tree size".into()))?;
-        let i = leaves
-            .iter()
-            .position(|h| h == leaf_hash)
-            .ok_or_else(|| CtError::NotFound("leaf hash".into()))?;
+        let same = |h: &[u8; 32]| h == leaf_hash;
+        let i = if self.proves_last_copy {
+            leaves.iter().rposition(same)
+        } else {
+            leaves.iter().position(same)
+        }
+        .ok_or_else(|| CtError::NotFound("leaf hash".into()))?;
         Ok((i as u64, merkle::inclusion_proof(i, leaves)))
     }
 

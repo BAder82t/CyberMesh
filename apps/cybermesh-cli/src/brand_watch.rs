@@ -1300,7 +1300,7 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    eprintln!("{}", Coverage::of(&logs, now_ms())?.describe());
+    eprintln!("{}", Coverage::of(&logs, now_ms())?.describe(true));
     for t in &ctx.watched.brand.tokens {
         if t.len() < SHORT_TOKEN {
             eprintln!(
@@ -2091,6 +2091,23 @@ mod tests {
         // A stop ends it before the next tile.
         stop.store(true, Ordering::Relaxed);
         assert_eq!(f.poll_once(&stop).unwrap().tiles, 0);
+    }
+
+    #[test]
+    fn a_copy_of_an_entry_at_the_start_of_a_tile_does_not_stop_the_scan() {
+        let all = entries(3, 0, &[(600, "late.acmecorp.com")]);
+        let mut log =
+            cybermesh_ct::mock::MockRfc6962Log::build("mock.example/classic", &all[..256]).unwrap();
+        log.append_copy(255);
+        log.extend(&all[257..]).unwrap();
+        let info = log.log_info("classic", "http://127.0.0.1/");
+        let src = cybermesh_ct::rfc6962::Rfc6962Source::new(Box::new(log), &info).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        let mut f = Follower::new(info, &src, &ctx, dir.path(), 100, 64).unwrap();
+        let o = f.poll_once(&AtomicBool::new(false)).unwrap();
+        assert_eq!((o.tiles, o.caught_up, o.refused), (3, true, false));
+        assert_eq!(alerts(dir.path()).len(), 1);
     }
 
     #[test]

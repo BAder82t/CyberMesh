@@ -156,9 +156,12 @@ pub fn run(a: &BrandStatusArgs) -> Result<bool> {
             path.display()
         );
     }
-    let s: Status = read_json(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut s: Status = read_json(&path).with_context(|| format!("reading {}", path.display()))?;
     let found = problems(&s, now_ms(), a.max_age_mins, a.max_behind);
     if a.json {
+        if let Some(c) = s.coverage.as_mut().filter(|_| !found.is_empty()) {
+            c.all_but_one = false;
+        }
         println!(
             "{}",
             serde_json::to_string(&Report {
@@ -176,7 +179,7 @@ pub fn run(a: &BrandStatusArgs) -> Result<bool> {
             let _ = writeln!(o, "current: {} logs", s.logs.len());
         }
         if let Some(c) = &s.coverage {
-            let _ = writeln!(o, "{}", c.describe());
+            let _ = writeln!(o, "{}", c.describe(found.is_empty()));
         }
         print!("{o}");
     }
