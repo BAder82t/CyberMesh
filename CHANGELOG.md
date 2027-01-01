@@ -10,6 +10,7 @@
 - **`brand-watch --log-contact EMAIL`** gives the operators of the CT logs an address to reach, in the `User-Agent` header. Some logs limit clients that give none. Nothing is sent by default, and a refusal with status 429 now says what it means. [brand-watch.md](docs/brand-watch.md)
 
 ### Changed
+- **`brand-watch` follows Geomys Tuscolo instead of Google ParcelYard by default.** In a sample of 2026-12-31, the new defaults saw 95 to 96 % of the certificates of the issuers that phishing hosts use, against 85 to 91 % before, with about 36 GB of downloads a day instead of 59. ParcelYard can still be named with `--log`. A run that is resumed after the update starts Tuscolo at its current end and stops following ParcelYard. Tuscolo limits clients that give no contact address: see `--log-contact`. [brand-watch.md](docs/brand-watch.md)
 - **`brand-digest` counts own names on lookalike certificates.** If a certificate carries both a lookalike and a name under a watched domain, the own name is now also counted with the organisation's own certificates. The ranking is unchanged.
 
 ### Fixed

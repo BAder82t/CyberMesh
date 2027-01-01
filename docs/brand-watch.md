@@ -104,9 +104,24 @@ All checkpoints need to be signed with the log's pinned key and need to be recen
 
 In the CT evaluation the three 2027h1 logs were growing at about 800 entries a second. Following these logs downloads about 645 bytes per entry using gzip. This adds up to about 45 GB a day. The scan needs about 0.03 of one CPU core ([ct-evaluation.md](ct-evaluation.md) §8.2, [ct-monitoring.md](ct-monitoring.md) §4).
 
-On 2026-12-10 the six default logs were growing at about 695 entries a second (measured over 4 minutes). About 630 of these entries went to the 2027h1 logs and about 62 went to the 2027h2 logs. A certificate will go to the one shard of a log that covers its date of expiry. So, the 2027h2 shards will not double the cost. New entries will move from the 2027h1 shards to the 2027h2 shards during 2027. This would work better for a small server rather than a laptop on a home connection. The fewer logs are followed the less it will cost and cover. `--log` picks logs from the list.
+The default logs have changed since then. They are now the 2027h1, 2027h2 and 2028h1 shards of Let's Encrypt Willow and Sycamore and of Geomys Tuscolo. They download about 36 GB a day (estimated from samples on 2026-12-31). A certificate goes to the one shard of a log that covers its date of expiry, so more shards do not multiply the cost. This works better for a small server than for a laptop on a home connection. The fewer logs are followed, the less it costs and covers. `--log` picks logs from the list.
 
-On 2026-12-12 the 2028h1 shards of Willow and Sycamore had about 4,200 entries each. They did not grow over 4 minutes. So they add nothing to the cost yet. Entries will move to them during 2027.
+Google ParcelYard was a default until 2027-01-01. It is still in the built-in list and can be named with `--log google-parcelyard-2027h1`, next to the other logs to follow.
+
+### How the default logs were chosen
+
+Entries of the last three hours were sampled from the active public logs on 2026-12-31. For each issuer, the certificates it issued were compared with those that reached a set of logs, either with a receipt from one of them or copied there within a day. The shares were weighted by the issuers of 6,255 phishing hosts (phishunt's public feed, March to December 2026).
+
+| Logs | Certificates of phishing hosts' issuers seen | Download a day |
+|---|---|---|
+| Willow, Sycamore, ParcelYard (the earlier default) | 85 to 91 % | about 59 GB |
+| **Willow, Sycamore, Tuscolo (the default)** | **95 to 96 %** | **about 36 GB** |
+| The default and ParcelYard | 95 to 96 % | about 70 GB |
+| The default and DigiCert Sphinx | about 98 % | about 82 GB |
+
+- **What the change gains.** Certificates of Google Trust Services (22 % of the phishing hosts): from 50 to 64 % seen, to about 88 %. Let's Encrypt (70 %) copies practically all its certificates to Willow and Sycamore.
+- **What it may lose.** Some certificates of DigiCert, SSL.com and GoDaddy (3 % of the phishing hosts together) were found in ParcelYard and may not be in the new defaults. An organisation that expects lookalikes from these issuers can add DigiCert Sphinx from the [classic list](../datasets/ct-logs/public-rfc6962-ct-logs.json).
+- **How sure this is.** It is one sample of three hours, at the end of a year. A range is given where the overlap of the logs is not known. The 2 % of hosts with other issuers are left out. The share is of certificates, not of phishing found: a lookalike also has to carry the brand in its name.
 
 ## Network mode
 
@@ -150,8 +165,9 @@ Network mode needs verifiers that list the brand in `confirm_brands` ([ct-monito
 
 ## Limits
 
-- **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three 2027h1 logs before they were confirmed. A certificate that is only found in other logs is missed. Other logs can be added through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/), which also lists 17 classic RFC 6962 logs).
-- **The default list expires.** The default logs are the 2027h1 and 2027h2 shards of Willow, Sycamore, and ParcelYard and the 2028h1 shards of Willow and Sycamore. Each shard will only take certificates that expire in its half of the year. The log list from Google has no 2028h1 shard of ParcelYard yet (log list v100.1). Until it is added, certificates that expire on or after 2028-01-01 will only be found in Willow and Sycamore. For a new 90-day certificate this would be from around October 2027. The last shards of Willow and Sycamore will take certificates that expire before 2028-06-15 and 2028-06-14. A new 90-day certificate from around March 2028 will expire after these dates and go to a 2028h2 shard. This will be missed until a new log list is given.
+- **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three 2027h1 logs followed then (Willow, Sycamore, ParcelYard) before they were confirmed. This has not been measured again for the present default logs. A certificate that is only found in other logs is missed. Other logs can be added through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/), which also lists 17 classic RFC 6962 logs).
+- **The default list expires.** The default logs are the 2027h1, 2027h2 and 2028h1 shards of Willow, Sycamore and Tuscolo. Each shard only takes certificates that expire in its half of the year. The last shards of Willow and Sycamore take certificates that expire before 2028-06-15 and 2028-06-14, and the last one of Tuscolo before 2028-07-01. A new 90-day certificate from around March 2028 will expire after these dates and go to a 2028h2 shard. This will be missed until a new log list is given.
+- **Tuscolo limits clients that give no contact address.** It refuses some of their requests with status 429 and asks for an address. In a run of two hours on 2026-12-31, `brand-watch` without an address followed the 2027h1 and 2027h2 shards and was never refused. A longer run, several instances behind one address, or catching up after an outage has not been tested. A refusal is written to `events.jsonl` and the tiles are tried again at the next poll. `--log-contact` gives an address ([above](#contact-address-for-the-logs)).
 - **Names only.** Matching works on names only. Lookalikes using other words would be missed as well as names hidden behind a wildcard certificate.
 - **Common words.** Short tokens or ordinary words will give many alerts. This is because all names that have this word as a part will match. A warning is printed for tokens shorter than 5 characters.
 - **One party.** No second organisation is checking these alerts. Network mode adds that check.
