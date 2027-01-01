@@ -372,6 +372,155 @@ fn a_tail_that_is_not_in_the_signed_tree_is_refused() {
     assert!(matches!(e, CtError::Unauthenticated(_)), "{e}");
 }
 
+/// A log of `n` entries in which the entries from `at` on are copies of the `copies` entries
+/// before `at`.
+fn with_copies(n: usize, at: usize, copies: usize) -> MockRfc6962Log {
+    let all = entries(n);
+    let mut log = MockRfc6962Log::build(ORIGIN, &all[..at]).unwrap();
+    for i in at - copies..at {
+        log.append_copy(i);
+    }
+    log.extend(&all[at + copies..]).unwrap();
+    assert_eq!(log.size(), n as u64);
+    log
+}
+
+#[test]
+fn a_tile_that_starts_with_a_copy_of_earlier_entries_is_proven() {
+    // Seen in cloudflare-nimbus2027: entry 0 of a tile is a copy of the entry before it, and
+    // the log gives the audit path of the first of the two.
+    for (copies, last) in [
+        (1, false),
+        (40, false),
+        (200, false),
+        (1, true),
+        (200, true),
+    ] {
+        let mut log = with_copies(800, 256, copies);
+        // Then it is the tile before that needs another entry.
+        log.proves_last_copy = last;
+        let src = source(&log);
+        let cp = fetch_verified_checkpoint(&src, &info(&log)).unwrap();
+        let auth = authenticator(&src, cp);
+        let (tiles, _) = scan_tiles(&src, 0, 3, &engine()).unwrap();
+        for t in &tiles {
+            assert_eq!(t.root.0, auth.tile_root(t.tile_index).unwrap(), "{copies}");
+        }
+    }
+}
+
+#[test]
+fn a_tile_with_copies_is_still_checked_against_the_signed_root() {
+    let log = with_copies(800, 256, 1);
+    let cp = checkpoint(&log, 800);
+    // Another entry than the log hashed: at the place of the copy, and elsewhere.
+    for (at, other) in [(256, 300), (300, 301), (511, 300)] {
+        let mut l = log.clone();
+        l.replace_leaf_input(at, l.leaf_input(other).to_vec());
+        let src = source(&l);
+        let e = authenticator(&src, cp.clone()).tile_root(1).unwrap_err();
+        assert!(matches!(e, CtError::Unauthenticated(_)), "{at}: {e}");
+    }
+    // Another signed root.
+    let wrong = Checkpoint {
+        root: [7; 32],
+        ..cp
+    };
+    let src = source(&log);
+    let e = authenticator(&src, wrong).tile_root(1).unwrap_err();
+    assert!(matches!(e, CtError::Unauthenticated(_)), "{e}");
+    // A tile that is only copies cannot be proven by the hashes of its entries.
+    let log = with_copies(800, 256, 256);
+    let src = source(&log);
+    let e = authenticator(&src, checkpoint(&log, 800))
+        .tile_root(1)
+        .unwrap_err();
+    assert!(matches!(e, CtError::Unauthenticated(_)), "{e}");
+}
+
+type Lie = fn(u64, Vec<[u8; 32]>) -> (u64, Vec<[u8; 32]>);
+
+/// A log that gives a wrong index or path with its proofs.
+struct Liar(MockRfc6962Log, Lie);
+
+impl cybermesh_ct::rfc6962::LogApi for Liar {
+    fn get_sth(&self) -> Result<cybermesh_ct::rfc6962::Sth, CtError> {
+        self.0.get_sth()
+    }
+    fn get_entries(&self, start: u64, end: u64) -> Result<Vec<Vec<u8>>, CtError> {
+        self.0.get_entries(start, end)
+    }
+    fn get_proof_by_hash(&self, h: &[u8; 32], n: u64) -> Result<(u64, Vec<[u8; 32]>), CtError> {
+        let (i, path) = self.0.get_proof_by_hash(h, n)?;
+        Ok((self.1)(i, path))
+    }
+    fn get_sth_consistency(&self, a: u64, b: u64) -> Result<Vec<[u8; 32]>, CtError> {
+        self.0.get_sth_consistency(a, b)
+    }
+}
+
+#[test]
+fn a_wrong_index_or_path_proves_nothing() {
+    let log = MockRfc6962Log::build(ORIGIN, &entries(800)).unwrap();
+    let lies: [Lie; 8] = [
+        |i, p| (i + 1, p),
+        |i, p| (i + 256, p),
+        |i, p| (i.wrapping_sub(256), p),
+        |_, p| (u64::MAX, p),
+        |i, _| (i, Vec::new()),
+        |i, mut p| {
+            p.pop();
+            (i, p)
+        },
+        |i, mut p| {
+            p.push([7; 32]);
+            (i, p)
+        },
+        |i, mut p| {
+            if let Some(h) = p.last_mut() {
+                h[0] ^= 1;
+            }
+            (i, p)
+        },
+    ];
+    for (k, lie) in lies.into_iter().enumerate() {
+        let src = Rfc6962Source::new(Box::new(Liar(log.clone(), lie)), &info(&log)).unwrap();
+        let auth = authenticator(&src, checkpoint(&log, 800));
+        for e in [
+            auth.tile_root(1).map(|_| ()).unwrap_err(),
+            auth.tail().map(|_| ()).unwrap_err(),
+        ] {
+            assert!(matches!(e, CtError::Unauthenticated(_)), "{k}: {e}");
+        }
+    }
+}
+
+#[test]
+fn a_tail_with_a_copy_of_an_earlier_entry_is_proven() {
+    let mut logs = vec![
+        with_copies(778, 768, 1),
+        with_copies(778, 777, 1),
+        with_copies(778, 773, 5),
+        with_copies(1792 + 129, 1792, 100),
+    ];
+    // The last entry is a copy of one in the first tile.
+    let mut log = MockRfc6962Log::build(ORIGIN, &entries(777)).unwrap();
+    log.append_copy(3);
+    logs.push(log);
+    for log in &logs {
+        let n = log.size();
+        let src = source(log);
+        let tail = authenticator(&src, checkpoint(log, n)).tail();
+        assert_eq!(tail.unwrap().len() as u64, n % 256);
+    }
+    // With nothing else in the tail it cannot be proven yet.
+    let mut log = MockRfc6962Log::build(ORIGIN, &entries(768)).unwrap();
+    log.append_copy(3);
+    let src = source(&log);
+    let e = authenticator(&src, checkpoint(&log, 769)).tail();
+    assert!(matches!(e, Err(CtError::Unauthenticated(_))));
+}
+
 #[test]
 fn a_partial_tile_that_was_removed_is_read_from_the_full_one() {
     let mut log = MockLog::build(ORIGIN, &entries(266)).unwrap();

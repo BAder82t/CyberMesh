@@ -189,8 +189,8 @@ impl Coverage {
         })
     }
 
-    /// One line for people.
-    pub fn describe(&self) -> String {
+    /// One line for people. `current`: the scan keeps up with every followed log.
+    pub fn describe(&self, current: bool) -> String {
         let total = self.complete.len() + self.incomplete.len();
         let mut s = format!(
             "coverage: all current logs of {} of {total} log operators",
@@ -203,6 +203,9 @@ impl Coverage {
         s += if self.outdated {
             "WARNING: these lists are old. Browsers may accept certificates from logs that are \
              not in them. Update cybermesh"
+        } else if self.all_but_one && !current {
+            "This is NOT full coverage now: a certificate in a log that is not current can be \
+             missed until the scan has caught up"
         } else if self.all_but_one {
             "Browsers ask for receipts from two operators, so a new certificate that Chrome, \
              Firefox or Safari accepts is in a followed log, if the log published it"
@@ -267,7 +270,11 @@ mod tests {
         assert!(c.all_but_one);
         assert_eq!(c.incomplete.keys().collect::<Vec<_>>(), [LEFT_OUT]);
         assert_eq!(c.complete.len(), 10);
-        assert!(c.describe().contains("10 of 11"));
+        assert!(c.describe(true).contains("10 of 11"));
+        assert!(c.describe(true).contains("is in a followed log"));
+        // Not while one of them is stuck.
+        assert!(c.describe(false).contains("NOT full coverage now"));
+        assert!(!c.describe(false).contains("is in a followed log"));
         // The property itself: whichever two operators gave a certificate its receipts, and
         // whichever of their logs, one of the two logs is followed.
         let t = table().unwrap();
@@ -297,7 +304,7 @@ mod tests {
                     .values()
                     .any(|v| v == std::slice::from_ref(&gone.log_id))
             );
-            assert!(c.describe().contains("is missed"));
+            assert!(c.describe(true).contains("is missed"));
         }
         assert!(!Coverage::of(&[], NOW).unwrap().all_but_one);
     }
@@ -355,7 +362,7 @@ mod tests {
         let c = at(listed + 71 * DAY);
         assert!(c.outdated && !c.all_but_one);
         assert_eq!(c.incomplete.len(), 1);
-        assert!(c.describe().contains("WARNING"));
+        assert!(c.describe(true).contains("WARNING"));
     }
 
     #[test]
@@ -364,6 +371,6 @@ mod tests {
         let now = NOW + 365 * DAY;
         let c = Coverage::of(&full_coverage_logs(now).unwrap(), now).unwrap();
         assert_eq!(c.incomplete["Google"], Vec::<String>::new());
-        assert!(c.describe().contains(" of 11 log operators"));
+        assert!(c.describe(true).contains(" of 11 log operators"));
     }
 }
