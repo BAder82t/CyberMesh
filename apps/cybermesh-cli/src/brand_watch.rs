@@ -1,6 +1,6 @@
 //! `cybermesh brand-watch`: certificate alerts for one organisation's own domains.
 //!
-//! It follows public CT logs and reports two kinds of certificate:
+//! It follows public CT logs and reports these kinds of certificate:
 //! - **own**: a certificate naming one of the watched domains or a subdomain of one. Expected
 //!   for certificates the organisation requested itself; unexpected ones may mean someone else
 //!   obtained a certificate for its names.
@@ -10,6 +10,8 @@
 //!   also checked with the hyphens inside their labels removed, which the engine alone does
 //!   not do: `acme-corp-login.com` for the token `acmecorp`, or `acme-corp.com` when
 //!   `acmecorp.com` is watched.
+//! - **unauthorised** (with `--own-certs`): a certificate for a watched domain that the
+//!   organisation's signed list does not sign for (see `own_certs`).
 //!
 //! Every checkpoint and tile is verified exactly as in `ct watch` (pinned log key, freshness,
 //! consistency with the last accepted checkpoint, tile roots proven against it). Nothing needs
@@ -24,6 +26,8 @@
 //! - `state/<log>.json`: the next tile to scan and the last accepted checkpoint. It moves past
 //!   a tile only once the tile's alerts are on disk, so a crash can repeat an alert but never
 //!   lose one.
+//! - `own-certs-state.json`: with `--own-certs`, the newest list accepted and the certificates
+//!   that wait for a signature.
 //! - `events.jsonl`: refused checkpoints, unproven tiles, certificates that do not parse,
 //!   and webhook failures.
 //!
@@ -36,7 +40,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -54,10 +58,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::brand_joined::{Joined, joined};
+use crate::ct_watch::StopOnPanic;
 use crate::ct_watch::{
     EventRecord, Head, Jsonl, Refusal, check_extends, fetch_checkpoint, now_ms, proven_entries,
     stop_on_signal,
 };
+use crate::own_certs::{Guard, OwnKey, mentioned, unauthorised_key};
 use crate::util::{read_json, write, write_json};
 
 /// Public static CT logs (keys and origins from Google's log list). Used when `--logs` is not
@@ -115,6 +121,14 @@ pub struct BrandWatchArgs {
     /// Do not report certificates for the watched domains themselves.
     #[arg(long)]
     pub no_own: bool,
+    /// The signed list of your own certificates (`cybermesh own-certs`). A certificate for a
+    /// watched domain that it does not sign for within 15 minutes is reported as
+    /// UNAUTHORISED, also with `--no-own`. The file is read again when it changes.
+    #[arg(long, requires = "own_certs_root")]
+    pub own_certs: Option<PathBuf>,
+    /// The root file with the keys that sign the list (`cybermesh own-certs init`).
+    #[arg(long, requires = "own_certs")]
+    pub own_certs_root: Option<PathBuf>,
     /// POST each alert as JSON to this URL (https, or plain http to a loopback host).
     #[arg(long)]
     pub webhook: Option<String>,
@@ -137,7 +151,7 @@ pub struct BrandWatchArgs {
     #[arg(
         long = "records",
         requires_all = ["manifest", "root", "evidence"],
-        conflicts_with_all = ["tokens", "logs", "log_ids", "backfill_tiles"]
+        conflicts_with_all = ["tokens", "logs", "log_ids", "backfill_tiles", "own_certs"]
     )]
     pub records: Vec<PathBuf>,
     /// Network mode: the signed trust manifest that enrols the verifiers.
@@ -291,6 +305,9 @@ pub enum AlertKind {
     Own,
     /// At least one name that impersonates the brand.
     Lookalike,
+    /// A name under a watched domain, and a public key that the signed list of own
+    /// certificates does not sign for.
+    Unauthorised,
 }
 
 /// One alerted certificate.
@@ -324,6 +341,9 @@ pub struct Alert {
     /// Highest engine risk score among the lookalike names (basis points).
     pub risk_score_bp: u16,
     pub codes: Vec<FindingCode>,
+    /// The public key and the names under the watched domains, if there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_key: Option<OwnKey>,
     /// Network mode only: the verifier operators whose verified records re-scanned the
     /// certificate's tile and show the match. Empty for a certificate found by this node's own
     /// scan of a tile whose matches a record had capped.
@@ -370,7 +390,22 @@ pub(crate) fn fmt_utc(ms: u64) -> String {
 }
 
 /// The common name of an issuer DN (`C=US, O=Let's Encrypt, CN=R11` gives `R11`), or the DN.
-fn issuer_short(dn: &str) -> &str {
+/// `s` with control characters and invisible or direction-changing ones escaped: certificates
+/// are written by others, and a terminal acts on some of these.
+pub(crate) fn printable(s: &str) -> String {
+    let plain = |c: char| c == ' ' || c.is_ascii_graphic() || c.is_alphanumeric();
+    s.chars()
+        .map(|c| {
+            if plain(c) {
+                c.to_string()
+            } else {
+                c.escape_unicode().to_string()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn issuer_short(dn: &str) -> &str {
     dn.split(", ")
         .find_map(|p| p.strip_prefix("CN="))
         .unwrap_or(dn)
@@ -455,6 +490,12 @@ pub fn classify_by(
             codes.extend(c);
         }
     }
+    let own_key = OwnKey::of(&s, &e.der, &watched.owned);
+    if let (true, Some(k)) = (own.is_empty(), &own_key) {
+        // Only names that are not valid host names, such as `a_b.example.com`, or that cannot
+        // be read.
+        own.extend(k.names.iter().cloned());
+    }
     let kind = if !looks.is_empty() {
         AlertKind::Lookalike
     } else if report_own && !own.is_empty() {
@@ -464,15 +505,16 @@ pub fn classify_by(
     };
     let shown = match kind {
         AlertKind::Lookalike => &looks,
-        AlertKind::Own => &own,
+        AlertKind::Own | AlertKind::Unauthorised => &own,
     };
-    let more = names.len() - shown.len();
+    let more = names.len().saturating_sub(shown.len());
     let text = format!(
         "{} {} {}{} (issuer {}, logged {} in {log})",
         fmt_utc(e.timestamp),
         match kind {
             AlertKind::Lookalike => "LOOKALIKE",
             AlertKind::Own => "OWN",
+            AlertKind::Unauthorised => "UNAUTHORISED",
         },
         shown.join(" "),
         if more > 0 {
@@ -492,7 +534,7 @@ pub fn classify_by(
     h.update(s.serial_hex.as_bytes());
     Ok(Some(Alert {
         kind,
-        text,
+        text: printable(&text),
         lookalike_names: looks,
         own_names: own,
         names_total: names.len(),
@@ -509,6 +551,7 @@ pub fn classify_by(
         seen_ms: now_ms(),
         risk_score_bp: risk,
         codes: codes.into_iter().collect(),
+        own_key,
         confirmed_by: None,
     }))
 }
@@ -680,6 +723,8 @@ pub struct Ctx {
     alerts: Jsonl,
     events: Jsonl,
     outbox: Option<SyncSender<Alert>>,
+    /// The signed list of own certificates, if one is used.
+    guard: Option<Guard>,
     quiet: bool,
     /// How far the scan of each log is, for `status.json`.
     pub(crate) status: Mutex<BTreeMap<String, crate::brand_status::LogStatus>>,
@@ -700,6 +745,7 @@ impl Ctx {
             alerts: Jsonl::open(&dir.join("alerts.jsonl"))?,
             events: Jsonl::open(&dir.join("events.jsonl"))?,
             outbox: None,
+            guard: None,
             quiet: false,
             status: Mutex::new(BTreeMap::new()),
         })
@@ -710,6 +756,40 @@ impl Ctx {
         let (tx, rx) = std::sync::mpsc::sync_channel(WEBHOOK_QUEUE);
         self.outbox = Some(tx);
         (self, rx)
+    }
+
+    /// Checks own certificates against a signed list.
+    pub(crate) fn with_guard(mut self, guard: Option<Guard>) -> Self {
+        self.guard = guard;
+        self
+    }
+
+    /// Takes one certificate that [`classify`] found: reports it, and checks it against the
+    /// signed list. Own certificates are found for the list even if they are not reported.
+    fn take(&self, a: &Alert) -> Result<()> {
+        if a.kind != AlertKind::Own || self.report_own {
+            self.report(a)?;
+        }
+        match &self.guard {
+            Some(g) => g.note(self, a, now_ms()),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads the signed list again if it changed, and reports what it did not sign for in time.
+    fn check_own_certificates(&self) -> Result<()> {
+        self.guard
+            .as_ref()
+            .map_or(Ok(()), |g| g.tick(self, now_ms()))
+    }
+
+    /// Whether an alert with this key was written before.
+    pub(crate) fn was_reported(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("seen set poisoned"))?
+            .contains_key(key))
     }
 
     #[cfg(test)]
@@ -736,7 +816,8 @@ impl Ctx {
 
     pub(crate) fn event(&self, log: &str, kind: &str, detail: String) -> Result<()> {
         if !self.quiet {
-            eprintln!("{log}: {kind}: {detail}");
+            // A closed terminal must not stop the scan: the file is the record.
+            let _ = writeln!(std::io::stderr(), "{log}: {kind}: {detail}");
         }
         self.events.write(&EventRecord {
             log: log.to_owned(),
@@ -749,12 +830,17 @@ impl Ctx {
     /// Records, prints and queues an alert, unless this certificate was already alerted.
     /// Returns whether it was new.
     pub fn report(&self, alert: &Alert) -> Result<bool> {
+        let key = match alert.kind {
+            AlertKind::Unauthorised => unauthorised_key(alert),
+            AlertKind::Own | AlertKind::Lookalike => None,
+        }
+        .unwrap_or_else(|| alert.cert_key.clone());
         {
             let mut seen = self
                 .seen
                 .lock()
                 .map_err(|_| anyhow::anyhow!("seen set poisoned"))?;
-            if seen.contains_key(&alert.cert_key) {
+            if seen.contains_key(&key) {
                 return Ok(false);
             }
             // The alert reaches disk before the key: a crash in between repeats the alert on
@@ -762,14 +848,14 @@ impl Ctx {
             self.alerts.write(alert)?;
             self.alerts.sync()?;
             self.seen_file.write(&SeenLine {
-                key: alert.cert_key.clone(),
+                key: key.clone(),
                 expires: alert.not_after,
             })?;
             self.seen_file.sync()?;
-            seen.insert(alert.cert_key.clone(), alert.not_after);
+            seen.insert(key, alert.not_after);
         }
         if !self.quiet {
-            println!("{}", alert.text);
+            let _ = writeln!(std::io::stdout(), "{}", alert.text);
         }
         if let Some(tx) = &self.outbox {
             match tx.try_send(alert.clone()) {
@@ -906,15 +992,24 @@ impl<'a> Follower<'a> {
                 match classify(
                     &self.ctx.engine,
                     &self.ctx.watched,
-                    self.ctx.report_own,
+                    self.ctx.report_own || self.ctx.guard.is_some(),
                     &self.info.log_id,
                     e,
                 ) {
                     Ok(Some(a)) => {
-                        self.ctx.report(&a)?;
+                        self.ctx.take(&a)?;
                     }
                     Ok(None) => {}
-                    Err(_) => unparsed += 1,
+                    Err(_) => {
+                        unparsed += 1;
+                        for d in mentioned(&e.der, &self.ctx.watched.owned) {
+                            self.ctx.event(
+                                &self.info.log_id,
+                                "own_certificate_unparsed",
+                                format!("entry {} contains {d} but cannot be read", e.index),
+                            )?;
+                        }
+                    }
                 }
             }
             if unparsed > 0 {
@@ -1012,12 +1107,19 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
     let logs = select_logs(a.logs.as_deref(), &a.log_ids)?;
     let webhook = a.webhook.as_deref().map(Webhook::new).transpose()?;
     let ctx = Ctx::open(&a.out, watched, !a.no_own)?;
+    let guard = match (&a.own_certs, &a.own_certs_root) {
+        (Some(list), Some(root)) => Some(Guard::open(list, root, &a.out)?),
+        _ => None,
+    };
+    let ctx = ctx.with_guard(guard);
     let (ctx, outbox) = if webhook.is_some() {
         let (c, rx) = ctx.with_webhook_queue();
         (c, Some(rx))
     } else {
         (ctx, None)
     };
+    // After the webhook queue exists: what the last run left waiting may be due.
+    ctx.check_own_certificates()?;
     eprintln!(
         "watching {} (brand tokens: {}) in {} CT logs: {}",
         ctx.watched
@@ -1056,7 +1158,8 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
         .collect::<Result<_, _>>()?;
     let poll = Duration::from_secs(a.poll_secs.max(1));
     let t0 = Instant::now();
-    std::thread::scope(|scope| -> Result<()> {
+    let result = std::thread::scope(|scope| -> Result<()> {
+        let _guard = StopOnPanic(&stop);
         let delivery = match (&webhook, outbox) {
             (Some(hook), Some(rx)) => {
                 let (ctx, stop) = (&ctx, &stop);
@@ -1070,6 +1173,7 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
             let info = info.clone();
             let (backfill, max) = (a.backfill_tiles, a.max_tiles_per_poll);
             handles.push(scope.spawn(move || -> Result<()> {
+                let _guard = StopOnPanic(stop);
                 let id = info.log_id.clone();
                 let r = Follower::new(info, &**src, ctx, out, backfill, max)
                     .and_then(|mut f| f.run(stop, poll));
@@ -1081,12 +1185,18 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
             }));
         }
         let mut status_due = Instant::now();
+        let mut guard_err = None;
         while handles.iter().any(|h| !h.is_finished()) {
             std::thread::sleep(Duration::from_millis(500));
             if Instant::now() >= status_due {
                 // A status that cannot be written goes stale, which brand-status reports.
                 let _ = status.write(&ctx);
                 status_due = Instant::now() + STATUS_EVERY;
+                if let Err(e) = ctx.check_own_certificates() {
+                    // As for a log: a local failure stops the run, rather than the check alone.
+                    stop.store(true, Ordering::Relaxed);
+                    guard_err.get_or_insert(e);
+                }
             }
             if a.duration_secs
                 .is_some_and(|d| t0.elapsed() >= Duration::from_secs(d))
@@ -1097,7 +1207,7 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
         let _ = status.write(&ctx);
         // Every follower has stopped, so `stop` is set and delivery ends too.
         stop.store(true, Ordering::Relaxed);
-        let mut first_err = None;
+        let mut first_err = guard_err;
         let joined = handles
             .into_iter()
             .map(|h| h.join())
@@ -1114,7 +1224,13 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
             }
         }
         first_err.map_or(Ok(()), Err)
-    })
+    });
+    if let Some(n) = ctx.guard.as_ref().map(Guard::waiting).filter(|n| *n > 0) {
+        eprintln!(
+            "{n} certificates wait for a signature; the next run reports those not signed for"
+        );
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1163,6 +1279,16 @@ mod tests {
         Watched::new(&s(&["acmecorp.com"]), &[]).unwrap()
     }
 
+    #[test]
+    fn an_own_name_that_is_no_host_name_is_still_an_own_certificate() {
+        let w = acme();
+        let a = classify(&w.engine(), &w, true, "mock", &one("a_b..acmecorp.com"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.kind, AlertKind::Own);
+        assert_eq!(a.own_names, s(&["a_b..acmecorp.com"]));
+    }
+
     fn one(name: &str) -> cybermesh_ct::Entry {
         let log = MockLog::build("mock.example/one", &entries(1, 0, &[(3, name)])).unwrap();
         log.entries(0).unwrap().0.swap_remove(3)
@@ -1209,6 +1335,48 @@ mod tests {
     }
 
     #[test]
+    fn a_certificate_nobody_signed_for_is_reported_across_restarts_and_with_no_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.json");
+        let key = cybermesh_crypto::SecretKey::from_seed(&[7; 32]).public_key();
+        let r = serde_json::json!({"network_id": "acme", "threshold": 1, "keys": [key.to_hex()]});
+        fs::write(&root, r.to_string()).unwrap();
+        let out = dir.path().join("out");
+        let open = |guarded: bool| {
+            let ctx = Ctx::open(&out, acme(), false).unwrap().quiet();
+            let list = dir.path().join("list.json");
+            ctx.with_guard(guarded.then(|| Guard::open(&list, &root, &out).unwrap()))
+        };
+        let names = [(3, "vpn.acmecorp.com"), (9, "acmecorp-login.net")];
+        let log = MockLog::build("mock.example/own", &entries(1, 0, &names)).unwrap();
+        let (info, src) = (
+            log.log_info("mock", "http://127.0.0.1/"),
+            Shared(Arc::new(RwLock::new(log))),
+        );
+        let stop = AtomicBool::new(false);
+        {
+            let ctx = open(true);
+            Follower::new(info, &src, &ctx, &out, 10, 10)
+                .unwrap()
+                .poll_once(&stop)
+                .unwrap();
+            ctx.check_own_certificates().unwrap();
+            // Within the grace period: only the lookalike, as `--no-own` asks.
+            assert_eq!(alerts(&out).len(), 1);
+        }
+        let late = now_ms() + crate::own_certs::GRACE_MS;
+        for _ in 0..2 {
+            let ctx = open(true);
+            ctx.guard.as_ref().unwrap().tick(&ctx, late).unwrap();
+        }
+        let a = alerts(&out);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[1].kind, AlertKind::Unauthorised);
+        assert!(a[1].text.contains("no valid signed list"), "{}", a[1].text);
+        assert!(events(&out).iter().any(|e| e.kind == "own_list_refused"));
+    }
+
+    #[test]
     fn reports_lookalikes_and_own_certificates_and_nothing_else() {
         let log = MockLog::build(
             "mock.example/brand",
@@ -1233,7 +1401,7 @@ mod tests {
             .map(|a| {
                 let names = match a.kind {
                     AlertKind::Lookalike => a.lookalike_names,
-                    AlertKind::Own => a.own_names,
+                    AlertKind::Own | AlertKind::Unauthorised => a.own_names,
                 };
                 (a.index, a.kind, names)
             })

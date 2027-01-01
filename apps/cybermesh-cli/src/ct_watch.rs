@@ -749,7 +749,7 @@ struct ProcessRecord {
 }
 
 /// Sets the stop flag if the owning thread panics, so the other logs stop too.
-struct StopOnPanic<'a>(&'a AtomicBool);
+pub(crate) struct StopOnPanic<'a>(pub(crate) &'a AtomicBool);
 
 impl Drop for StopOnPanic<'_> {
     fn drop(&mut self) {

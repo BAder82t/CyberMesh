@@ -23,8 +23,9 @@ use cybermesh_analysis::features::{HostParts, edit_distance, host_parts};
 use cybermesh_protocol::FindingCode;
 use serde::Serialize;
 
-use crate::brand_watch::{Alert, Watched, fmt_utc, lookalike};
+use crate::brand_watch::{Alert, AlertKind, Watched, fmt_utc, lookalike};
 use crate::ct_watch::now_ms;
+use crate::own_certs::{OwnKey, is_under};
 
 /// Suffixes whose registry resolves names that are not registered. Checked by hand on
 /// 2026-12-26: random unregistered names under `ph` and `net.ph` resolved to the same address.
@@ -152,6 +153,9 @@ pub struct Digest {
     pub left_out_as_high: usize,
     /// Names under a suffix that resolves unregistered names.
     pub wildcard_suffix: Option<Group>,
+    /// Certificates for the watched domains that the signed list does not sign for, as
+    /// brand-watch reported them.
+    pub unauthorised: Vec<String>,
     pub own_certificates: usize,
     pub own_names: BTreeSet<String>,
 }
@@ -496,6 +500,7 @@ pub fn digest<'a>(
         groups: Vec::new(),
         left_out_as_high: 0,
         wildcard_suffix: None,
+        unauthorised: Vec::new(),
         own_certificates: 0,
         own_names: BTreeSet::new(),
     };
@@ -523,6 +528,15 @@ pub fn digest<'a>(
             })
     };
     for (i, a) in alerts.into_iter().enumerate() {
+        if a.kind == AlertKind::Unauthorised {
+            // Its `OWN` or `LOOKALIKE` alert, if there is one, is counted below.
+            let ours = |k: &OwnKey| k.names.iter().any(|n| is_under(&watched.owned, n));
+            if a.own_key.as_ref().is_some_and(ours) {
+                d.alerts += 1;
+                d.unauthorised.push(a.text.clone());
+            }
+            continue;
+        }
         // Names on this certificate for this brand, by group: a certificate can carry several.
         let mut by_key: BTreeMap<Option<String>, Vec<Ranked>> = BTreeMap::new();
         for n in &a.lookalike_names {
@@ -637,7 +651,18 @@ fn group_line(g: &Group) -> String {
 }
 
 fn render(d: &Digest) -> String {
-    let mut o = format!(
+    let mut o = String::new();
+    if !d.unauthorised.is_empty() {
+        o += &format!(
+            "CHECK FIRST: {} certificates for your own domains that your signed list does not sign for\n",
+            d.unauthorised.len()
+        );
+        for t in &d.unauthorised {
+            o += &format!("  {t}\n");
+        }
+        o.push('\n');
+    }
+    o += &format!(
         "{} alerts in {} groups; showing {}\n",
         d.alerts,
         d.groups_total,
@@ -695,7 +720,6 @@ pub fn run(a: &BrandDigestArgs) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::brand_watch::AlertKind;
 
     fn acme() -> Watched {
         Watched::new(&["acmecorp.com".to_owned()], &[]).unwrap()
@@ -726,6 +750,7 @@ mod tests {
             seen_ms: t,
             risk_score_bp: 0,
             codes: Vec::new(),
+            own_key: None,
             confirmed_by: None,
         }
     }
@@ -914,6 +939,34 @@ mod tests {
         let d = digest(&w.engine(), &w, a.iter(), 10);
         assert_eq!((d.alerts, d.groups_total, d.own_certificates), (1, 1, 1));
         assert!(d.own_names.contains("vpn.acmecorp.com"));
+    }
+
+    #[test]
+    fn unauthorised_certificates_come_first_and_are_counted_once() {
+        let own = alert(1, &[], &["vpn.acmecorp.com"]);
+        let report = |name: &str| Alert {
+            kind: AlertKind::Unauthorised,
+            text: format!("UNAUTHORISED {name}"),
+            own_key: Some(OwnKey {
+                public_key_sha256: cybermesh_crypto::Digest::of(b"key"),
+                names: BTreeSet::from([name.to_owned()]),
+            }),
+            ..own.clone()
+        };
+        let lure = alert(2, &["acmecorp-login.com"], &[]);
+        let d = run_on(
+            &[
+                own.clone(),
+                lure,
+                report("*.acmecorp.com"),
+                report("www.other.example"),
+            ],
+            0,
+        );
+        assert_eq!(d.unauthorised, vec!["UNAUTHORISED *.acmecorp.com"]);
+        assert_eq!((d.alerts, d.own_certificates, d.groups_total), (3, 1, 1));
+        assert!(render(&d).starts_with("CHECK FIRST: 1 certificates"));
+        assert!(!render(&run_on(&[own], 0)).contains("CHECK FIRST"));
     }
 
     #[test]
