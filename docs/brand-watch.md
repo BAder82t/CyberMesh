@@ -210,7 +210,7 @@ It holds under these conditions:
 
 At the start, and in `status.json` and `brand-status`, `brand-watch` says for which operators every current log is followed and whether this condition is met. It also does so for logs chosen with `--log` or `--logs`, by their keys and not by their names.
 
-It downloads about 430 GB a day, or 40 Mbit/s all the time (estimated from samples on 2027-01-01; all operators together about 570 GB). It also finds more lookalikes, so there are more alerts to read. The logs of DigiCert and Cloudflare and some of TrustAsia have the older interface (RFC 6962), which gives at most 256 certificates per request. `brand-watch` reads up to 8 such blocks at the same time from these logs, and still checks and records them in order.
+It downloads about 430 GB a day, or 40 Mbit/s all the time (estimated from samples on 2027-01-01; all operators together about 570 GB). In the first 10 minutes of a run on a small server it used 18 % of one core and at most 156 MB of memory. The systemd unit allows one full core, so that it can catch up after an outage. It also finds more lookalikes, so there are more alerts to read. The logs of DigiCert and Cloudflare and some of TrustAsia have the older interface (RFC 6962), which gives at most 256 certificates per request. `brand-watch` reads up to 8 such blocks at the same time from these logs, and still checks and records them in order.
 
 ### How the default logs were chosen
 

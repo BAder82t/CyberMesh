@@ -20,7 +20,9 @@ Restart=on-failure
 RestartSec=30s
 
 # Resource limits (cgroup v2)
-CPUQuota=25%
+# At most one core. The default logs need about 3 % of one and --full-coverage about 18 %, but
+# in bursts, and more while catching up after an outage. CPUWeight and Nice let others go first.
+CPUQuota=100%
 CPUWeight=10
 Nice=10
 IOSchedulingClass=best-effort
