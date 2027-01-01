@@ -4,6 +4,7 @@
 
 mod anchor_cmd;
 mod brand_digest;
+mod brand_joined;
 mod brand_status;
 mod brand_watch;
 mod brand_watch_network;
