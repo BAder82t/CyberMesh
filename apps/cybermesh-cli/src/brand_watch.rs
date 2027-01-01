@@ -53,6 +53,7 @@ use cybermesh_protocol::FindingCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::brand_joined::{Joined, joined};
 use crate::ct_watch::{
     EventRecord, Head, Jsonl, Refusal, check_extends, fetch_checkpoint, now_ms, proven_entries,
     stop_on_signal,
@@ -385,19 +386,29 @@ fn brand_signal(engine: &Engine, name: &str) -> Signal {
 }
 
 /// Whether a name outside the watched domains impersonates the brand: the engine's brand
-/// signal for the name, or for the name with its hyphens removed. A name that becomes a
-/// watched name once its hyphens are removed (`acme-corp.com` for `acmecorp.com`) counts as a
-/// near-miss spelling.
+/// signal for the name, or for the name with its hyphens removed, or the brand joined to words
+/// that phishing pages use ([`joined`]). A name that becomes a watched name once its hyphens
+/// are removed (`acme-corp.com` for `acmecorp.com`) counts as a near-miss spelling.
 pub(crate) fn lookalike(engine: &Engine, watched: &Watched, name: &str) -> Signal {
     if let Some(s) = brand_signal(engine, name) {
         return Some(s);
     }
-    let v = dehyphenated(name)?;
-    if watched.is_owned(&v) {
-        let bp = u16::try_from(scoring::BRAND_LOOKALIKE).unwrap_or(u16::MAX);
-        return Some((bp, vec![FindingCode::BrandLookalike]));
+    let signal = |points: i32, code| Some((u16::try_from(points).unwrap_or(u16::MAX), vec![code]));
+    if let Some(v) = dehyphenated(name) {
+        if watched.is_owned(&v) {
+            return signal(scoring::BRAND_LOOKALIKE, FindingCode::BrandLookalike);
+        }
+        if let Some(s) = brand_signal(engine, &v) {
+            return Some(s);
+        }
     }
-    brand_signal(engine, &v)
+    match joined(&host_parts(name)?, &watched.brand.tokens)? {
+        Joined::Exact => signal(
+            scoring::BRAND_IMPERSONATION,
+            FindingCode::BrandImpersonation,
+        ),
+        Joined::NearMiss => signal(scoring::BRAND_LOOKALIKE, FindingCode::BrandLookalike),
+    }
 }
 
 /// The risk score and finding codes of a name that impersonates the brand, or `None`.
@@ -1297,6 +1308,33 @@ mod tests {
                 .unwrap()
                 .kind,
             AlertKind::Own
+        );
+    }
+
+    #[test]
+    fn brands_joined_to_words_are_alerted() {
+        let codes = |domain: &str, name: &str| {
+            let w = Watched::new(&s(&[domain]), &[]).unwrap();
+            classify(&w.engine(), &w, true, "mock", &one(name))
+                .unwrap()
+                .map(|a| (a.kind, a.codes))
+        };
+        // The engine alone misses both.
+        let w = Watched::new(&s(&["asda.com"]), &[]).unwrap();
+        assert!(brand_signal(&w.engine(), "asdalogin.net").is_none());
+        assert_eq!(
+            codes("asda.com", "asdalogin.net"),
+            Some((AlertKind::Lookalike, vec![FindingCode::BrandImpersonation]))
+        );
+        assert_eq!(
+            codes("paypal.com", "apypallogin.net"),
+            Some((AlertKind::Lookalike, vec![FindingCode::BrandLookalike]))
+        );
+        assert_eq!(codes("ing.com", "onlinebanking.net"), None);
+        // A watched domain's own names stay the organisation's own.
+        assert_eq!(
+            codes("asda.com", "asdalogin.asda.com").map(|c| c.0),
+            Some(AlertKind::Own)
         );
     }
 

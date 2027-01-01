@@ -20,13 +20,35 @@ A run of 90 seconds on 2026-12-09 for `paypal.com` started 40 tiles before the e
 
 | Alert | Certificate | Notes |
 |---|---|---|
-| `LOOKALIKE` | A name the engine flags for the brand: the brand token outside the watched domains (`acmecorp.example.net`), a near-miss spelling (`acmec0rp-login.com`) or a homograph | The same brand signals `cybermesh ct watch` records, the signal level of the [CT evaluation](ct-evaluation.md). Names are also checked with the hyphens in their labels removed, which the engine alone does not do: `acme-corp-login.net` for the token `acmecorp`, and `acme-corp.com` when `acmecorp.com` is watched |
+| `LOOKALIKE` | A name the engine flags for the brand: the brand token outside the watched domains (`acmecorp.example.net`), a near-miss spelling (`acmec0rp-login.com`) or a homograph | The same brand signals `cybermesh ct watch` records, the signal level of the [CT evaluation](ct-evaluation.md). Names are also checked with the hyphens in their labels removed, which the engine alone does not do: `acme-corp-login.net` for the token `acmecorp`, and `acme-corp.com` when `acmecorp.com` is watched. Brands joined to words such as `login` are checked too ([below](#short-and-misspelled-brands)) |
 | `OWN` | A name under a watched domain (`vpn.example.com`) | The organisation's own certificates appear here too. One it did not request may mean someone else obtained a certificate for its names. `--no-own` turns these off |
 
 - **The brand.** Each `--domain` must be a registrable domain (`example.com`, not `www.example.com`); its subdomains are covered. The label before the public suffix, without hyphens, becomes a brand token (`my-shop.co.uk` gives `myshop`). `--brand-token` adds more, of at least 3 characters of `a-z` and `0-9`. An internationalised domain (`bücher.de`) gives no token, so one has to be given.
 - **Once per certificate.** A certificate appears as a precertificate and a certificate, often in several logs. Both carry the same issuer and serial number (RFC 6962 §3.2), and each certificate is alerted once, also across restarts.
 - **Each alert** carries the matching names, every name on the certificate (up to 50), the issuer, the serial number, the validity period, the log, the entry index and the time it was logged.
 - **Start.** A new run starts at each log's current end. `--backfill-tiles N` starts N tiles (256 certificates each) earlier.
+
+### Short and misspelled brands
+
+The engine finds a brand of 6 or more characters anywhere in a name, and its misspellings when they stand alone between dots and hyphens. A shorter brand it finds only as a whole word, because short brands are part of many ordinary words. `brand-watch` and `brand-digest` also look for brands joined to other words:
+
+| Brand | Found | Not found |
+|---|---|---|
+| 3 to 5 characters (`asda`) | `asda-login.net`, `asdalogin.net`, `myasda.net`, `asda24.net`, `a5dalogin.net` | misspellings (`adsa-login.net`), and joined to a word not in the list (`asdaxq.net`) |
+| 6 or more (`paypal`) | `mypaypalx.net`, `apypal-login.net`, `apypallogin.net` | a misspelling joined to a word not in the list (`apypalxq.net`) |
+
+The list has about 130 words that phishing pages put next to a brand, mostly English. For a brand of 4 or 5 characters, a strong word such as `login` or `support` at one end is enough (`asdaxqlogin.net`). A brand of 3 characters that is also a word ending, such as `ing`, counts only at the start of a word. Misspellings of short brands are left out on purpose: one letter away from `apple` and `citi` are `ample` and `city`.
+
+The rules were chosen on one half of the data below and then run once on the other half, with 32 brands that were used for the choice and 32 that were not. The names come from a public list of phishing names of November 2026 and from the million most linked domains.
+
+| 2027-01-01, second half | Names | Flagged before | Added |
+|---|---|---|---|
+| Phishing names, 32 brands of 3 to 5 characters | 194,979 | 4,260 | 707 |
+| Phishing names, 32 longer brands | 194,979 | 13,589 | 201 |
+| Popular domains, short brands | 500,453 | 285 | 60 |
+| Popular domains, longer brands | 500,453 | 579 | 16 |
+
+Many of the 60 are the brands' own domains in other countries, which a brand's owner would watch as well. In a sample of 74,271 certificates from public logs, the short brands had 7 more alerts than the 28 before, and the longer ones 1 more than 3,964. That sample is too small to tell how many more alerts a day one brand gets. Network mode uses the engine alone and does not find these names.
 
 ## Output
 
@@ -169,5 +191,6 @@ Network mode needs verifiers that list the brand in `confirm_brands` ([ct-monito
 - **The default list expires.** The default logs are the 2027h1, 2027h2 and 2028h1 shards of Willow, Sycamore and Tuscolo. Each shard only takes certificates that expire in its half of the year. The last shards of Willow and Sycamore take certificates that expire before 2028-06-15 and 2028-06-14, and the last one of Tuscolo before 2028-07-01. A new 90-day certificate from around March 2028 will expire after these dates and go to a 2028h2 shard. This will be missed until a new log list is given.
 - **Tuscolo limits clients that give no contact address.** It refuses some of their requests with status 429 and asks for an address. In a run of two hours on 2026-12-31, `brand-watch` without an address followed the 2027h1 and 2027h2 shards and was never refused. A longer run, several instances behind one address, or catching up after an outage has not been tested. A refusal is written to `events.jsonl` and the tiles are tried again at the next poll. `--log-contact` gives an address ([above](#contact-address-for-the-logs)).
 - **Names only.** Matching works on names only. Lookalikes using other words would be missed as well as names hidden behind a wildcard certificate.
+- **Short brands.** Misspellings of brands shorter than 6 characters are not found, except digits for letters ([above](#short-and-misspelled-brands)).
 - **Common words.** Short tokens or ordinary words will give many alerts. This is because all names that have this word as a part will match. A warning is printed for tokens shorter than 5 characters.
 - **One party.** No second organisation is checking these alerts. Network mode adds that check.
