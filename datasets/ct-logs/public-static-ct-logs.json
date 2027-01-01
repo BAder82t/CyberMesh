@@ -54,5 +54,26 @@
     "monitoring_url": "https://mon.sycamore.ct.letsencrypt.org/2028h1/",
     "origin": "log.sycamore.ct.letsencrypt.org/2028h1",
     "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaQnfbBFBTK5HQP/VclILJBM+XaMfpGxuel793+IkpNv2DmHR55rR1t61qHp7DOvQq5gciEnkbTsWYPW9nii66g=="
+  },
+  {
+    "log_id": "geomys-tuscolo-2027h1",
+    "description": "Geomys Tuscolo 2027h1 (static CT API). Listed in Google's CT log list v3 on 2026-12-31 (log list v105.7); key and origin from that list. Takes certificates that expire from 2027-01-01 until before 2027-07-01.",
+    "monitoring_url": "https://tuscolo2027h1.skylight.geomys.org/",
+    "origin": "tuscolo2027h1.sunlight.geomys.org",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOYwwGoaNpZ/SQW0VNGICP7wGRQsSeEowTRl4DPSdPjSkO/+ouvFH78I8sQTR3FWPZDScALbclBqnqL0ptY8beA=="
+  },
+  {
+    "log_id": "geomys-tuscolo-2027h2",
+    "description": "Geomys Tuscolo 2027h2 (static CT API). Listed in Google's CT log list v3 on 2026-12-31 (log list v105.7); key and origin from that list. Takes certificates that expire from 2027-07-01 until before 2028-01-01.",
+    "monitoring_url": "https://tuscolo2027h2.skylight.geomys.org/",
+    "origin": "tuscolo2027h2.sunlight.geomys.org",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIAz2gOD7wIptaiLTnmR4k7AQwp5kFmqmGHY/8JmMJxaSHyAipoFA/YSBCTX7ZowxIkSKpZYGlqLtdLVcLWDS5w=="
+  },
+  {
+    "log_id": "geomys-tuscolo-2028h1",
+    "description": "Geomys Tuscolo 2028h1 (static CT API). Listed in Google's CT log list v3 on 2026-12-31 (log list v105.7); key and origin from that list. Takes certificates that expire from 2028-01-01 until before 2028-07-01.",
+    "monitoring_url": "https://tuscolo2028h1.skylight.geomys.org/",
+    "origin": "tuscolo2028h1.sunlight.geomys.org",
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoCrY9Jw/QWI36H+7Y8UlXfNOxk2Atg3H3nXSqLKz52sV4RV9ERRq/IjD4uSP/k5xCT+4nHCjAL8kRjGUeslejw=="
   }
 ]

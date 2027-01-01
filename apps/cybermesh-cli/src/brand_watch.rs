@@ -59,9 +59,14 @@ use crate::ct_watch::{
 };
 use crate::util::{read_json, write, write_json};
 
-/// The public static CT logs the CT evaluation followed (keys and origins from Google's log
-/// list). Used when `--logs` is not given.
-const DEFAULT_LOGS: &str = include_str!("../../../datasets/ct-logs/public-static-ct-logs.json");
+/// Public static CT logs (keys and origins from Google's log list). Used when `--logs` is not
+/// given.
+const BUILT_IN_LOGS: &str = include_str!("../../../datasets/ct-logs/public-static-ct-logs.json");
+
+/// Logs of the built-in list that are followed only if `--log` names them. ParcelYard adds few
+/// certificates to the other defaults and costs more to download than any of them
+/// (docs/brand-watch.md, "Cost").
+const NOT_BY_DEFAULT: [&str; 2] = ["google-parcelyard-2027h1", "google-parcelyard-2027h2"];
 
 /// How often `status.json` is written.
 const STATUS_EVERY: Duration = Duration::from_secs(10);
@@ -91,9 +96,9 @@ pub struct BrandWatchArgs {
     /// An extra brand token: at least 3 characters of `a-z` and `0-9`. Repeat for several.
     #[arg(long = "brand-token")]
     pub tokens: Vec<String>,
-    /// CT log list, in the format of `datasets/ct-logs/*.json`. Default: the 2027h1 and 2027h2
-    /// shards of Let's Encrypt Willow and Sycamore and Google ParcelYard, and the 2028h1 shards
-    /// of Willow and Sycamore (static CT API).
+    /// CT log list, in the format of `datasets/ct-logs/*.json`. Default: the 2027h1, 2027h2 and
+    /// 2028h1 shards of Let's Encrypt Willow and Sycamore and Geomys Tuscolo (static CT API).
+    /// `--log google-parcelyard-2027h1` and `-2027h2` can be named too.
     #[arg(long)]
     pub logs: Option<PathBuf>,
     /// Follow only this log id from the list. Repeat for several.
@@ -943,11 +948,12 @@ impl<'a> Follower<'a> {
     }
 }
 
-/// The logs to follow: `--logs` or the built-in list, narrowed by `--log`.
+/// The logs to follow: those `--log` names in the `--logs` file or the built-in list, or, if
+/// it names none, the whole file or the defaults of the built-in list.
 fn select_logs(list: Option<&Path>, ids: &[String]) -> Result<Vec<CtLogInfo>> {
     let all: Vec<CtLogInfo> = match list {
         Some(p) => read_json(p)?,
-        None => serde_json::from_str(DEFAULT_LOGS).context("built-in log list")?,
+        None => serde_json::from_str(BUILT_IN_LOGS).context("built-in log list")?,
     };
     let mut seen = BTreeSet::new();
     for l in &all {
@@ -960,7 +966,13 @@ fn select_logs(list: Option<&Path>, ids: &[String]) -> Result<Vec<CtLogInfo>> {
         if all.is_empty() {
             bail!("the log list is empty");
         }
-        return Ok(all);
+        if list.is_some() {
+            return Ok(all);
+        }
+        return Ok(all
+            .into_iter()
+            .filter(|l| !NOT_BY_DEFAULT.contains(&l.log_id.as_str()))
+            .collect());
     }
     let mut out: Vec<CtLogInfo> = Vec::new();
     for id in ids {
@@ -1555,19 +1567,14 @@ mod tests {
     fn log_selection_refuses_duplicates_and_unknown_ids() {
         let all = select_logs(None, &[]).unwrap();
         let ids: BTreeSet<&str> = all.iter().map(|l| l.log_id.as_str()).collect();
-        let mut expected: BTreeSet<String> = [
+        let expected: BTreeSet<String> = [
             "letsencrypt-willow",
             "letsencrypt-sycamore",
-            "google-parcelyard",
+            "geomys-tuscolo",
         ]
         .iter()
-        .flat_map(|log| ["2027h1", "2027h2"].map(|half| format!("{log}-{half}")))
+        .flat_map(|log| ["2027h1", "2027h2", "2028h1"].map(|half| format!("{log}-{half}")))
         .collect();
-        // Google's list has no ParcelYard 2028h1 shard yet (log list v100.1).
-        expected.extend([
-            "letsencrypt-willow-2028h1".into(),
-            "letsencrypt-sycamore-2028h1".into(),
-        ]);
         assert_eq!(ids, expected.iter().map(String::as_str).collect());
         for l in &all {
             l.validate().unwrap();
@@ -1576,12 +1583,20 @@ mod tests {
         let one = select_logs(None, &[id.clone(), id.clone()]).unwrap();
         assert_eq!(one.len(), 1);
         assert!(select_logs(None, &s(&["no-such-log"])).is_err());
+        // Not followed by default, but still in the list for those who name it.
+        for id in NOT_BY_DEFAULT {
+            assert_eq!(select_logs(None, &s(&[id])).unwrap()[0].log_id, id);
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("logs.json");
         fs::write(&p, serde_json::to_vec(&[&all[0], &all[0]]).unwrap()).unwrap();
         let e = select_logs(Some(&p), &[]).unwrap_err();
         assert!(e.to_string().contains("appears twice"), "{e}");
+        // A list the user gives is followed whole.
+        let parcelyard = select_logs(None, &s(&[NOT_BY_DEFAULT[0]])).unwrap();
+        fs::write(&p, serde_json::to_vec(&parcelyard).unwrap()).unwrap();
+        assert_eq!(select_logs(Some(&p), &[]).unwrap(), parcelyard);
     }
 
     #[test]

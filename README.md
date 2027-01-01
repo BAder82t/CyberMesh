@@ -45,7 +45,7 @@ cargo run --release -p cybermesh-cli -- brand-watch --domain example.com
 
 `cybermesh brand-digest --domain example.com` then groups the alerts and lists the likeliest phishing first.
 
-What it reports, what it costs (about 45 GB of downloads a day for the default logs) and what it misses: [docs/brand-watch.md](docs/brand-watch.md).
+What it reports, what it costs (about 36 GB of downloads a day for the default logs) and what it misses: [docs/brand-watch.md](docs/brand-watch.md).
 
 ### The whole network on one machine
 
