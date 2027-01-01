@@ -66,6 +66,50 @@ pub fn pem_certificate_summary(pem: &[u8]) -> Result<CertSummary, CtError> {
     Ok(summary(&cert.tbs_certificate))
 }
 
+/// What a certificate request asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestSummary {
+    /// SHA-256 of the DER `SubjectPublicKeyInfo`, the same as in the certificate.
+    pub public_key_sha256: [u8; 32],
+    /// As [`certificate_dns_names`].
+    pub names: Vec<(String, bool)>,
+}
+
+/// The key and names of a PEM certificate request. An authority may add or leave out names.
+pub fn pem_request_summary(pem: &[u8]) -> Result<RequestSummary, CtError> {
+    let bad = |e: String| CtError::Malformed(format!("PEM certificate request: {e}"));
+    let (_, block) = parse_x509_pem(pem).map_err(|e| bad(e.to_string()))?;
+    if !block.label.ends_with("CERTIFICATE REQUEST") {
+        return Err(bad(format!("found {}", block.label)));
+    }
+    let (_, r) =
+        X509CertificationRequest::from_der(&block.contents).map_err(|e| bad(e.to_string()))?;
+    let info = &r.certification_request_info;
+    let mut names: Vec<String> = Vec::new();
+    for cn in info.subject.iter_common_name() {
+        names.push(cn.as_str().map_err(|e| bad(e.to_string()))?.to_owned());
+    }
+    for e in r.requested_extensions().into_iter().flatten() {
+        match e {
+            ParsedExtension::SubjectAlternativeName(san) => {
+                for n in &san.general_names {
+                    match n {
+                        GeneralName::DNSName(s) => names.push((*s).to_owned()),
+                        GeneralName::Invalid(..) => return Err(bad("unreadable name".into())),
+                        _ => {}
+                    }
+                }
+            }
+            ParsedExtension::ParseError { error } => return Err(bad(error.to_string())),
+            _ => {}
+        }
+    }
+    Ok(RequestSummary {
+        public_key_sha256: Sha256::digest(info.subject_pki.raw).into(),
+        names: tidy(names),
+    })
+}
+
 fn summary(tbs: &TbsCertificate<'_>) -> CertSummary {
     CertSummary {
         names: dns_names(tbs, usize::MAX),
@@ -125,6 +169,11 @@ fn dns_names(tbs: &TbsCertificate<'_>, max: usize) -> Vec<(String, bool)> {
             }
         }
     }
+    tidy(names)
+}
+
+/// Lower case, without trailing dots, wildcards told apart, sorted and each once.
+fn tidy(names: Vec<String>) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = names
         .into_iter()
         .map(|n| {
@@ -202,6 +251,19 @@ mod tests {
         // Mock certificates share one key, so rcgen gives them the same serial; their issuers
         // (self-signed, named after the first name) differ.
         assert_ne!(p.issuer, s.issuer);
+    }
+
+    #[test]
+    fn a_request_gives_the_key_and_names_of_its_certificate() {
+        let names = ["example.com".to_owned(), "*.Example.com".to_owned()];
+        let (request, certificate) = crate::mock::request_and_certificate(&names).unwrap();
+        let asked = pem_request_summary(request.as_bytes()).unwrap();
+        let got = pem_certificate_summary(certificate.as_bytes()).unwrap();
+        assert_eq!(asked.public_key_sha256, got.public_key_sha256);
+        assert_eq!(asked.names, got.names);
+        assert_eq!(asked.names.len(), 2);
+        assert!(pem_request_summary(certificate.as_bytes()).is_err());
+        assert!(pem_certificate_summary(request.as_bytes()).is_err());
     }
 
     #[test]

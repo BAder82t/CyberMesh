@@ -124,6 +124,17 @@ fn cert_der(key: &KeyPair, names: &[String]) -> Result<Vec<u8>, CtError> {
     Ok(cert.der().to_vec())
 }
 
+/// A certificate request and a certificate with the same new key and `names`, in PEM form.
+pub fn request_and_certificate(names: &[String]) -> Result<(String, String), CtError> {
+    let bad = |e: rcgen::Error| CtError::Malformed(format!("rcgen: {e}"));
+    let key = KeyPair::generate().map_err(bad)?;
+    let mut params = CertificateParams::new(names.to_vec()).map_err(bad)?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let request = params.serialize_request(&key).map_err(bad)?;
+    let certificate = params.self_signed(&key).map_err(bad)?;
+    Ok((request.pem().map_err(bad)?, certificate.pem()))
+}
+
 fn tbs_of(der: &[u8]) -> Result<Vec<u8>, CtError> {
     let (_, cert) =
         X509Certificate::from_der(der).map_err(|e| CtError::Malformed(e.to_string()))?;

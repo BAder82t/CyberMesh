@@ -34,6 +34,8 @@ cybermesh-protocol.workspace = true
 cybermesh-verifier.workspace = true
 flate2.workspace = true
 hex.workspace = true
+# CAA lookups validated with DNSSEC, for `own-certs check-dns` (already in the tree through libp2p).
+hickory-resolver = { version = "0.26.3", default-features = false, features = ["system-config", "tokio", "dnssec-ring"] }
 psl.workspace = true
 serde.workspace = true
 serde_json.workspace = true

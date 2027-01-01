@@ -71,13 +71,35 @@ cybermesh brand-watch --domain example.com \
 ```
 
 - **What is compared.** The SHA-256 of the certificate's public key has to be in the list, and every name of the certificate under a watched domain has to be signed for that key. A wildcard covers only the same wildcard: a key signed for `*.example.com` is not signed for `pay.example.com`. Certificates that also carry a lookalike are checked too, and `--no-own` does not turn the check off.
-- **Time to sign.** A certificate is logged before the organisation receives it, so an alert comes only if the list does not cover the certificate 15 minutes after it was seen. The list is read again when it changes, and no restart is needed. `own-certs add` can run as the deploy hook of an ACME client.
+- **Time to sign.** A certificate is logged before the organisation receives it, so by default an alert comes only if the list does not cover the certificate 15 minutes after it was seen. The list is read again when it changes, and no restart is needed. `own-certs add` can run as the deploy hook of an ACME client.
+- **Sign first, and wait for nothing.** The organisation has the key before it requests the certificate. `own-certs add --csr request.pem` signs for the key and names of a certificate request. If every key is signed for in this way, and the list reaches the watch machine before the request goes out, `--own-certs-wait 0` reports any other certificate within about 10 seconds of it being read from the log. An authority that adds names to the request (some add `www.`) causes an alert, unless these names are in the request too.
 - **Old lists.** Each change raises the list's sequence number. An older list, or other content with the same number, is refused, also after a restart. The list expires (`--valid-days`, 90 by default), and `own-certs add` without `--cert` renews it. An event announces the expiry up to 7 days before.
 - **No valid list.** If the list is missing, expired or refused, nothing is signed for: every new certificate for the watched domains is reported, with that reason. A list accepted earlier in the same run stays in use until it expires. Lookalike alerts go on as usual.
 - **Several signers.** `own-certs init --threshold 2` with several `--public-key` needs two signatures for each list. `own-certs add --out next.json` makes the proposal, and the second signer runs `own-certs co-sign --current own-certs.json`, which prints the new list and what it changes. A thief of one key can then not sign alone, as long as the second signer reads the changes.
 - **Taking a key off.** `own-certs add --remove sha256:…` takes a public key off the list. Certificates logged later with that key are reported. Those logged before are not checked again. `own-certs show` prints a verified list. Beside each signing key, a file ending in `.own-certs-newest` holds the number of the newest complete list, so that an old list put in its place does not bring the key back. When several signers keep their keys apart, each file knows only the lists its own key signed or built on.
 
-What it does not do:
+### Locking the DNS to one account
+
+The list reports certificates. A CAA record in the DNS can prevent them: it names the certificate authorities that may issue for a domain. With the `accounturi` parameter ([RFC 8657](https://www.rfc-editor.org/rfc/rfc8657)) only one account at the authority may, so passing a domain check is not enough without that account's key. All publicly trusted authorities have to follow the parameter from 2027-03-15 ([ballot SC-098v2](https://cabforum.org/2026/05/13/ballot-sc098v2-process-rfc-8657-caa-parameters/)); before that, ask the authority.
+
+```
+example.com.  CAA 0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/12345"
+example.com.  CAA 0 issuewild ";"
+```
+
+Whoever controls the DNS can change this record. So the organisation signs the values it expects, and `check-dns` compares them with the DNS:
+
+```bash
+cybermesh own-certs add --list own-certs.json --root own-certs-root.json --key own-certs.key \
+  --caa 'letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/12345'
+cybermesh own-certs check-dns --list own-certs.json --root own-certs-root.json
+```
+
+It checks the names in the list, their registrable domains, and any `--domain`, in the way an authority does: the records of the name itself or of the closest parent that has some. Parameter names have to be in lower case with no spaces around `=`, because an authority that does not recognise `AccountURI` ignores the limit. It exits with 1 if a record allows anything that is not signed for, if nothing limits who may issue, or if a name cannot be checked, so a timer can run it like `brand-status`. Answers are validated with DNSSEC from the root, whatever resolver gives them. `--require-dnssec` also fails if any step to the record, including the answer that a name has none of its own, is not signed with DNSSEC. Someone on the network could forge such an answer. Some resolvers, often those of home routers, leave out the data this needs; `--resolver IP` asks another one.
+
+The lock does not hold for a subdomain that has CAA records of its own or is an alias (CNAME) for a name that has some. A forgotten alias to a service that someone else can take over is such a case. `check-dns` finds this only for names it is told about, and the signed list reports the certificate. Whoever runs the DNS of a name, or of a name it is an alias for, can also give the check one answer and an authority another; DNSSEC does not prevent that if they hold the zone's keys. The lock also rests on the authorities following the rules.
+
+### What the signed list does not do
 
 - It reports a certificate after it was issued. It does not stop the issuing or revoke anything.
 - It sees only the followed logs, and only what is scanned while `--own-certs` is given. A certificate read in an earlier run without it is not checked later. One that waits for a signature when the process stops is reported by the next run with `--own-certs`.

@@ -14,24 +14,29 @@
 //! silence.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, bail};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
+use cybermesh_analysis::features::host_parts;
+use cybermesh_analysis::normalize_domain;
 use cybermesh_crypto::{Digest, Envelope, PublicKey, SecretKey, canonical};
-use cybermesh_ct::names::{CertSummary, pem_certificate_summary};
+use cybermesh_ct::names::{CertSummary, pem_certificate_summary, pem_request_summary};
 use cybermesh_protocol::GovernanceRoot;
 use serde::{Deserialize, Serialize};
 
 use crate::brand_watch::{Alert, AlertKind, Ctx, fmt_utc, printable};
+use crate::caa;
 use crate::util::{self, read, read_json, write, write_json};
 
 /// Separates these signatures from every other message signed with the same kind of key.
 const PAYLOAD_TYPE: &str = "application/vnd.cybermesh.own-certificates+json;v=1";
 const VERSION: u16 = 1;
-/// A certificate is logged before the organisation has it, so the list may follow this much
-/// later (milliseconds).
+/// A certificate is logged before the organisation has it, so by default the list may follow
+/// this much later (milliseconds).
+#[cfg(test)]
 pub const GRACE_MS: u64 = 15 * 60 * 1000;
 /// Largest signed list read.
 const MAX_LIST_BYTES: usize = 16 << 20;
@@ -41,6 +46,9 @@ const SKEW_SECS: u64 = 300;
 const EXPIRES_SOON_SECS: u64 = 7 * 86_400;
 /// `own-certs add` drops certificates that expired longer ago than this (seconds).
 const DROP_AFTER_SECS: i64 = 30 * 86_400;
+/// No publicly trusted certificate may be valid for longer. Stands in for the expiry of one
+/// that is not issued yet.
+const MAX_LIFETIME_SECS: i64 = 398 * 86_400;
 
 /// One public key and the names the organisation uses it for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +73,10 @@ pub struct OwnCertificates {
     pub issued_at: u64,
     pub expires_at: u64,
     pub certificates: Vec<SignedKey>,
+    /// The only CAA values that the DNS of these names may have, as `caa::canonical` writes
+    /// them. Empty: the DNS is not checked.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub caa: BTreeSet<String>,
 }
 
 /// A list whose signatures were verified, by public key.
@@ -107,6 +119,13 @@ impl OwnCertificates {
             .all(|n| is_plain(n))
         {
             bail!("the list has names with spaces or characters that are not ASCII");
+        }
+        if !l
+            .caa
+            .iter()
+            .all(|v| caa::canonical(v).is_ok_and(|c| c == *v))
+        {
+            bail!("the list has a CAA value that cannot be read");
         }
         Ok((l, Digest::of(&payload)))
     }
@@ -243,6 +262,7 @@ pub struct Guard {
     list_path: PathBuf,
     state_path: PathBuf,
     root: GovernanceRoot,
+    wait_ms: u64,
     inner: Mutex<Inner>,
 }
 
@@ -260,7 +280,7 @@ pub(crate) fn unauthorised_key(a: &Alert) -> Option<String> {
 impl Guard {
     /// Reads the root, which has to be usable, and this run's state. The list is read by
     /// [`Self::tick`]: one that is missing or refused does not stop the watch.
-    pub fn open(list: &Path, root: &Path, out: &Path) -> Result<Self> {
+    pub fn open(list: &Path, root: &Path, out: &Path, wait_ms: u64) -> Result<Self> {
         let r: GovernanceRoot = read_json(root)?;
         if r.threshold == 0 || usize::from(r.threshold) > r.keys.len() {
             bail!("{}: threshold out of range", root.display());
@@ -275,6 +295,7 @@ impl Guard {
             list_path: list.to_owned(),
             state_path,
             root: r,
+            wait_ms,
             inner: Mutex::new(Inner {
                 list: None,
                 last_read: None,
@@ -346,7 +367,7 @@ impl Guard {
             };
             match Self::objection(inner.list.as_ref(), own, now_ms / 1000) {
                 None => done.push(key.clone()),
-                Some(why) if now_ms.saturating_sub(p.first_seen_ms) >= GRACE_MS => {
+                Some(why) if now_ms.saturating_sub(p.first_seen_ms) >= self.wait_ms => {
                     // On disk before the certificate stops being pending: a crash in between
                     // does not lose it, and the seen key keeps it from being repeated.
                     ctx.report(&unauthorised(&p.alert, own, &why, now_ms))?;
@@ -472,6 +493,42 @@ fn unauthorised(a: &Alert, own: &OwnKey, why: &str, now_ms: u64) -> Alert {
     }
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct AddArgs {
+    /// The signed list. Created if it does not exist.
+    #[arg(long)]
+    list: PathBuf,
+    #[arg(long)]
+    root: PathBuf,
+    /// A certificate in PEM form; of a chain, the first one counts. Repeat for several.
+    #[arg(long = "cert")]
+    certs: Vec<PathBuf>,
+    /// A certificate request in PEM form, to sign for its key before the certificate exists.
+    /// Repeat for several.
+    #[arg(long = "csr")]
+    requests: Vec<PathBuf>,
+    /// Public keys (SHA-256, as an alert shows them) to take off the list.
+    #[arg(long = "remove")]
+    remove: Vec<String>,
+    /// A CAA value that the DNS may have, for example
+    /// `letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/12345`.
+    /// Repeat for several. They replace those in the list. `own-certs check-dns` compares them
+    /// with the DNS.
+    #[arg(long = "caa")]
+    caa: Vec<String>,
+    /// Take all CAA values off the list.
+    #[arg(long, conflicts_with = "caa")]
+    no_caa: bool,
+    /// A key file of the root. Repeat for several.
+    #[arg(long = "key", required = true)]
+    keys: Vec<PathBuf>,
+    #[arg(long, default_value_t = 90)]
+    valid_days: u32,
+    /// Write the new list here instead of over `--list`. Needed if more keys have to sign.
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum OwnCertsCmd {
     /// Create the root file that names the keys which sign the list. `brand-watch` needs it;
@@ -491,28 +548,8 @@ pub enum OwnCertsCmd {
         out: PathBuf,
     },
     /// Sign for certificates: adds their public keys and names, and gives the list a new
-    /// sequence and expiry. Without `--cert` it only renews the list.
-    Add {
-        /// The signed list. Created if it does not exist.
-        #[arg(long)]
-        list: PathBuf,
-        #[arg(long)]
-        root: PathBuf,
-        /// A certificate in PEM form; of a chain, the first one counts. Repeat for several.
-        #[arg(long = "cert")]
-        certs: Vec<PathBuf>,
-        /// Public keys (SHA-256, as an alert shows them) to take off the list.
-        #[arg(long = "remove")]
-        remove: Vec<String>,
-        /// A key file of the root. Repeat for several.
-        #[arg(long = "key", required = true)]
-        keys: Vec<PathBuf>,
-        #[arg(long, default_value_t = 90)]
-        valid_days: u32,
-        /// Write the new list here instead of over `--list`. Needed if more keys have to sign.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
+    /// sequence and expiry. Without `--cert` or `--csr` it only renews the list.
+    Add(AddArgs),
     /// Add a signature to a list that needs more. Prints what is being signed.
     CoSign {
         #[arg(long)]
@@ -526,6 +563,24 @@ pub enum OwnCertsCmd {
         key: PathBuf,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Check that the DNS allows only the certificate authorities that the list signs for
+    /// (CAA records). Exits with 1 if not.
+    CheckDns {
+        #[arg(long)]
+        list: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+        /// Also check this name. The names in the list and their domains are always checked.
+        #[arg(long = "domain")]
+        domains: Vec<String>,
+        /// The DNS resolver to ask, by default the system's. Its answers are validated here.
+        /// Repeat for several.
+        #[arg(long = "resolver", value_name = "IP")]
+        resolvers: Vec<IpAddr>,
+        /// Also fail for names whose records are not signed with DNSSEC.
+        #[arg(long)]
+        require_dnssec: bool,
     },
     /// Verify a signed list and print it.
     Show {
@@ -546,6 +601,9 @@ fn print_list(l: &OwnCertificates) {
     for c in &l.certificates {
         let names: Vec<&str> = c.names.iter().map(String::as_str).collect();
         println!("{} {}", c.public_key_sha256, names.join(" "));
+    }
+    for v in &l.caa {
+        println!("CAA {v}");
     }
 }
 
@@ -580,23 +638,7 @@ pub fn run(c: OwnCertsCmd) -> Result<()> {
                 },
             )
         }
-        OwnCertsCmd::Add {
-            list,
-            root,
-            certs,
-            remove,
-            keys,
-            valid_days,
-            out,
-        } => add(
-            &list,
-            &root,
-            &certs,
-            &remove,
-            &keys,
-            valid_days,
-            out.as_deref(),
-        ),
+        OwnCertsCmd::Add(a) => add(&a),
         OwnCertsCmd::CoSign {
             list,
             root,
@@ -604,6 +646,13 @@ pub fn run(c: OwnCertsCmd) -> Result<()> {
             key,
             out,
         } => co_sign(&list, &root, current.as_deref(), &key, &out),
+        OwnCertsCmd::CheckDns {
+            list,
+            root,
+            domains,
+            resolvers,
+            require_dnssec,
+        } => check_dns(&list, &root, &domains, &resolvers, require_dnssec),
         OwnCertsCmd::Show { list, root } => {
             let root: GovernanceRoot = read_json(&root)?;
             let env = Envelope::parse(&read(&list)?, MAX_LIST_BYTES)?;
@@ -700,20 +749,88 @@ fn changes(old: &OwnCertificates, new: &OwnCertificates) -> String {
     };
     let (a, b) = (pairs(old), pairs(new));
     let gone = a.difference(&b).map(|(k, n)| format!("- {k} {n}\n"));
-    gone.chain(b.difference(&a).map(|(k, n)| format!("+ {k} {n}\n")))
-        .collect()
+    let added = b.difference(&a).map(|(k, n)| format!("+ {k} {n}\n"));
+    let caa_gone = old.caa.difference(&new.caa).map(|v| format!("- CAA {v}\n"));
+    let caa_added = new.caa.difference(&old.caa).map(|v| format!("+ CAA {v}\n"));
+    gone.chain(added).chain(caa_gone).chain(caa_added).collect()
 }
 
-fn add(
+/// The names of a verified list, without wildcards, and the registrable domains they are under.
+fn names_to_check(l: &OwnCertificates, more: &[String]) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for n in more {
+        out.insert(normalize_domain(n).map_err(|e| anyhow::anyhow!("--domain {n}: {e}"))?);
+    }
+    for n in l.certificates.iter().flat_map(|c| &c.names) {
+        let n = n.strip_prefix("*.").unwrap_or(n);
+        out.extend(host_parts(n).map(|p| p.registrable.to_owned()));
+        out.insert(n.to_owned());
+    }
+    Ok(out)
+}
+
+fn check_dns(
     list: &Path,
     root: &Path,
-    certs: &[PathBuf],
-    remove: &[String],
-    keys: &[PathBuf],
-    valid_days: u32,
-    out: Option<&Path>,
+    domains: &[String],
+    resolvers: &[IpAddr],
+    require_dnssec: bool,
 ) -> Result<()> {
     let root: GovernanceRoot = read_json(root)?;
+    let env = Envelope::parse(&read(list)?, MAX_LIST_BYTES)?;
+    OwnCertificates::verify(&env, &root, util::now())?;
+    let l = OwnCertificates::open(&env, &root)?.0;
+    if l.caa.is_empty() {
+        bail!("the list signs for no CAA value: add one with `own-certs add --caa`");
+    }
+    let names = names_to_check(&l, domains)?;
+    if names.is_empty() {
+        bail!("the list has no names: give --domain");
+    }
+    let check = caa::check(&names, &l.caa, resolvers);
+    let checked =
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(check))?;
+    let mut failed = 0;
+    for c in &checked {
+        let unsigned = !c.signed && c.problems.is_empty();
+        let bad = !c.problems.is_empty() || (unsigned && require_dnssec);
+        failed += usize::from(bad);
+        let how = if c.signed { " (DNSSEC)" } else { "" };
+        println!("{} {}{how}", if bad { "FAIL" } else { "ok  " }, c.name);
+        for p in &c.problems {
+            println!("     {}", printable(p));
+        }
+        if unsigned {
+            println!(
+                "     not signed with DNSSEC: an attacker on the network can hide or forge it"
+            );
+        }
+    }
+    warn_about_accounts(&l.caa);
+    if checked.iter().all(|c| c.unanswered) {
+        bail!(
+            "no name could be checked. Some resolvers, often those of home routers, leave out \
+             the DNSSEC data that is needed: try `--resolver` with another one"
+        );
+    }
+    if failed > 0 {
+        bail!(
+            "{failed} of {} names are not locked as signed",
+            checked.len()
+        );
+    }
+    Ok(())
+}
+
+fn warn_about_accounts(caa: &BTreeSet<String>) {
+    for v in caa.iter().filter(|v| !caa::names_an_account(v)) {
+        println!("warning: \"{v}\" has no accounturi: every customer of that authority may issue");
+    }
+}
+
+fn add(a: &AddArgs) -> Result<()> {
+    let list = a.list.as_path();
+    let root: GovernanceRoot = read_json(&a.root)?;
     let now = util::now();
     // An expired list can be renewed, one with too few signatures cannot.
     let (old, base) = if list.exists() {
@@ -725,7 +842,7 @@ fn add(
     } else {
         (None, None)
     };
-    for p in keys {
+    for p in &a.keys {
         check_floor(p, &root.network_id, base.map_or(0, |b| b.0))?;
     }
     let sequence = old
@@ -734,10 +851,19 @@ fn add(
         .max(root.min_sequence)
         .checked_add(1)
         .context("sequence")?;
-    let remove = remove
+    let remove = a
+        .remove
         .iter()
         .map(|k| Digest::parse(k))
         .collect::<Result<BTreeSet<_>, _>>()?;
+    let caa: BTreeSet<String> = if a.no_caa {
+        BTreeSet::new()
+    } else if a.caa.is_empty() {
+        old.as_ref().map(|l| l.caa.clone()).unwrap_or_default()
+    } else {
+        let one = |v: &String| caa::canonical(v).with_context(|| format!("--caa {v:?}"));
+        a.caa.iter().map(one).collect::<Result<_>>()?
+    };
     let mut by_key: BTreeMap<Digest, SignedKey> = BTreeMap::new();
     let secs = i64::try_from(now)?;
     for c in old.into_iter().flat_map(|l| l.certificates) {
@@ -750,38 +876,52 @@ fn add(
             bail!("{k} is not in the list");
         }
     }
-    for p in certs {
+    // Key, names and expiry of each certificate, and of each that is still to be requested.
+    let mut signed = Vec::new();
+    for p in &a.certs {
         let s = pem_certificate_summary(&read(p)?).with_context(|| p.display().to_string())?;
-        let names: BTreeSet<String> = s.names.iter().map(pattern).collect();
+        if s.names_unreadable {
+            bail!("{} has names that cannot be read", p.display());
+        }
+        signed.push((p, s.public_key_sha256, s.names, s.not_after));
+    }
+    for p in &a.requests {
+        let s = pem_request_summary(&read(p)?).with_context(|| p.display().to_string())?;
+        let until = secs.saturating_add(MAX_LIFETIME_SECS);
+        signed.push((p, s.public_key_sha256, s.names, until));
+    }
+    for (p, key, names, not_after) in signed {
+        let names: BTreeSet<String> = names.iter().map(pattern).collect();
         if names.is_empty() {
             bail!("{} has no DNS names", p.display());
         }
-        if s.names_unreadable || !names.iter().all(|n| is_plain(n)) {
+        if !names.iter().all(|n| is_plain(n)) {
             bail!("{} has names that cannot be read", p.display());
         }
-        let key = Digest(s.public_key_sha256);
+        let key = Digest(key);
         if remove.contains(&key) {
             bail!("{} has a public key that is being removed", p.display());
         }
         let e = by_key.entry(key).or_insert_with(|| SignedKey {
             public_key_sha256: key,
             names: BTreeSet::new(),
-            not_after: s.not_after,
+            not_after,
         });
         e.names.extend(names);
-        e.not_after = e.not_after.max(s.not_after);
+        e.not_after = e.not_after.max(not_after);
     }
     let new = OwnCertificates {
         v: VERSION,
         list_id: root.network_id.clone(),
         sequence,
         issued_at: now,
-        expires_at: now + u64::from(valid_days.max(1)) * 86_400,
+        expires_at: now + u64::from(a.valid_days.max(1)) * 86_400,
         certificates: by_key.into_values().collect(),
+        caa,
     };
     let bytes = canonical::to_vec(&new)?;
     let mut env: Option<Envelope> = None;
-    for p in keys {
+    for p in &a.keys {
         let k = SecretKey::read_from_file(p)?;
         if !root.keys.contains(&k.public_key()) {
             bail!("{} is not a key of the root", p.display());
@@ -793,23 +933,24 @@ fn add(
     }
     let env = env.context("no keys")?;
     let missing = usize::from(root.threshold).saturating_sub(env.signatures.len());
-    if missing > 0 && out.is_none() {
+    if missing > 0 && a.out.is_none() {
         bail!("{missing} more signatures are needed: give --out, then use `own-certs co-sign`");
     }
     let complete = (missing == 0)
         .then(|| OwnCertificates::verify(&env, &root, now).context("checking the new list"))
         .transpose()?;
-    let out = out.unwrap_or(list);
+    let out = a.out.as_deref().unwrap_or(list);
     write(out, &env.to_vec()?)?;
     // After the list: a crash in between leaves a newest list that is too low, not one that is
     // not there.
     let newest = complete.map(|v| (v.sequence, v.digest)).or(base);
     if let Some((sequence, digest)) = newest {
-        for p in keys {
+        for p in &a.keys {
             raise_floor(p, &root.network_id, sequence, digest)?;
         }
     }
     print_list(&new);
+    warn_about_accounts(&new.caa);
     if missing > 0 {
         println!(
             "{missing} more signatures needed on {}: use `cybermesh own-certs co-sign`",
@@ -845,6 +986,21 @@ mod tests {
         e[0].names = names.iter().map(|n| (*n).to_owned()).collect();
         let log = MockLog::build("mock.example/own", &e).unwrap();
         log.entries(0).unwrap().0.swap_remove(0)
+    }
+
+    fn args(list: &Path, root: &Path, keys: &[PathBuf]) -> AddArgs {
+        AddArgs {
+            list: list.to_owned(),
+            root: root.to_owned(),
+            certs: Vec::new(),
+            requests: Vec::new(),
+            remove: Vec::new(),
+            caa: Vec::new(),
+            no_caa: false,
+            keys: keys.to_vec(),
+            valid_days: 90,
+            out: None,
+        }
     }
 
     struct World {
@@ -885,6 +1041,7 @@ mod tests {
                 &self.path("list"),
                 &self.path("root.json"),
                 &self.path("out"),
+                GRACE_MS,
             )
             .unwrap()
         }
@@ -903,6 +1060,7 @@ mod tests {
                         not_after: a.not_after,
                     })
                     .collect(),
+                caa: BTreeSet::new(),
             }
         }
         fn sign(&self, l: &OwnCertificates, keys: &[usize]) {
@@ -1100,9 +1258,15 @@ mod tests {
         .unwrap();
         let keys = [w.path("key0")];
         let certs = [pem];
-        let add = |certs: &[PathBuf], remove: &[String], keys: &[PathBuf], out| {
-            add(&list, &root, certs, remove, keys, 90, out)
-        };
+        let add =
+            |certs: &[PathBuf], remove: &[String], keys: &[PathBuf], out: Option<&PathBuf>| {
+                add(&AddArgs {
+                    certs: certs.to_vec(),
+                    remove: remove.to_vec(),
+                    out: out.cloned(),
+                    ..args(&list, &root, keys)
+                })
+            };
         // One of two signatures: not over the list in use.
         assert!(add(&certs, &[], &keys, None).is_err());
         assert!(!list.exists());
@@ -1224,5 +1388,90 @@ mod tests {
             names,
             BTreeSet::from(["(unreadable).acmecorp.com".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_key_signed_before_the_request_leaves_no_time_to_wait() {
+        let w = World::new(1);
+        let names = ["acmecorp.com".to_owned(), "*.acmecorp.com".to_owned()];
+        let (request, certificate) = cybermesh_ct::mock::request_and_certificate(&names).unwrap();
+        fs::write(w.path("csr.pem"), request).unwrap();
+        let (list, root) = (w.path("list"), w.path("root.json"));
+        add(&AddArgs {
+            requests: vec![w.path("csr.pem")],
+            ..args(&list, &root, &[w.path("key0")])
+        })
+        .unwrap();
+
+        let s = pem_certificate_summary(certificate.as_bytes()).unwrap();
+        let (ctx, now) = (w.ctx(), util::now() * 1000);
+        let theirs = found(&ctx, &cert(&["acmecorp.com"]));
+        let ours = Alert {
+            own_key: OwnKey::of(&s, &[], &ctx.watched.owned),
+            cert_key: "ours".into(),
+            ..theirs.clone()
+        };
+        let out = w.path("out");
+        let g = Guard::open(&list, &root, &out, 0).unwrap();
+        // Before the list was read: it is read before anything is reported.
+        g.note(&ctx, &ours, now).unwrap();
+        g.note(&ctx, &theirs, now).unwrap();
+        g.tick(&ctx, now).unwrap();
+        let a = w.lines("alerts.jsonl");
+        assert_eq!(a.len(), 1);
+        assert_ne!(a[0]["cert_key"], "ours");
+    }
+
+    #[test]
+    fn caa_values_are_signed_kept_shown_as_changes_and_replaced() {
+        let w = World::new(1);
+        let (list, root) = (w.path("list"), w.path("root.json"));
+        let keys = [w.path("key0")];
+        let now_signed = || {
+            let env = Envelope::parse(&fs::read(&list).unwrap(), MAX_LIST_BYTES).unwrap();
+            OwnCertificates::open(&env, &w.root).unwrap().0
+        };
+        let with = |v: &[&str]| {
+            let caa = v.iter().map(|v| (*v).to_owned()).collect();
+            add(&AddArgs {
+                caa,
+                ..args(&list, &root, &keys)
+            })
+        };
+        let lock = "CA.example; accounturi=https://ca.example/1";
+        assert!(with(&["ca.example; x"]).is_err());
+        with(&[lock]).unwrap();
+        let first = now_signed();
+        assert_eq!(first.caa, BTreeSet::from([caa::canonical(lock).unwrap()]));
+        with(&[]).unwrap();
+        assert_eq!(now_signed().caa, first.caa);
+        with(&["other.example"]).unwrap();
+        let c = changes(&first, &now_signed());
+        assert_eq!(
+            c,
+            "- CAA ca.example; accounturi=https://ca.example/1\n+ CAA other.example\n"
+        );
+        add(&AddArgs {
+            no_caa: true,
+            ..args(&list, &root, &keys)
+        })
+        .unwrap();
+        assert!(now_signed().caa.is_empty());
+        // A value in another form could look like a signed one and not match.
+        let mut odd = now_signed();
+        odd.caa.insert("CA.example".into());
+        w.sign(&odd, &[0]);
+        let env = Envelope::parse(&fs::read(&list).unwrap(), MAX_LIST_BYTES).unwrap();
+        assert!(OwnCertificates::open(&env, &w.root).is_err());
+    }
+
+    #[test]
+    fn the_names_of_the_list_and_their_domains_are_checked() {
+        let w = World::new(1);
+        let a = found(&w.ctx(), &cert(&["acmecorp.com"]));
+        let l = World::list(1, &[(&a, &["*.pay.acmecorp.com", "acmecorp.com"])]);
+        let n = names_to_check(&l, &["Acme.example".to_owned()]).unwrap();
+        let want = ["acme.example", "acmecorp.com", "pay.acmecorp.com"];
+        assert_eq!(n, want.iter().map(|n| (*n).to_owned()).collect());
     }
 }

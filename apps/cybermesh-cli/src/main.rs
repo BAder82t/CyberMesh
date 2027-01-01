@@ -8,6 +8,7 @@ mod brand_joined;
 mod brand_status;
 mod brand_watch;
 mod brand_watch_network;
+mod caa;
 mod ct_cmd;
 mod ct_evaluate;
 mod ct_gaps;
@@ -207,8 +208,9 @@ enum CoordinatorCmd {
 }
 
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,libp2p=warn"));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("info,libp2p=warn,hickory_net=error")
+    });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
