@@ -68,6 +68,12 @@ pub fn data_tile_path(n: u64) -> String {
     format!("tile/data/{}", tile_path(n))
 }
 
+/// Path of the data tile `n` while it has only `width` entries.
+#[must_use]
+pub fn partial_data_tile_path(n: u64, width: u8) -> String {
+    format!("{}.p/{width}", data_tile_path(n))
+}
+
 /// Path of a hash tile (`width` for partial tiles).
 #[must_use]
 pub fn hash_tile_path(level: u8, n: u64, width: Option<u8>) -> String {
@@ -150,12 +156,17 @@ fn leaf_index_extension(ext: &[u8]) -> Result<Option<u64>, CtError> {
 /// Parses a full data tile (exactly 256 entries, no trailing bytes). Every entry must carry
 /// a `leaf_index` extension equal to its position.
 pub fn parse_data_tile(bytes: &[u8], tile_index: u64) -> Result<Vec<Entry>, CtError> {
+    parse_entries(bytes, tile_index, WIDTH)
+}
+
+/// [`parse_data_tile`] for a tile that has only its first `count` entries yet.
+pub fn parse_entries(bytes: &[u8], tile_index: u64, count: usize) -> Result<Vec<Entry>, CtError> {
     let mut r = Reader { buf: bytes, pos: 0 };
     let first = tile_index
         .checked_mul(WIDTH as u64)
         .ok_or_else(|| CtError::Malformed("tile index overflow".into()))?;
-    let mut out = Vec::with_capacity(WIDTH);
-    for i in 0..WIDTH as u64 {
+    let mut out = Vec::with_capacity(count.min(WIDTH));
+    for i in 0..count as u64 {
         let index = first + i;
         let start = r.pos;
         let timestamp = r.uint(8)?;

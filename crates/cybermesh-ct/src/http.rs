@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cybermesh_analysis::CtLogInfo;
 
-use crate::tile::{data_tile_path, hash_tile_path};
+use crate::tile::{data_tile_path, hash_tile_path, partial_data_tile_path};
 use crate::{CtError, MAX_TILE_BYTES, TileSource};
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -117,6 +117,7 @@ impl HttpTileSource {
             .timeout(timeout)
             .redirects(0)
             .user_agent(&user_agent)
+            .max_idle_connections_per_host(crate::rfc6962::PARALLEL_TILES)
             .build();
         Ok(Self {
             base: log.monitoring_url.clone(),
@@ -228,6 +229,10 @@ impl crate::rfc6962::LogApi for HttpLogApi {
 impl TileSource for HttpTileSource {
     fn data_tile(&self, n: u64) -> Result<Vec<u8>, CtError> {
         self.get(&data_tile_path(n), MAX_TILE_BYTES)
+    }
+
+    fn partial_data_tile(&self, n: u64, width: u8) -> Result<Vec<u8>, CtError> {
+        self.get(&partial_data_tile_path(n, width), MAX_TILE_BYTES)
     }
 
     fn hash_tile(&self, level: u8, n: u64, width: Option<u8>) -> Result<Vec<u8>, CtError> {

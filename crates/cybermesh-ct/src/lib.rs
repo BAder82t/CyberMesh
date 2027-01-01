@@ -77,6 +77,24 @@ pub trait TileSource: Send + Sync {
         let data = self.data_tile(n)?;
         Ok((parse_data_tile(&data, n)?, data.len()))
     }
+    /// The data tile `n` while it has only `width` entries.
+    fn partial_data_tile(&self, n: u64, width: u8) -> Result<Vec<u8>, CtError> {
+        Err(CtError::NotFound(tile::partial_data_tile_path(n, width)))
+    }
+    /// The first `width` entries of tile `n`, which need not be full.
+    fn first_entries(&self, n: u64, width: u8) -> Result<Vec<Entry>, CtError> {
+        match self.partial_data_tile(n, width) {
+            // A log may stop serving a partial tile once the full one exists.
+            Err(CtError::NotFound(_)) => {
+                let (mut full, _) = self.entries(n)?;
+                full.truncate(usize::from(width));
+                Ok(full)
+            }
+            data => tile::parse_entries(&data?, n, usize::from(width)),
+        }
+    }
+    /// Drops what is kept of tile `n`, which did not pass its proof.
+    fn forget(&self, _n: u64) {}
     /// The classic RFC 6962 API of this log, if it is one: tile roots and consistency are then
     /// proven with its audit paths ([`authenticator`]) instead of hash tiles.
     fn api(&self) -> Option<&dyn rfc6962::LogApi> {

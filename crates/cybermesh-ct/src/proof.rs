@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use cybermesh_anchor::merkle;
 
 use crate::checkpoint::Checkpoint;
+use crate::tile::Entry;
 use crate::{CtError, TileSource};
 
 type Hash = [u8; 32];
@@ -39,19 +40,53 @@ pub enum Consistency {
 
 /// Proves tile roots and checkpoint consistency against one verified checkpoint of a log,
 /// whichever API the log has ([`TileAuthenticator`] for static logs,
-/// [`Rfc6962Authenticator`](crate::rfc6962::Rfc6962Authenticator) for classic ones).
-pub trait LogAuthenticator {
+/// [`Rfc6962Authenticator`](crate::rfc6962::Rfc6962Authenticator) for classic ones). Several
+/// threads may prove tiles against one checkpoint.
+pub trait LogAuthenticator: Send + Sync {
     /// The verified checkpoint everything is proven against.
     fn checkpoint(&self) -> &Checkpoint;
     /// The log's source (entries are proven through their tile roots).
     fn source(&self) -> &dyn TileSource;
     /// The Merkle root of full tile `tile`, proven to be in the signed tree.
     fn tile_root(&self, tile: u64) -> Result<Hash, CtError>;
+    /// The entries after the last full tile (fewer than 256, possibly none), proven to be in
+    /// the signed tree at these positions.
+    fn tail(&self) -> Result<Vec<Entry>, CtError>;
     /// Proves that this checkpoint's tree extends `older`.
     fn prove_extends(&self, older: &Checkpoint) -> Result<(), CtError>;
     /// Compares `other`, a verified checkpoint of the same log no larger than this one, with
     /// this tree: see [`TileAuthenticator::consistency_with`].
     fn consistency_with(&self, other: &Checkpoint) -> Result<Consistency, CtError>;
+}
+
+/// Reads the entries after the last full tile and proves them: with the complete subtrees to
+/// their left, which `left` gives from the smallest to the largest, they must give the signed
+/// root. `left` may use the entries' hashes, and need not be trusted.
+pub(crate) fn prove_tail(
+    src: &dyn TileSource,
+    checkpoint: &Checkpoint,
+    left: impl FnOnce(&[Hash]) -> Result<Vec<Hash>, CtError>,
+) -> Result<Vec<Entry>, CtError> {
+    let full = checkpoint.full_tiles();
+    let Ok(width @ 1..) = u8::try_from(checkpoint.size - full * 256) else {
+        return Ok(Vec::new());
+    };
+    let entries = src.first_entries(full, width)?;
+    let leaves: Vec<Hash> = entries.iter().map(|e| e.leaf_hash).collect();
+    let left = left(&leaves)?;
+    let root = left.iter().fold(merkle::root(&leaves), |right, l| {
+        merkle::node_hash(l, &right)
+    });
+    // The number of subtrees and of entries fixes the position of each entry.
+    if entries.len() != usize::from(width)
+        || left.len() != full.count_ones() as usize
+        || root != checkpoint.root
+    {
+        return Err(CtError::Unauthenticated(format!(
+            "the entries after tile {full} do not match the signed checkpoint"
+        )));
+    }
+    Ok(entries)
 }
 
 /// The authenticator for `src`'s kind of log, against the verified `checkpoint`.
@@ -75,6 +110,20 @@ impl LogAuthenticator for TileAuthenticator<'_> {
     }
     fn tile_root(&self, tile: u64) -> Result<Hash, CtError> {
         TileAuthenticator::tile_root(self, tile)
+    }
+    fn tail(&self) -> Result<Vec<Entry>, CtError> {
+        // The left neighbours of the tail on the way to the root: the complete subtrees that
+        // the full tiles are made of, smallest first.
+        prove_tail(self.src, &self.checkpoint, |_| {
+            let mut left = Vec::new();
+            let mut end = self.checkpoint.full_tiles() * 256;
+            while end > 0 {
+                let start = end - (1 << end.trailing_zeros());
+                left.push(self.mth(start, end)?);
+                end = start;
+            }
+            Ok(left)
+        })
     }
     fn prove_extends(&self, older: &Checkpoint) -> Result<(), CtError> {
         TileAuthenticator::prove_extends(self, older)

@@ -1,0 +1,341 @@
+{
+  "lists": [
+    {
+      "name": "Google's CT log list v3 (Chrome and Firefox)",
+      "url": "https://www.gstatic.com/ct/log_list/v3/log_list.json",
+      "version": "105.7",
+      "date": "2026-12-31"
+    },
+    {
+      "name": "Apple's CT log list (Safari)",
+      "url": "https://valid.apple.com/ct/log_list/current_log_list.json",
+      "version": "525",
+      "date": "2027-01-01"
+    }
+  ],
+  "operators": [
+    {
+      "name": "Cloudflare",
+      "logs": [
+        {
+          "log_id": "cloudflare-nimbus2027",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "cloudflare-raio-2027h1a",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "cloudflare-raio-2027h2a",
+          "expires_before": "2028-01-01"
+        }
+      ]
+    },
+    {
+      "name": "DigiCert",
+      "logs": [
+        {
+          "log_id": "digicert-sphinx2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "digicert-sphinx2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "digicert-wyvern2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "digicert-wyvern2027h2",
+          "expires_before": "2028-01-01"
+        }
+      ]
+    },
+    {
+      "name": "Geomys",
+      "logs": [
+        {
+          "log_id": "geomys-trastevere-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "geomys-trastevere-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "geomys-trastevere-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "geomys-trastevere-2028h2",
+          "expires_before": "2029-01-01"
+        },
+        {
+          "log_id": "geomys-tuscolo-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "geomys-tuscolo-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "geomys-tuscolo-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "geomys-tuscolo-2028h2",
+          "expires_before": "2029-01-01"
+        }
+      ]
+    },
+    {
+      "name": "GoDaddy",
+      "logs": [
+        {
+          "log_id": "godaddy-aquamarine-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "godaddy-aquamarine-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "godaddy-aquamarine-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "godaddy-aquamarine-2028h2",
+          "expires_before": "2029-01-01"
+        }
+      ]
+    },
+    {
+      "name": "Google",
+      "logs": [
+        {
+          "log_id": "google-parcelyard-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "google-parcelyard-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "google-plumbersarms-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "google-plumbersarms-2027h2",
+          "expires_before": "2028-01-01"
+        }
+      ]
+    },
+    {
+      "name": "HARICA",
+      "logs": [
+        {
+          "log_id": "harica-selene-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "harica-selene-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "harica-selene-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "harica-selene-2028h2",
+          "expires_before": "2029-01-01"
+        }
+      ]
+    },
+    {
+      "name": "IPng Networks",
+      "logs": [
+        {
+          "log_id": "ipng-gouda-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "ipng-gouda-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "ipng-gouda-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "ipng-gouda-2028h2",
+          "expires_before": "2029-01-01"
+        },
+        {
+          "log_id": "ipng-halloumi-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "ipng-halloumi-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "ipng-halloumi-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "ipng-halloumi-2028h2",
+          "expires_before": "2029-01-01"
+        }
+      ]
+    },
+    {
+      "name": "Let's Encrypt",
+      "logs": [
+        {
+          "log_id": "letsencrypt-sycamore-2027h1",
+          "expires_before": "2027-06-18"
+        },
+        {
+          "log_id": "letsencrypt-sycamore-2027h2",
+          "expires_before": "2027-12-16"
+        },
+        {
+          "log_id": "letsencrypt-sycamore-2028h1",
+          "expires_before": "2028-06-14"
+        },
+        {
+          "log_id": "letsencrypt-sycamore-2028h2",
+          "expires_before": "2028-12-20"
+        },
+        {
+          "log_id": "letsencrypt-willow-2027h1",
+          "expires_before": "2027-06-17"
+        },
+        {
+          "log_id": "letsencrypt-willow-2027h2",
+          "expires_before": "2027-12-15"
+        },
+        {
+          "log_id": "letsencrypt-willow-2028h1",
+          "expires_before": "2028-06-15"
+        },
+        {
+          "log_id": "letsencrypt-willow-2028h2",
+          "expires_before": "2028-12-21"
+        }
+      ]
+    },
+    {
+      "name": "Microsec",
+      "logs": [
+        {
+          "log_id": "microsec-eszigno-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "microsec-eszigno-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "microsec-eszigno-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "microsec-eszigno-2028h2",
+          "expires_before": "2029-01-01"
+        }
+      ]
+    },
+    {
+      "name": "Sectigo",
+      "logs": [
+        {
+          "log_id": "sectigo-elephant2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "sectigo-elephant2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "sectigo-monument-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "sectigo-monument-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "sectigo-monument-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "sectigo-monument-2028h2",
+          "expires_before": "2029-01-01"
+        },
+        {
+          "log_id": "sectigo-statue-2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "sectigo-statue-2027h2",
+          "expires_before": "2028-01-01"
+        },
+        {
+          "log_id": "sectigo-statue-2028h1",
+          "expires_before": "2028-07-01"
+        },
+        {
+          "log_id": "sectigo-statue-2028h2",
+          "expires_before": "2029-01-01"
+        },
+        {
+          "log_id": "sectigo-tiger2027h1",
+          "expires_before": "2027-07-01"
+        },
+        {
+          "log_id": "sectigo-tiger2027h2",
+          "expires_before": "2028-01-01"
+        }
+      ]
+    },
+    {
+      "name": "TrustAsia",
+      "logs": [
+        {
+          "log_id": "trustasia-hetu2027",
+          "expires_before": "2028-01-08"
+        },
+        {
+          "log_id": "trustasia-log2026a",
+          "expires_before": "2027-01-08"
+        },
+        {
+          "log_id": "trustasia-log2026b",
+          "expires_before": "2027-01-08"
+        },
+        {
+          "log_id": "trustasia-luoshu-2027",
+          "expires_before": "2028-01-08"
+        },
+        {
+          "log_id": "trustasia-luoshu-2028h1",
+          "expires_before": "2028-07-08"
+        },
+        {
+          "log_id": "trustasia-luoshu-2028h2",
+          "expires_before": "2029-01-08"
+        },
+        {
+          "log_id": "trustasia-taiji-2028h1",
+          "expires_before": "2028-07-08"
+        },
+        {
+          "log_id": "trustasia-taiji-2028h2",
+          "expires_before": "2029-01-08"
+        }
+      ]
+    }
+  ]
+}

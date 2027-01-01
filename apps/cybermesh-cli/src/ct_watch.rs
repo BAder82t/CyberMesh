@@ -321,14 +321,20 @@ pub fn proven_entries(
     };
     match auth.tile_root(n) {
         Ok(proven) if proven == tile_root(&entries) => Ok(entries),
-        Ok(_) => Err(Refusal {
-            kind: "tile_root_mismatch",
-            detail: format!("data tile {n} does not match the signed tree"),
-        }),
-        Err(e) => Err(Refusal {
-            kind: "tile_unproven",
-            detail: format!("data tile {n}: {e}"),
-        }),
+        other => {
+            // What did not pass must be downloaded again the next time.
+            auth.source().forget(n);
+            Err(match other {
+                Ok(_) => Refusal {
+                    kind: "tile_root_mismatch",
+                    detail: format!("data tile {n} does not match the signed tree"),
+                },
+                Err(e) => Refusal {
+                    kind: "tile_unproven",
+                    detail: format!("data tile {n}: {e}"),
+                },
+            })
+        }
     }
 }
 

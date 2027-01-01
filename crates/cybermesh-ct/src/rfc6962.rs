@@ -42,8 +42,13 @@ pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// `get-entries` requests made for one tile at most. Logs cap the entries they return per
 /// request (often far below 256), so a tile may need several.
 const MAX_GET_ENTRIES_CALLS: usize = 300;
-/// Tiles whose entries are kept, since a tile is read to scan it and to authenticate it.
-const CACHED_TILES: usize = 4;
+/// Tiles read from one classic log at the same time by a follower. These logs return at most
+/// 256 entries per request and take a second or more for it, so one at a time cannot keep up
+/// with the large ones.
+pub const PARALLEL_TILES: usize = 8;
+/// Tiles whose entries are kept, since a tile is read to scan it and to authenticate it: enough
+/// that tiles read at the same time do not push each other out in between.
+const CACHED_TILES: usize = 2 * PARALLEL_TILES;
 /// Longest audit or consistency path accepted (a tree of 2^63 leaves needs 63 hashes).
 const MAX_PATH: usize = 64;
 
@@ -309,21 +314,49 @@ impl TileSource for Rfc6962Source {
         {
             return Ok((e.clone(), *size));
         }
+        let (out, bytes) = self.read(n, WIDTH)?;
+        if let Ok(mut c) = self.cache.lock() {
+            if c.len() >= CACHED_TILES {
+                c.pop_front();
+            }
+            c.push_back((n, out.clone(), bytes));
+        }
+        Ok((out, bytes))
+    }
+
+    fn first_entries(&self, n: u64, width: u8) -> Result<Vec<Entry>, CtError> {
+        Ok(self.read(n, usize::from(width))?.0)
+    }
+
+    fn forget(&self, n: u64) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.retain(|(t, _, _)| *t != n);
+        }
+    }
+
+    fn api(&self) -> Option<&dyn LogApi> {
+        Some(&*self.api)
+    }
+}
+
+impl Rfc6962Source {
+    /// Downloads the first `width` entries of tile `n`.
+    fn read(&self, n: u64, width: usize) -> Result<(Vec<Entry>, usize), CtError> {
         let first = n
             .checked_mul(WIDTH as u64)
             .filter(|f| f.checked_add(WIDTH as u64).is_some())
             .ok_or_else(|| CtError::Malformed("tile index overflow".into()))?;
-        let mut out: Vec<Entry> = Vec::with_capacity(WIDTH);
+        let mut out: Vec<Entry> = Vec::with_capacity(width);
         let mut bytes = 0usize;
         for _ in 0..MAX_GET_ENTRIES_CALLS {
-            if out.len() == WIDTH {
+            if out.len() == width {
                 break;
             }
             let start = first + out.len() as u64;
-            let wanted = WIDTH - out.len();
+            let wanted = width - out.len();
             let (got, sent) = self
                 .api
-                .get_entries_sized(start, first + WIDTH as u64 - 1)?;
+                .get_entries_sized(start, first + width as u64 - 1)?;
             bytes += sent;
             if got.is_empty() {
                 // Some logs publish a tree head before they serve its newest entries.
@@ -340,22 +373,12 @@ impl TileSource for Rfc6962Source {
                 out.push(parse_leaf_input(first + out.len() as u64, &leaf)?);
             }
         }
-        if out.len() != WIDTH {
+        if out.len() != width {
             return Err(CtError::Malformed(
                 "the log served too few entries per request".into(),
             ));
         }
-        if let Ok(mut c) = self.cache.lock() {
-            if c.len() >= CACHED_TILES {
-                c.pop_front();
-            }
-            c.push_back((n, out.clone(), bytes));
-        }
         Ok((out, bytes))
-    }
-
-    fn api(&self) -> Option<&dyn LogApi> {
-        Some(&*self.api)
     }
 }
 
@@ -498,6 +521,19 @@ impl LogAuthenticator for Rfc6962Authenticator<'_> {
             return Err(unauth("the audit path does not lead to the signed root"));
         }
         Ok(claimed)
+    }
+
+    fn tail(&self) -> Result<Vec<Entry>, CtError> {
+        crate::proof::prove_tail(self.src, &self.checkpoint, |leaves| {
+            // The audit path of the tree's last entry: first its neighbours within the tail,
+            // then the subtrees left of the tail.
+            let last = leaves
+                .last()
+                .ok_or_else(|| CtError::Malformed("no entries".into()))?;
+            let (_, mut path) = self.api.get_proof_by_hash(last, self.checkpoint.size)?;
+            let within = merkle::inclusion_proof(leaves.len() - 1, leaves).len();
+            Ok(path.split_off(within.min(path.len())))
+        })
     }
 
     fn prove_extends(&self, older: &Checkpoint) -> Result<(), CtError> {
