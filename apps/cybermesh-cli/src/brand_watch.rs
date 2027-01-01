@@ -50,9 +50,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use cybermesh_analysis::features::host_parts;
-use cybermesh_analysis::{Brand, CtLogInfo, Engine, EvidenceBundle, normalize_domain, scoring};
+use cybermesh_analysis::{
+    Brand, CtLogApi, CtLogInfo, Engine, EvidenceBundle, normalize_domain, scoring,
+};
 use cybermesh_ct::names::certificate_summary;
-use cybermesh_ct::{CtError, EntryKind, TileSource, is_brand_signal};
+use cybermesh_ct::rfc6962::PARALLEL_TILES;
+use cybermesh_ct::{CtError, EntryKind, LogAuthenticator, TileSource, is_brand_signal};
 use cybermesh_protocol::FindingCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -63,17 +66,17 @@ use crate::ct_watch::{
     EventRecord, Head, Jsonl, Refusal, check_extends, fetch_checkpoint, now_ms, proven_entries,
     stop_on_signal,
 };
+use crate::log_coverage::{self, Coverage};
 use crate::own_certs::{Guard, OwnKey, mentioned, unauthorised_key};
 use crate::util::{read_json, write, write_json};
 
-/// Public static CT logs (keys and origins from Google's log list). Used when `--logs` is not
-/// given.
-const BUILT_IN_LOGS: &str = include_str!("../../../datasets/ct-logs/public-static-ct-logs.json");
+/// A log whose last tile has not filled for this long is read up to its end, so that in a slow
+/// log a certificate does not wait for 255 others. Fast logs fill a tile within minutes, and
+/// reading their last tile again and again would only repeat downloads.
+const TAIL_AFTER: Duration = Duration::from_secs(600);
 
-/// Logs of the built-in list that are followed only if `--log` names them. ParcelYard adds few
-/// certificates to the other defaults and costs more to download than any of them
-/// (docs/brand-watch.md, "Cost").
-const NOT_BY_DEFAULT: [&str; 2] = ["google-parcelyard-2027h1", "google-parcelyard-2027h2"];
+/// How long a follower waits after a tile was refused, if it had taken others before it.
+const AFTER_REFUSAL: Duration = Duration::from_secs(5);
 
 /// How often `status.json` is written.
 const STATUS_EVERY: Duration = Duration::from_secs(10);
@@ -103,14 +106,19 @@ pub struct BrandWatchArgs {
     /// An extra brand token: at least 3 characters of `a-z` and `0-9`. Repeat for several.
     #[arg(long = "brand-token")]
     pub tokens: Vec<String>,
-    /// CT log list, in the format of `datasets/ct-logs/*.json`. Default: the 2027h1, 2027h2 and
-    /// 2028h1 shards of Let's Encrypt Willow and Sycamore and Geomys Tuscolo (static CT API).
-    /// `--log google-parcelyard-2027h1` and `-2027h2` can be named too.
+    /// CT log list, in the format of `datasets/ct-logs/*.json`. Default: the current logs of
+    /// Let's Encrypt (Willow, Sycamore) and Geomys (Tuscolo, Trastevere).
     #[arg(long)]
     pub logs: Option<PathBuf>,
-    /// Follow only this log id from the list. Repeat for several.
+    /// Follow only this log id, from the `--logs` file or else from the logs the program knows
+    /// (`datasets/ct-logs/`). Repeat for several.
     #[arg(long = "log")]
     pub log_ids: Vec<String>,
+    /// Follow every current log of all log operators but the largest (Sectigo). Browsers accept
+    /// a certificate only with receipts from two operators, so each one they accept is then in
+    /// a followed log. Downloads about 430 GB a day.
+    #[arg(long, conflicts_with_all = ["logs", "log_ids"])]
+    pub full_coverage: bool,
     /// Output and state directory (created; an existing one is resumed).
     #[arg(long, default_value = "brand-watch")]
     pub out: PathBuf,
@@ -160,7 +168,7 @@ pub struct BrandWatchArgs {
     #[arg(
         long = "records",
         requires_all = ["manifest", "root", "evidence"],
-        conflicts_with_all = ["tokens", "logs", "log_ids", "backfill_tiles", "own_certs"]
+        conflicts_with_all = ["tokens", "logs", "log_ids", "full_coverage", "backfill_tiles", "own_certs"]
     )]
     pub records: Vec<PathBuf>,
     /// Network mode: the signed trust manifest that enrols the verifiers.
@@ -900,6 +908,68 @@ struct FollowState {
 pub struct PollOutcome {
     pub tiles: u64,
     pub caught_up: bool,
+    /// A tile could not be read or proven.
+    pub refused: bool,
+}
+
+/// Reads and proves the tiles in `range` with `parallel` threads, and hands them to `take` one
+/// after the other in order, until it returns false or an error, or `stop` is set. Returns how
+/// many it accepted. At most `parallel` tiles are read ahead of the one being taken, and
+/// none with one thread, which is the caller's.
+fn read_ahead(
+    auth: &dyn LogAuthenticator,
+    range: std::ops::Range<u64>,
+    parallel: usize,
+    stop: &AtomicBool,
+    mut take: impl FnMut(u64, Result<Vec<cybermesh_ct::Entry>, Refusal>) -> Result<bool>,
+) -> Result<u64> {
+    let lanes = parallel.clamp(
+        1,
+        usize::try_from(range.end.saturating_sub(range.start))?.max(1),
+    );
+    if lanes == 1 {
+        let mut taken = 0;
+        for tile in range {
+            if stop.load(Ordering::Relaxed) || !take(tile, proven_entries(auth, tile))? {
+                break;
+            }
+            taken += 1;
+        }
+        return Ok(taken);
+    }
+    std::thread::scope(|scope| {
+        // Thread i reads every `lanes`-th tile from the i-th on, so taking from the channels in
+        // turn gives the tiles in order. A thread ends when its channel is dropped.
+        let channels: Vec<_> = (0..lanes)
+            .map(|lane| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                let mine = range.clone().skip(lane).step_by(lanes);
+                scope.spawn(move || {
+                    for tile in mine {
+                        if stop.load(Ordering::Relaxed)
+                            || tx.send(proven_entries(auth, tile)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                rx
+            })
+            .collect();
+        let mut taken = 0;
+        for (tile, rx) in range.zip(channels.iter().cycle()) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            // No answer: the thread saw `stop`.
+            let Ok(entries) = rx.recv() else { break };
+            if !take(tile, entries)? {
+                break;
+            }
+            taken += 1;
+        }
+        Ok(taken)
+    })
 }
 
 /// Follows one log for the brand.
@@ -911,6 +981,12 @@ pub struct Follower<'a> {
     state: Option<FollowState>,
     backfill_tiles: u64,
     max_tiles_per_poll: u64,
+    /// [`TAIL_AFTER`], except in tests.
+    tail_after: Duration,
+    /// When a tile was last scanned, or the last one was read while not full.
+    moved: Instant,
+    /// The entries of the log that were read beyond the full tiles, as a tree size.
+    tail_read: u64,
 }
 
 impl<'a> Follower<'a> {
@@ -940,6 +1016,9 @@ impl<'a> Follower<'a> {
             state,
             backfill_tiles,
             max_tiles_per_poll: max_tiles_per_poll.max(1),
+            tail_after: TAIL_AFTER,
+            moved: Instant::now(),
+            tail_read: 0,
         })
     }
 
@@ -987,65 +1066,127 @@ impl<'a> Follower<'a> {
         let mut next = st.next;
         self.persist()?;
         let end = full.min(next.saturating_add(self.max_tiles_per_poll));
-        let mut tiles = 0;
-        while next < end && !stop.load(Ordering::Relaxed) {
-            let entries = match proven_entries(&*auth, next) {
-                Ok(e) => e,
-                Err(r) => {
-                    self.refused(r)?;
-                    break;
-                }
-            };
-            let mut unparsed = 0usize;
-            for e in &entries {
-                match classify(
-                    &self.ctx.engine,
-                    &self.ctx.watched,
-                    self.ctx.report_own || self.ctx.guard.is_some(),
-                    &self.info.log_id,
-                    e,
-                ) {
-                    Ok(Some(a)) => {
-                        self.ctx.take(&a)?;
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        unparsed += 1;
-                        for d in mentioned(&e.der, &self.ctx.watched.owned) {
-                            self.ctx.event(
-                                &self.info.log_id,
-                                "own_certificate_unparsed",
-                                format!("entry {} contains {d} but cannot be read", e.index),
-                            )?;
-                        }
-                    }
-                }
-            }
-            if unparsed > 0 {
-                self.ctx.event(
-                    &self.info.log_id,
-                    "certificates_unparsed",
-                    format!(
-                        "data tile {next}: {unparsed} of {} entries not checked",
-                        entries.len()
-                    ),
-                )?;
-            }
-            next += 1;
-            tiles += 1;
-            if let Some(s) = self.state.as_mut() {
-                s.next = next;
-            }
-            self.persist()?;
-            self.ctx.scanned(&self.info.log_id, next, full)?;
+        let parallel = match self.info.api {
+            CtLogApi::Static => 1,
+            CtLogApi::Rfc6962 => PARALLEL_TILES,
+        };
+        let mut refused = false;
+        let tiles = read_ahead(&*auth, next..end, parallel, stop, |tile, entries| {
+            let ok = self.scan_tile(tile, full, entries)?;
+            refused |= !ok;
+            Ok(ok)
+        })?;
+        next += tiles;
+        if tiles > 0 {
+            self.moved = Instant::now();
         }
         if next >= full {
-            self.ctx.scanned(&self.info.log_id, next, full)?;
+            refused |= !self.scan_tail(&*auth)?;
+            if !refused {
+                self.ctx.scanned(&self.info.log_id, next, full)?;
+            }
         }
         Ok(PollOutcome {
             tiles,
             caught_up: next >= full,
+            refused,
         })
+    }
+
+    /// Checks the new entries after the last full tile, if that tile fills slowly. They are
+    /// checked again with the full tile, which reports nothing twice. Returns false if they
+    /// could not be read or proven.
+    fn scan_tail(&mut self, auth: &dyn LogAuthenticator) -> Result<bool> {
+        let cp = auth.checkpoint();
+        let from = self.tail_read.max(cp.full_tiles() * 256);
+        if cp.size <= from || self.moved.elapsed() < self.tail_after {
+            return Ok(true);
+        }
+        match auth.tail() {
+            Ok(entries) => {
+                for e in entries.iter().filter(|e| e.index >= from) {
+                    self.scan_entry(e)?;
+                }
+                self.tail_read = cp.size;
+                self.moved = Instant::now();
+                Ok(true)
+            }
+            Err(e) => {
+                self.refused(Refusal {
+                    kind: if matches!(e, CtError::Http(_) | CtError::NotFound(_)) {
+                        "fetch_error"
+                    } else {
+                        "tile_unproven"
+                    },
+                    detail: format!("the entries after the last full tile: {e}"),
+                })?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Checks one proven entry. Returns whether its certificate could be read.
+    fn scan_entry(&self, e: &cybermesh_ct::Entry) -> Result<bool> {
+        match classify(
+            &self.ctx.engine,
+            &self.ctx.watched,
+            self.ctx.report_own || self.ctx.guard.is_some(),
+            &self.info.log_id,
+            e,
+        ) {
+            Ok(Some(a)) => self.ctx.take(&a)?,
+            Ok(None) => {}
+            Err(_) => {
+                for d in mentioned(&e.der, &self.ctx.watched.owned) {
+                    self.ctx.event(
+                        &self.info.log_id,
+                        "own_certificate_unparsed",
+                        format!("entry {} contains {d} but cannot be read", e.index),
+                    )?;
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Checks the entries of the proven tile `tile` and moves past it. Returns whether to go on:
+    /// not after a tile that was refused.
+    fn scan_tile(
+        &mut self,
+        tile: u64,
+        full: u64,
+        entries: Result<Vec<cybermesh_ct::Entry>, Refusal>,
+    ) -> Result<bool> {
+        let entries = match entries {
+            Ok(e) => e,
+            Err(r) => {
+                self.refused(r)?;
+                return Ok(false);
+            }
+        };
+        let mut unparsed = 0usize;
+        for e in &entries {
+            if !self.scan_entry(e)? {
+                unparsed += 1;
+            }
+        }
+        if unparsed > 0 {
+            self.ctx.event(
+                &self.info.log_id,
+                "certificates_unparsed",
+                format!(
+                    "data tile {tile}: {unparsed} of {} entries not checked",
+                    entries.len()
+                ),
+            )?;
+        }
+        if let Some(s) = self.state.as_mut() {
+            s.next = tile + 1;
+        }
+        self.persist()?;
+        self.ctx.scanned(&self.info.log_id, tile + 1, full)?;
+        Ok(true)
     }
 
     /// Polls until `stop` is set.
@@ -1053,8 +1194,19 @@ impl<'a> Follower<'a> {
         while !stop.load(Ordering::Relaxed) {
             let t = Instant::now();
             let o = self.poll_once(stop)?;
-            if o.caught_up || o.tiles == 0 {
-                while t.elapsed() < poll && !stop.load(Ordering::Relaxed) {
+            let wait = if o.caught_up || o.tiles == 0 {
+                Some(poll)
+            } else {
+                // A log that refuses some requests gets a pause rather than more of them.
+                o.refused.then_some(AFTER_REFUSAL.min(poll))
+            };
+            if let Some(wait) = wait {
+                let t = if o.caught_up || o.tiles == 0 {
+                    t
+                } else {
+                    Instant::now()
+                };
+                while t.elapsed() < wait && !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(200).min(poll));
                 }
             }
@@ -1063,12 +1215,13 @@ impl<'a> Follower<'a> {
     }
 }
 
-/// The logs to follow: those `--log` names in the `--logs` file or the built-in list, or, if
-/// it names none, the whole file or the defaults of the built-in list.
-fn select_logs(list: Option<&Path>, ids: &[String]) -> Result<Vec<CtLogInfo>> {
+/// The logs to follow: those `--log` names in the `--logs` file or the built-in lists, or, if
+/// it names none, the whole file or the defaults at `now_ms`.
+fn select_logs(list: Option<&Path>, ids: &[String], now_ms: u64) -> Result<Vec<CtLogInfo>> {
     let all: Vec<CtLogInfo> = match list {
         Some(p) => read_json(p)?,
-        None => serde_json::from_str(BUILT_IN_LOGS).context("built-in log list")?,
+        None if ids.is_empty() => log_coverage::default_logs(now_ms)?,
+        None => log_coverage::known_logs()?,
     };
     let mut seen = BTreeSet::new();
     for l in &all {
@@ -1081,13 +1234,7 @@ fn select_logs(list: Option<&Path>, ids: &[String]) -> Result<Vec<CtLogInfo>> {
         if all.is_empty() {
             bail!("the log list is empty");
         }
-        if list.is_some() {
-            return Ok(all);
-        }
-        return Ok(all
-            .into_iter()
-            .filter(|l| !NOT_BY_DEFAULT.contains(&l.log_id.as_str()))
-            .collect());
+        return Ok(all);
     }
     let mut out: Vec<CtLogInfo> = Vec::new();
     for id in ids {
@@ -1113,7 +1260,11 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
         return crate::brand_watch_network::run(a);
     }
     let watched = Watched::new(&a.domains, &a.tokens)?;
-    let logs = select_logs(a.logs.as_deref(), &a.log_ids)?;
+    let logs = if a.full_coverage {
+        log_coverage::full_coverage_logs(now_ms())?
+    } else {
+        select_logs(a.logs.as_deref(), &a.log_ids, now_ms())?
+    };
     let webhook = a.webhook.as_deref().map(Webhook::new).transpose()?;
     let ctx = Ctx::open(&a.out, watched, !a.no_own)?;
     let guard = match (&a.own_certs, &a.own_certs_root) {
@@ -1149,6 +1300,7 @@ pub fn run(a: &BrandWatchArgs) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    eprintln!("{}", Coverage::of(&logs, now_ms())?.describe());
     for t in &ctx.watched.brand.tokens {
         if t.len() < SHORT_TOKEN {
             eprintln!(
@@ -1262,6 +1414,9 @@ mod tests {
     impl TileSource for Shared {
         fn data_tile(&self, n: u64) -> Result<Vec<u8>, CtError> {
             self.0.read().unwrap().data_tile(n)
+        }
+        fn partial_data_tile(&self, n: u64, width: u8) -> Result<Vec<u8>, CtError> {
+            self.0.read().unwrap().partial_data_tile(n, width)
         }
         fn hash_tile(&self, level: u8, n: u64, width: Option<u8>) -> Result<Vec<u8>, CtError> {
             self.0.read().unwrap().hash_tile(level, n, width)
@@ -1787,39 +1942,194 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_log_is_read_to_its_end() {
+        let some = |n: usize, at: usize, name: &str| {
+            let mut e = entries(1, 0, &[(at, name)]);
+            e.truncate(n);
+            e
+        };
+        let log = MockLog::build("mock.example/slow", &entries(2, 0, &[])).unwrap();
+        let info = log.log_info("slow", "http://127.0.0.1/");
+        let log = Arc::new(RwLock::new(log));
+        let src = Shared(log.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        let mut f = Follower::new(info, &src, &ctx, dir.path(), 0, 64).unwrap();
+        let stop = AtomicBool::new(false);
+        f.poll_once(&stop).unwrap();
+        let indexes = || -> Vec<u64> { alerts(dir.path()).iter().map(|a| a.index).collect() };
+
+        // 20 entries do not fill a tile: they are read once the log was quiet for long enough.
+        let add = |e: &[MockEntry]| log.write().unwrap().extend(e).unwrap();
+        add(&some(20, 7, "vpn.acmecorp.com"));
+        f.poll_once(&stop).unwrap();
+        assert!(indexes().is_empty());
+        f.tail_after = Duration::ZERO;
+        f.poll_once(&stop).unwrap();
+        assert_eq!(indexes(), [519]);
+        // The position stays at the full tile, and only new entries are checked after that.
+        assert_eq!((f.next_tile(), f.tail_read), (Some(2), 532));
+        add(&some(10, 9, "mail.acmecorp.com"));
+        f.poll_once(&stop).unwrap();
+        assert_eq!(indexes(), [519, 541]);
+
+        // Entries that are not in the signed tree are refused, and the log is not current.
+        let path = cybermesh_ct::tile::partial_data_tile_path(2, 40);
+        add(&some(10, 3, "www.acmecorp.com"));
+        let good = log.read().unwrap().files[&path].clone();
+        let other = MockLog::build("mock.example/other", &entries(3, 0, &[])).unwrap();
+        let mut e = other.files[&cybermesh_ct::tile::data_tile_path(2)].clone();
+        e.truncate(good.len());
+        log.write().unwrap().replace_file(&path, e);
+        ctx.status.lock().unwrap().clear();
+        let o = f.poll_once(&stop).unwrap();
+        assert!(o.refused && o.caught_up);
+        assert!(ctx.status.lock().unwrap().is_empty());
+        assert_eq!(events(dir.path()).len(), 1);
+        assert_eq!(indexes(), [519, 541]);
+        log.write().unwrap().replace_file(&path, good);
+
+        // The full tile brings what is missing and repeats nothing.
+        add(&some(216, 100, "x.acmecorp.com"));
+        let o = f.poll_once(&stop).unwrap();
+        assert_eq!((o.tiles, o.refused), (1, false));
+        assert_eq!(indexes(), [519, 541, 545, 652]);
+        assert_eq!(f.next_tile(), Some(3));
+    }
+
+    /// A classic log that answers some requests late, so tiles arrive out of order, and counts
+    /// how often entries were asked for. Entries from `broken` on cannot be read.
+    struct Uneven {
+        log: cybermesh_ct::mock::MockRfc6962Log,
+        broken: Arc<std::sync::atomic::AtomicU64>,
+        asked: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl cybermesh_ct::rfc6962::LogApi for Uneven {
+        fn get_sth(&self) -> Result<cybermesh_ct::rfc6962::Sth, CtError> {
+            self.log.get_sth()
+        }
+        fn get_entries(&self, start: u64, end: u64) -> Result<Vec<Vec<u8>>, CtError> {
+            self.asked.lock().unwrap().push(start);
+            if start >= self.broken.load(Ordering::Relaxed) {
+                return Err(CtError::Http("status 500".into()));
+            }
+            if (start / 256).is_multiple_of(3) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            self.log.get_entries(start, end)
+        }
+        fn get_proof_by_hash(
+            &self,
+            leaf: &[u8; 32],
+            n: u64,
+        ) -> Result<(u64, Vec<[u8; 32]>), CtError> {
+            self.log.get_proof_by_hash(leaf, n)
+        }
+        fn get_sth_consistency(&self, a: u64, b: u64) -> Result<Vec<[u8; 32]>, CtError> {
+            self.log.get_sth_consistency(a, b)
+        }
+    }
+
+    #[test]
+    fn a_classic_log_is_read_in_parallel_and_taken_in_order() {
+        const TILES: u64 = 20;
+        const BAD: u64 = 13;
+        // One watched certificate in every tile.
+        let own: Vec<(usize, String)> = (0..20)
+            .map(|t| (t * 256 + t, format!("t{t}.acmecorp.com")))
+            .collect();
+        let extra: Vec<(usize, &str)> = own.iter().map(|(i, n)| (*i, n.as_str())).collect();
+        let mut log = cybermesh_ct::mock::MockRfc6962Log::build(
+            "mock.example/classic",
+            &entries(20, 0, &extra),
+        )
+        .unwrap();
+        log.max_entries_per_call = 256;
+        let info = log.log_info("classic", "http://127.0.0.1/");
+        let broken = Arc::new(std::sync::atomic::AtomicU64::new(BAD * 256));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let api = Uneven {
+            log,
+            broken: broken.clone(),
+            asked: asked.clone(),
+        };
+        let src = cybermesh_ct::rfc6962::Rfc6962Source::new(Box::new(api), &info).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::open(dir.path(), acme(), true).unwrap().quiet();
+        let mut f = Follower::new(info, &src, &ctx, dir.path(), 100, 64).unwrap();
+        let stop = AtomicBool::new(false);
+        let found = || -> Vec<u64> {
+            let a = alerts(dir.path());
+            a.iter().map(|a| a.index / 256).collect()
+        };
+
+        // It stops at the tile it cannot read, and takes none of those read after it.
+        let o = f.poll_once(&stop).unwrap();
+        assert_eq!((o.tiles, o.caught_up, o.refused), (BAD, false, true));
+        assert_eq!(f.next_tile(), Some(BAD));
+        assert_eq!(found(), (0..BAD).collect::<Vec<_>>());
+        let e = events(dir.path());
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].kind, "fetch_error");
+        let most = asked.lock().unwrap().iter().max().copied().unwrap() / 256;
+        assert!(most > BAD && most <= BAD + PARALLEL_TILES as u64, "{most}");
+
+        broken.store(u64::MAX, Ordering::Relaxed);
+        asked.lock().unwrap().clear();
+        let o = f.poll_once(&stop).unwrap();
+        assert_eq!(
+            (o.tiles, o.caught_up, o.refused),
+            (TILES - BAD, true, false)
+        );
+        assert_eq!(found(), (0..TILES).collect::<Vec<_>>());
+        // No tile was downloaded twice, once to scan and once to prove.
+        let mut a = asked.lock().unwrap().clone();
+        a.sort_unstable();
+        assert_eq!(a, (BAD..TILES).map(|t| t * 256).collect::<Vec<_>>());
+
+        // A stop ends it before the next tile.
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(f.poll_once(&stop).unwrap().tiles, 0);
+    }
+
+    #[test]
     fn log_selection_refuses_duplicates_and_unknown_ids() {
-        let all = select_logs(None, &[]).unwrap();
+        // 2027-01-01.
+        const NOW: u64 = 1_798_761_600_000;
+        let all = select_logs(None, &[], NOW).unwrap();
         let ids: BTreeSet<&str> = all.iter().map(|l| l.log_id.as_str()).collect();
         let expected: BTreeSet<String> = [
             "letsencrypt-willow",
             "letsencrypt-sycamore",
             "geomys-tuscolo",
+            "geomys-trastevere",
         ]
         .iter()
-        .flat_map(|log| ["2027h1", "2027h2", "2028h1"].map(|half| format!("{log}-{half}")))
+        .flat_map(|log| ["2027h1", "2027h2", "2028h1", "2028h2"].map(|h| format!("{log}-{h}")))
         .collect();
         assert_eq!(ids, expected.iter().map(String::as_str).collect());
         for l in &all {
             l.validate().unwrap();
         }
         let id = all[0].log_id.clone();
-        let one = select_logs(None, &[id.clone(), id.clone()]).unwrap();
+        let one = select_logs(None, &[id.clone(), id.clone()], NOW).unwrap();
         assert_eq!(one.len(), 1);
-        assert!(select_logs(None, &s(&["no-such-log"])).is_err());
-        // Not followed by default, but still in the list for those who name it.
-        for id in NOT_BY_DEFAULT {
-            assert_eq!(select_logs(None, &s(&[id])).unwrap()[0].log_id, id);
+        assert!(select_logs(None, &s(&["no-such-log"]), NOW).is_err());
+        // Not followed by default, but known to those who name them.
+        for id in ["google-parcelyard-2027h1", "digicert-sphinx2027h1"] {
+            assert_eq!(select_logs(None, &s(&[id]), NOW).unwrap()[0].log_id, id);
         }
 
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("logs.json");
         fs::write(&p, serde_json::to_vec(&[&all[0], &all[0]]).unwrap()).unwrap();
-        let e = select_logs(Some(&p), &[]).unwrap_err();
+        let e = select_logs(Some(&p), &[], NOW).unwrap_err();
         assert!(e.to_string().contains("appears twice"), "{e}");
         // A list the user gives is followed whole.
-        let parcelyard = select_logs(None, &s(&[NOT_BY_DEFAULT[0]])).unwrap();
+        let parcelyard = select_logs(None, &s(&["google-parcelyard-2027h1"]), NOW).unwrap();
         fs::write(&p, serde_json::to_vec(&parcelyard).unwrap()).unwrap();
-        assert_eq!(select_logs(Some(&p), &[]).unwrap(), parcelyard);
+        assert_eq!(select_logs(Some(&p), &[], NOW).unwrap(), parcelyard);
     }
 
     #[test]

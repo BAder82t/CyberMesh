@@ -19,7 +19,9 @@ use rcgen::{CertificateParams, DnType, KeyPair};
 use x509_parser::prelude::*;
 
 use crate::checkpoint::{LogKey, tree_head_input};
-use crate::tile::{EntryKind, data_tile_path, encode_tile_leaf, hash_tile_path};
+use crate::tile::{
+    EntryKind, data_tile_path, encode_tile_leaf, hash_tile_path, partial_data_tile_path,
+};
 use crate::{CtError, TileSource};
 
 /// PKCS#8 (DER) of the mock log's ECDSA P-256 signing key. A **public demonstration key**
@@ -61,6 +63,8 @@ pub struct MockLog {
     pub origin: String,
     /// All leaf hashes, in order (kept so the log can grow).
     leaves: Vec<[u8; 32]>,
+    /// The entries of the last tile, encoded, while it is not full.
+    partial: Vec<u8>,
 }
 
 /// Signs an RFC 6962 `TreeHeadSignature` with the mock key and returns the TLS
@@ -142,57 +146,62 @@ fn tbs_of(der: &[u8]) -> Result<Vec<u8>, CtError> {
 }
 
 impl MockLog {
-    /// Builds a log; `entries.len()` must be a multiple of 256 (full tiles only).
+    /// Builds a log with these entries. The last tile may be partial.
     pub fn build(origin: &str, entries: &[MockEntry]) -> Result<Self, CtError> {
         let mut log = Self {
             files: BTreeMap::new(),
             size: 0,
             origin: origin.to_owned(),
             leaves: Vec::new(),
+            partial: Vec::new(),
         };
         log.extend(entries)?;
         Ok(log)
     }
 
-    /// Appends entries (a multiple of 256) as a real log grows: existing data tiles and full
+    /// Appends entries as a real log grows: existing data tiles and full
     /// hash tiles are unchanged, earlier partial hash tiles stay available, and a new
     /// checkpoint is signed.
     pub fn extend(&mut self, entries: &[MockEntry]) -> Result<(), CtError> {
-        if entries.is_empty() || !entries.len().is_multiple_of(256) {
-            return Err(CtError::Malformed(
-                "mock log needs a multiple of 256 entries".into(),
-            ));
+        if entries.is_empty() {
+            return Err(CtError::Malformed("mock log needs entries".into()));
         }
         let key = KeyPair::generate().map_err(|e| CtError::Malformed(e.to_string()))?;
-        let first_tile = self.leaves.len() / 256;
-        for (j, chunk) in entries.chunks(256).enumerate() {
-            let t = first_tile + j;
-            let mut data = Vec::new();
-            for (i, e) in chunk.iter().enumerate() {
-                let index = (t * 256 + i) as u64;
-                let der = cert_der(&key, &e.names)?;
-                let (leaf, hash) = if e.precert {
-                    let tbs = tbs_of(&der)?;
-                    encode_tile_leaf(
-                        1_800_000_000_000 + index,
-                        EntryKind::Precert,
-                        &tbs,
-                        index,
-                        Some(&der),
-                    )
-                } else {
-                    encode_tile_leaf(
-                        1_800_000_000_000 + index,
-                        EntryKind::X509,
-                        &der,
-                        index,
-                        None,
-                    )
-                };
-                data.extend_from_slice(&leaf);
-                self.leaves.push(hash);
+        for e in entries {
+            let index = self.leaves.len() as u64;
+            let der = cert_der(&key, &e.names)?;
+            let (leaf, hash) = if e.precert {
+                let tbs = tbs_of(&der)?;
+                encode_tile_leaf(
+                    1_800_000_000_000 + index,
+                    EntryKind::Precert,
+                    &tbs,
+                    index,
+                    Some(&der),
+                )
+            } else {
+                encode_tile_leaf(
+                    1_800_000_000_000 + index,
+                    EntryKind::X509,
+                    &der,
+                    index,
+                    None,
+                )
+            };
+            self.partial.extend_from_slice(&leaf);
+            self.leaves.push(hash);
+            if self.leaves.len().is_multiple_of(256) {
+                self.files.insert(
+                    data_tile_path(index / 256),
+                    std::mem::take(&mut self.partial),
+                );
             }
-            self.files.insert(data_tile_path(t as u64), data);
+        }
+        if let Ok(width @ 1..) = u8::try_from(self.leaves.len() % 256) {
+            self.files.insert(
+                partial_data_tile_path((self.leaves.len() / 256) as u64, width),
+                self.partial.clone(),
+            );
         }
         // Hash tiles at every level: level L holds hashes of complete subtrees of 256^L
         // leaves; the last tile of a level may be partial.
@@ -238,6 +247,11 @@ impl TileSource for MockLog {
             .get(&data_tile_path(n))
             .cloned()
             .ok_or_else(|| CtError::NotFound(data_tile_path(n)))
+    }
+
+    fn partial_data_tile(&self, n: u64, width: u8) -> Result<Vec<u8>, CtError> {
+        let p = partial_data_tile_path(n, width);
+        self.files.get(&p).cloned().ok_or(CtError::NotFound(p))
     }
 
     fn hash_tile(&self, level: u8, n: u64, width: Option<u8>) -> Result<Vec<u8>, CtError> {

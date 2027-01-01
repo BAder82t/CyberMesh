@@ -180,29 +180,53 @@ With an earlier way of grouping, in a test on a live log, 8.3 % of confirmed phi
 
 ## Verification
 
-All checkpoints need to be signed with the log's pinned key and need to be recent. All later checkpoints need to extend the last accepted one with a consistency proof. All tiles need to be proven against the signed checkpoint before being scanned. This is also the same check the `ct watch` command makes and the code is shared. A tile that fails is not scanned. It is recorded in the events file and tried again at the next poll.
+All checkpoints need to be signed with the log's pinned key and need to be recent. All later checkpoints need to extend the last accepted one with a consistency proof. All tiles, and the entries of an unfinished last tile, need to be proven against the signed checkpoint before being scanned. This is also the same check the `ct watch` command makes and the code is shared. A tile that fails is not scanned. It is recorded in the events file and tried again at the next poll.
 
 ## Cost
 
 In the CT evaluation the three 2027h1 logs were growing at about 800 entries a second. Following these logs downloads about 645 bytes per entry using gzip. This adds up to about 45 GB a day. The scan needs about 0.03 of one CPU core ([ct-evaluation.md](ct-evaluation.md) §8.2, [ct-monitoring.md](ct-monitoring.md) §4).
 
-The default logs have changed since then. They are now the 2027h1, 2027h2 and 2028h1 shards of Let's Encrypt Willow and Sycamore and of Geomys Tuscolo. They download about 36 GB a day (estimated from samples on 2026-12-31). A certificate goes to the one shard of a log that covers its date of expiry, so more shards do not multiply the cost. This works better for a small server than for a laptop on a home connection. The fewer logs are followed, the less it costs and covers. `--log` picks logs from the list.
+The default logs have changed since then. They are now all current logs of two operators: Let's Encrypt (Willow and Sycamore) and Geomys (Tuscolo and Trastevere). They download about 45 to 50 GB a day (estimated from samples on 2027-01-01). A certificate goes to the one shard of a log that covers its date of expiry, so more shards do not multiply the cost. A shard is no longer followed once it takes only expired certificates. This works better for a small server than for a laptop on a home connection. The fewer logs are followed, the less it costs and covers. `--log` picks logs from the built-in lists, also those that are not defaults.
 
 Google ParcelYard was a default until 2027-01-01. It is still in the built-in list and can be named with `--log google-parcelyard-2027h1`, next to the other logs to follow.
 
+### Full coverage
+
+`--full-coverage` follows every current log of all log operators but the largest, Sectigo:
+
+```bash
+cybermesh brand-watch --domain example.com --full-coverage
+```
+
+Chrome, Firefox and Safari accept a publicly trusted certificate only with signed receipts from logs of at least two different operators ([Chrome](https://googlechrome.github.io/CertificateTransparency/ct_policy.html), [Firefox](https://wiki.mozilla.org/SecurityEngineering/Certificate_Transparency), [Safari](https://support.apple.com/en-us/103214)). Two different operators cannot both be the one left out. So each new certificate that these browsers accept has a receipt from a log that is followed, whoever requested it and whichever logs were chosen. Following fewer operators does not give this: a certificate can then have both receipts from operators that are not followed.
+
+It holds under these conditions:
+
+- **The certificate was logged after the run started.** A new run starts at the current end of each log. Certificates logged before are not checked, except the last ones that `--backfill-tiles` asks for.
+- **The log publishes what it signed for.** A log that signs a receipt and hides the certificate breaks it. Browsers remove such logs, but only after someone notices. Two operators would be needed for a certificate that is also in a second followed log.
+- **The list of logs is up to date.** The built-in table ([`log-operators.json`](../datasets/ct-logs/log-operators.json)) has the logs that Chrome's list of 2026-12-31 and Apple's list of 2027-01-01 accept. Two Cloudflare logs (Raio) are accepted only by Safari and are included. Browsers add logs and operators several times a year, and the table changes only with a new version of CyberMesh. After 70 days, when Chrome also stops relying on its own copy, a warning is printed and coverage is no longer claimed.
+- **The scan is current.** `brand-status` tells when a log is not. Classic logs may take up to 24 hours to publish a certificate. Logs are read in blocks of 256 certificates. In a slow log that takes long to fill a block, the certificates of an unfinished one are checked after about 10 minutes.
+- **The client checks receipts.** Programs that do not ask for them, and devices with an own certificate authority installed, accept certificates that are in no log.
+
+At the start, and in `status.json` and `brand-status`, `brand-watch` says for which operators every current log is followed and whether this condition is met. It also does so for logs chosen with `--log` or `--logs`, by their keys and not by their names.
+
+It downloads about 430 GB a day, or 40 Mbit/s all the time (estimated from samples on 2027-01-01; all operators together about 570 GB). It also finds more lookalikes, so there are more alerts to read. The logs of DigiCert and Cloudflare and some of TrustAsia have the older interface (RFC 6962), which gives at most 256 certificates per request. `brand-watch` reads up to 8 such blocks at the same time from these logs, and still checks and records them in order.
+
 ### How the default logs were chosen
+
+Trastevere was added on 2027-01-01, so that every log of Geomys is followed. It has no row in this table, which was measured before.
 
 Entries of the last three hours were sampled from the active public logs on 2026-12-31. For each issuer, the certificates it issued were compared with those that reached a set of logs, either with a receipt from one of them or copied there within a day. The shares were weighted by the issuers of 6,255 phishing hosts (phishunt's public feed, March to December 2026).
 
 | Logs | Certificates of phishing hosts' issuers seen | Download a day |
 |---|---|---|
 | Willow, Sycamore, ParcelYard (the earlier default) | 85 to 91 % | about 59 GB |
-| **Willow, Sycamore, Tuscolo (the default)** | **95 to 96 %** | **about 36 GB** |
-| The default and ParcelYard | 95 to 96 % | about 70 GB |
-| The default and DigiCert Sphinx | about 98 % | about 82 GB |
+| **Willow, Sycamore, Tuscolo (the present defaults without Trastevere)** | **95 to 96 %** | **about 36 GB** |
+| These and ParcelYard | 95 to 96 % | about 70 GB |
+| These and DigiCert Sphinx | about 98 % | about 82 GB |
 
 - **What the change gains.** Certificates of Google Trust Services (22 % of the phishing hosts): from 50 to 64 % seen, to about 88 %. Let's Encrypt (70 %) copies practically all its certificates to Willow and Sycamore.
-- **What it may lose.** Some certificates of DigiCert, SSL.com and GoDaddy (3 % of the phishing hosts together) were found in ParcelYard and may not be in the new defaults. An organisation that expects lookalikes from these issuers can add DigiCert Sphinx from the [classic list](../datasets/ct-logs/public-rfc6962-ct-logs.json).
+- **What it may lose.** Some certificates of DigiCert, SSL.com and GoDaddy (3 % of the phishing hosts together) were found in ParcelYard and may not be in the new defaults. An organisation that expects lookalikes from these issuers can use [full coverage](#full-coverage), or name DigiCert Sphinx with `--log` next to the other logs.
 - **How sure this is.** It is one sample of three hours, at the end of a year. A range is given where the overlap of the logs is not known. The 2 % of hosts with other issuers are left out. The share is of certificates, not of phishing found: a lookalike also has to carry the brand in its name.
 
 ## Network mode
@@ -215,7 +239,7 @@ cybermesh brand-watch --domain paypal.com \
   --manifest manifest.json --root governance-root.json --evidence evidence
 ```
 
-The brand comes from the pinned brand table. It is the entry where all the domains given with `--domain` are legitimate. If no entry has them then the command will not start. This means that only a brand the network scans for can be watched. This mode will refuse `--brand-token`, `--logs`, `--log`, and `--backfill-tiles` and will not give any `OWN` alerts.
+The brand comes from the pinned brand table. It is the entry where all the domains given with `--domain` are legitimate. If no entry has them then the command will not start. This means that only a brand the network scans for can be watched. This mode will refuse `--brand-token`, `--logs`, `--log`, `--full-coverage`, and `--backfill-tiles` and will not give any `OWN` alerts.
 
 A certificate will be alerted if two things are true.
 
@@ -247,9 +271,9 @@ Network mode needs verifiers that list the brand in `confirm_brands` ([ct-monito
 
 ## Limits
 
-- **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three 2027h1 logs followed then (Willow, Sycamore, ParcelYard) before they were confirmed. This has not been measured again for the present default logs. A certificate that is only found in other logs is missed. Other logs can be added through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/), which also lists 17 classic RFC 6962 logs).
-- **The default list expires.** The default logs are the 2027h1, 2027h2 and 2028h1 shards of Willow, Sycamore and Tuscolo. Each shard only takes certificates that expire in its half of the year. The last shards of Willow and Sycamore take certificates that expire before 2028-06-15 and 2028-06-14, and the last one of Tuscolo before 2028-07-01. A new 90-day certificate from around March 2028 will expire after these dates and go to a 2028h2 shard. This will be missed until a new log list is given.
-- **Tuscolo limits clients that give no contact address.** It refuses some of their requests with status 429 and asks for an address. In a run of two hours on 2026-12-31, `brand-watch` without an address followed the 2027h1 and 2027h2 shards and was never refused. A longer run, several instances behind one address, or catching up after an outage has not been tested. A refusal is written to `events.jsonl` and the tiles are tried again at the next poll. `--log-contact` gives an address ([above](#contact-address-for-the-logs)).
+- **Coverage.** In the CT evaluation 47.1 % of confirmed phishing hosts can be found in the three 2027h1 logs followed then (Willow, Sycamore, ParcelYard) before they were confirmed. This has not been measured again for the present default logs. A certificate that is only found in other logs is missed. [Full coverage](#full-coverage) closes this for certificates that browsers accept, at about ten times the download. Other logs can be added with `--log`, or through a log list file (`--logs`, in the format of [`datasets/ct-logs/`](../datasets/ct-logs/)).
+- **The built-in lists expire.** Each shard only takes certificates that expire in its half of the year. The last default shards take certificates that expire before 2028-12-20 (Sycamore), 2028-12-21 (Willow) and 2029-01-01 (Tuscolo and Trastevere). A new 90-day certificate from around September 2028 will expire after these dates and be missed, until a newer version or log list is used. The logs of Google and Cloudflare in the lists end earlier, with certificates that expire before 2028-01-01, as no later ones were accepted yet. New logs of other operators are missed from the day browsers accept them.
+- **Geomys limits clients that give no contact address.** Tuscolo refuses some of their requests with status 429 and asks for an address. In a run of two hours on 2026-12-31, `brand-watch` without an address followed the 2027h1 and 2027h2 shards and was never refused. A longer run, several instances behind one address, or catching up after an outage has not been tested. A refusal is written to `events.jsonl` and the tiles are tried again at the next poll. `--log-contact` gives an address ([above](#contact-address-for-the-logs)).
 - **Names only.** Matching works on names only. Lookalikes using other words would be missed as well as names hidden behind a wildcard certificate.
 - **Short brands.** Misspellings of brands shorter than 6 characters are not found, except digits for letters ([above](#short-and-misspelled-brands)).
 - **Common words.** Short tokens or ordinary words will give many alerts. This is because all names that have this word as a part will match. A warning is printed for tokens shorter than 5 characters.

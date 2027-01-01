@@ -7,7 +7,7 @@ use std::path::Path;
 use cybermesh_analysis::{CtLogInfo, Engine, EvidenceBundle};
 use cybermesh_anchor::merkle;
 use cybermesh_ct::checkpoint::fetch_verified_checkpoint;
-use cybermesh_ct::mock::{MockEntry, MockRfc6962Log, demo_entries};
+use cybermesh_ct::mock::{MockEntry, MockLog, MockRfc6962Log, demo_entries};
 use cybermesh_ct::rfc6962::{Rfc6962Source, parse_leaf_input, sth_note};
 use cybermesh_ct::{
     Checkpoint, Consistency, CtError, LogKey, TileSource, authenticator, scan_tiles,
@@ -297,4 +297,90 @@ fn downloaded_bytes_count_what_the_log_sent_chains_included() {
     assert_eq!(counted, leaf_bytes + 256 * 4000);
     // A cached tile reports the same size, so a second read is not undercounted.
     assert_eq!(src.entries(0).unwrap().1, counted);
+}
+
+/// Both kinds of log, with the same entries.
+fn both(n: usize) -> [(Box<dyn TileSource>, Checkpoint); 2] {
+    let classic = MockRfc6962Log::build(ORIGIN, &entries(n)).unwrap();
+    let fixed = MockLog::build(ORIGIN, &entries(n)).unwrap();
+    let info = fixed.log_info("static", "http://127.0.0.1:9/");
+    let cp = fetch_verified_checkpoint(&fixed, &info).unwrap();
+    [
+        (Box::new(source(&classic)), checkpoint(&classic, n as u64)),
+        (Box::new(fixed), cp),
+    ]
+}
+
+#[test]
+fn the_entries_after_the_last_full_tile_are_proven() {
+    // Sizes with one, several and no complete subtrees left of the tail, and no tail.
+    for n in [
+        1,
+        2,
+        7,
+        255,
+        256,
+        257,
+        300,
+        512,
+        768 + 10,
+        1024 + 255,
+        1792 + 129,
+    ] {
+        for (src, cp) in both(n) {
+            let tail = authenticator(&*src, cp).tail().unwrap();
+            assert_eq!(tail.len(), n % 256, "{n}");
+            let first = (n - n % 256) as u64;
+            assert!(tail.iter().zip(first..).all(|(e, i)| e.index == i), "{n}");
+        }
+    }
+}
+
+#[test]
+fn a_tail_that_is_not_in_the_signed_tree_is_refused() {
+    let n = 768 + 10;
+    for (src, cp) in both(n) {
+        // Another root, and another size under the same root.
+        for (root, size) in [([7; 32], cp.size), (cp.root, cp.size - 1)] {
+            let wrong = Checkpoint {
+                root,
+                size,
+                ..cp.clone()
+            };
+            let e = authenticator(&*src, wrong).tail().unwrap_err();
+            assert!(
+                matches!(e, CtError::Unauthenticated(_) | CtError::NotFound(_)),
+                "{e}"
+            );
+        }
+    }
+    // The log serves another certificate in one place of the tail.
+    let mut classic = MockRfc6962Log::build(ORIGIN, &entries(n)).unwrap();
+    let cp = checkpoint(&classic, n as u64);
+    classic.replace_leaf_input(770, classic.leaf_input(771).to_vec());
+    let src = source(&classic);
+    let e = authenticator(&src, cp).tail().unwrap_err();
+    assert!(matches!(e, CtError::Unauthenticated(_)), "{e}");
+
+    let mut fixed = MockLog::build(ORIGIN, &entries(n)).unwrap();
+    let info = fixed.log_info("static", "http://127.0.0.1:9/");
+    let cp = fetch_verified_checkpoint(&fixed, &info).unwrap();
+    let other = MockLog::build(ORIGIN, &entries(n)).unwrap(); // the same names with another key
+    let path = cybermesh_ct::tile::partial_data_tile_path(3, 10);
+    fixed.replace_file(&path, other.files[&path].clone());
+    let e = authenticator(&fixed, cp).tail().unwrap_err();
+    assert!(matches!(e, CtError::Unauthenticated(_)), "{e}");
+}
+
+#[test]
+fn a_partial_tile_that_was_removed_is_read_from_the_full_one() {
+    let mut log = MockLog::build(ORIGIN, &entries(266)).unwrap();
+    let info = log.log_info("static", "http://127.0.0.1:9/");
+    let cp = fetch_verified_checkpoint(&log, &info).unwrap();
+    log.extend(&entries(300)).unwrap();
+    log.files
+        .retain(|p, _| !(p.starts_with("tile/data/") && p.contains(".p/")));
+    // Only what the older checkpoint covers counts.
+    let tail = authenticator(&log, cp).tail().unwrap();
+    assert_eq!(tail.len(), 10);
 }

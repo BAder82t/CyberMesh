@@ -27,7 +27,8 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 MemoryMax=512M
 MemorySwapMax=0
-TasksMax=64
+# One thread for each log, and up to 8 more for each classic log (--full-coverage).
+TasksMax=512
 
 # Filesystem sandbox: alerts, status and scan positions live in the state directory.
 StateDirectory=cybermesh-brand-watch

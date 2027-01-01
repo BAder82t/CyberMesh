@@ -18,6 +18,7 @@ mod demo;
 mod dev;
 mod eval;
 mod keys;
+mod log_coverage;
 mod own_certs;
 mod owned_domains;
 mod release_cmd;

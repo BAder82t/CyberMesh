@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::brand_watch::Ctx;
 use crate::ct_watch::now_ms;
+use crate::log_coverage::Coverage;
 use crate::util::{read_json, write_json};
 
 const FILE: &str = "status.json";
@@ -56,11 +57,15 @@ pub struct Status {
     pub domains: Vec<String>,
     pub tokens: Vec<String>,
     pub logs: BTreeMap<String, LogStatus>,
+    /// Which log operators the followed logs cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
 }
 
 /// Writes the status of one run.
 pub struct Writer {
     path: PathBuf,
+    logs: Vec<CtLogInfo>,
 }
 
 impl Writer {
@@ -86,7 +91,10 @@ impl Writer {
                 status.insert(l.log_id.clone(), s);
             }
         }
-        let w = Self { path };
+        let w = Self {
+            path,
+            logs: logs.to_vec(),
+        };
         w.write(ctx)?;
         Ok(w)
     }
@@ -104,6 +112,8 @@ impl Writer {
                 domains: ctx.watched.owned.iter().cloned().collect(),
                 tokens: ctx.watched.brand.tokens.clone(),
                 logs,
+                // Worked out again each time, since it ends with the age of the lists.
+                coverage: Some(Coverage::of(&self.logs, now_ms())?),
             },
         )
     }
@@ -165,6 +175,9 @@ pub fn run(a: &BrandStatusArgs) -> Result<bool> {
         if found.is_empty() {
             let _ = writeln!(o, "current: {} logs", s.logs.len());
         }
+        if let Some(c) = &s.coverage {
+            let _ = writeln!(o, "{}", c.describe());
+        }
         print!("{o}");
     }
     Ok(found.is_empty())
@@ -194,6 +207,7 @@ mod tests {
                     ((*id).to_owned(), l)
                 })
                 .collect(),
+            coverage: None,
         }
     }
 
@@ -241,5 +255,7 @@ mod tests {
         assert_eq!(s.logs[&logs[1].log_id].next_tile, None);
         assert!(s.logs[&logs[1].log_id].current_ms > 5);
         assert_eq!(s.domains, ["acmecorp.com"]);
+        let c = s.coverage.unwrap();
+        assert!(c.complete.is_empty() && !c.all_but_one);
     }
 }
